@@ -23,7 +23,7 @@ pub use geometry::{
 
 use crate::client::renderer::Renderer;
 use crate::client::sidebar::blank_grid;
-use crate::client::sidebar::{make_plugin, PluginEvent, PluginRequest, SidebarPlugin};
+use crate::client::sidebar::{make_plugin, PanelFocus, PluginEvent, PluginRequest, SidebarPlugin};
 use crate::config::sidebar::SidebarConfig;
 use crate::config::theme::CompositorTheme;
 use crate::config::{BorderStyle, StatusBarPosition};
@@ -401,14 +401,12 @@ impl Chrome {
                 bar,
             );
             let render_panel = |pi: usize, r: Rect| {
-                let focused = self.focus
-                    == ChromeFocus::Sidebar {
-                        sidebar: si,
-                        panel: pi,
-                    };
-                self.sidebars[si].panels[pi]
-                    .plugin
-                    .render(r.width, r.height, focused, theme)
+                self.sidebars[si].panels[pi].plugin.render(
+                    r.width,
+                    r.height,
+                    self.panel_focus(si, pi),
+                    theme,
+                )
             };
 
             if !f.framed {
@@ -472,11 +470,7 @@ impl Chrome {
                     ..b
                 };
                 let on_active_bar = panels.iter().zip(mine.iter()).any(|(&pi, r)| {
-                    self.focus
-                        == ChromeFocus::Sidebar {
-                            sidebar: si,
-                            panel: pi,
-                        }
+                    self.panel_focus(si, pi).header_lit()
                         && r.y == b.y
                         && (r.x..r.x + r.width).contains(&b.x)
                 });
@@ -491,6 +485,25 @@ impl Chrome {
             renderer.paint_panel(bar, &grid)?;
         }
         self.sync_focused_pane_border(renderer, focused_pane_rect, theme)
+    }
+
+    /// The panel the sidebar returns to keeps a lit header while the keyboard
+    /// is elsewhere, so the user can see where re-entering will land.
+    fn panel_focus(&self, sidebar: usize, panel: usize) -> PanelFocus {
+        match self.focus {
+            ChromeFocus::Sidebar {
+                sidebar: s,
+                panel: p,
+            } if s == sidebar => {
+                if p == panel {
+                    PanelFocus::Keyboard
+                } else {
+                    PanelFocus::Inactive
+                }
+            }
+            _ if self.sidebars[sidebar].focused_panel == panel => PanelFocus::Remembered,
+            _ => PanelFocus::Inactive,
+        }
     }
 
     /// Re-colour the focused pane's border so that exactly one thing on screen
@@ -1324,7 +1337,7 @@ pub fn intercept_focus(
 mod focus_tests {
     use super::*;
     use crate::config::sidebar::{PanelConfig, SidebarConfig};
-    use crate::protocol::PaneRect;
+    use crate::protocol::{CellColor, PaneRect};
     use crate::server::layout::FocusDirection;
 
     fn chrome_with(edge: SidebarEdge, size: u16) -> Chrome {
@@ -1445,7 +1458,7 @@ mod focus_tests {
     }
 
     #[test]
-    fn the_chip_inverts_only_when_the_focused_panel_owns_its_header_row() {
+    fn the_chip_inverts_only_when_the_lit_panel_owns_its_header_row() {
         let theme = CompositorTheme::default();
         let mut c = chrome_with_panels(SidebarEdge::Bottom, 6, 2);
 
@@ -1486,6 +1499,124 @@ mod focus_tests {
                 }
             }
         }
+    }
+
+    fn placeholder_then_sessions(edge: SidebarEdge, style: SidebarStyle, size: u16) -> Chrome {
+        let panel = |plugin: &str| PanelConfig {
+            editor: None,
+            icons: None,
+            command: None,
+            plugin: plugin.into(),
+            weight: 1,
+        };
+        let mut c = Chrome::from_config(&[SidebarConfig {
+            edge,
+            size,
+            visible: true,
+            style,
+            collapse_to_strip: false,
+            panel: vec![panel("placeholder"), panel("sessions")],
+        }]);
+        c.broadcast(&PluginEvent::SessionTree {
+            conn: crate::client::registry::ConnId::Local,
+            folders: Vec::new(),
+            unfiled: vec![crate::protocol::SessionTreeEntry {
+                name: "alpha".into(),
+                tabs: Vec::new(),
+                is_current: false,
+                client_count: 0,
+            }],
+            dormant: Vec::new(),
+        });
+        c
+    }
+
+    /// Each laid-out panel's header row as painted, how many rows carry the
+    /// selection band, and whether the band's name is in the bright colour.
+    fn painted_panels(c: &Chrome, theme: &CompositorTheme) -> Vec<(Vec<CellColor>, usize, bool)> {
+        let (cols, rows) = (100, 30);
+        let mut renderer = Renderer::new(cols, rows);
+        c.paint(&mut renderer, cols, rows, theme, None).unwrap();
+        let screen = renderer.front_buffer();
+        let (_, bar) = c.bar_rects(cols, rows)[0];
+        let sb = &c.sidebars[0];
+        let chip = collapse_button(sb.style, &c.border_style, sb.edge, bar);
+        let under_chip =
+            |x: u16, y: u16| chip.is_some_and(|b| y == b.y && (b.x..b.x + b.width).contains(&x));
+        c.panel_rects(cols, rows)
+            .into_iter()
+            .map(|(_, _, r)| {
+                let span = r.x as usize..(r.x + r.width) as usize;
+                let header = (r.x..r.x + r.width)
+                    .filter(|&x| !under_chip(x, r.y))
+                    .map(|x| screen[r.y as usize][x as usize].bg.clone())
+                    .collect();
+                let band: Vec<&[RenderCell]> = (r.y..r.y + r.height)
+                    .map(|y| &screen[y as usize][span.clone()])
+                    .filter(|row| row.iter().all(|c| c.bg == theme.sidebar_selection_bg))
+                    .collect();
+                let bright = band
+                    .iter()
+                    .any(|row| row.iter().any(|c| c.fg == theme.sidebar_name_selected_fg));
+                (header, band.len(), bright)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_panel_the_sidebar_returns_to_keeps_its_lit_header_without_the_keyboard() {
+        let theme = CompositorTheme::default();
+        let lit = |h: &[CellColor]| h.iter().all(|bg| *bg == theme.sidebar_header_active_bg);
+        let dim = |h: &[CellColor]| h.iter().all(|bg| *bg == theme.sidebar_header_bg);
+        for (edge, size) in [(SidebarEdge::Left, 30), (SidebarEdge::Bottom, 10)] {
+            for style in [SidebarStyle::Boxed, SidebarStyle::Flat] {
+                let case = format!("{edge:?} {style:?}");
+                let mut c = placeholder_then_sessions(edge, style, size);
+
+                focus_panel(&mut c, 1);
+                let held = painted_panels(&c, &theme);
+                assert_eq!(held.len(), 2, "{case}: both panels laid out");
+                assert!(dim(&held[0].0) && lit(&held[1].0), "{case}: focused");
+                assert_eq!(held[1].1, 1, "{case}: one selected row");
+                assert!(held[1].2, "{case}: the keyboard brightens the name");
+
+                c.leave_sidebar();
+                assert_eq!(c.focus, ChromeFocus::Content, "{case}");
+                assert_eq!(c.sidebars[0].focused_panel, 1, "{case}");
+                let left = painted_panels(&c, &theme);
+                assert!(lit(&left[1].0), "{case}: the returned-to panel's header");
+                assert!(dim(&left[0].0), "{case}: its sibling's header");
+                assert_eq!(left[1].1, 1, "{case}: the selection band stays");
+                assert!(!left[1].2, "{case}: no bright name without the keyboard");
+            }
+        }
+
+        let mut c = chrome_with_panels(SidebarEdge::Bottom, 2, 2);
+        let (_, bar) = c.bar_rects(100, 30)[0];
+        let sb = &c.sidebars[0];
+        assert!(
+            !frame_for(sb.style, &c.border_style, sb.edge, bar).framed,
+            "the bar is too small for a frame"
+        );
+        focus_panel(&mut c, 1);
+        c.leave_sidebar();
+        let unframed = painted_panels(&c, &theme);
+        assert_eq!(unframed.len(), 2, "unframed: both panels laid out");
+        assert!(
+            lit(&unframed[1].0),
+            "unframed: the returned-to panel's header"
+        );
+        assert!(dim(&unframed[0].0), "unframed: its sibling's header");
+    }
+
+    #[test]
+    fn a_lit_header_of_an_unfocused_bottom_sidebar_inverts_the_chip() {
+        let theme = CompositorTheme::default();
+        let mut c = chrome_with_panels(SidebarEdge::Bottom, 6, 2);
+        c.sidebars[0].focused_panel = 1;
+        let chip = painted_chip_glyph(&c, &theme);
+        assert_eq!(chip.bg, theme.sidebar_header_active_fg);
+        assert_eq!(chip.fg, theme.sidebar_header_active_bg);
     }
 
     #[test]
@@ -2827,7 +2958,9 @@ mod resize_tests {
         let mut cfg = bar(SidebarEdge::Left, 30, 1);
         cfg.panel[0].plugin = "agents".into();
         let c = Chrome::from_config(&[cfg]);
-        let grid = c.sidebars[0].panels[0].plugin.render(28, 6, false, &theme);
+        let grid = c.sidebars[0].panels[0]
+            .plugin
+            .render(28, 6, PanelFocus::Inactive, &theme);
         let header: String = grid[0].iter().map(|cell| cell.c).collect();
         assert_eq!(header.trim_end(), " agents");
     }

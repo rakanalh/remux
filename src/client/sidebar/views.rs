@@ -16,8 +16,8 @@ use crossterm::event::{KeyEvent, MouseEventKind};
 
 use super::nav::{self, ListLayout, NavKey, NavList};
 use super::{
-    blank_grid, draw_text, draw_text_with, fit, PluginAction, PluginEvent, SidebarPlugin,
-    ViewRowInfo,
+    blank_grid, draw_text, draw_text_with, fit, PanelFocus, PluginAction, PluginEvent,
+    SidebarPlugin, ViewRowInfo,
 };
 use crate::config::theme::CompositorTheme;
 use crate::protocol::{CellColor, RenderCell, ViewId};
@@ -163,7 +163,7 @@ impl SidebarPlugin for ViewsPlugin {
         &self,
         cols: u16,
         rows: u16,
-        focused: bool,
+        focus: PanelFocus,
         theme: &CompositorTheme,
     ) -> Vec<Vec<RenderCell>> {
         let bg = theme.frame_bg.clone().unwrap_or(CellColor::Default);
@@ -172,7 +172,7 @@ impl SidebarPlugin for ViewsPlugin {
             return grid;
         }
         let layout = self.layout();
-        nav::draw_header(&mut grid, self.title(), focused, theme);
+        nav::draw_header(&mut grid, self.title(), focus, theme);
         if self.rows.is_empty() {
             draw_text(
                 &mut grid,
@@ -191,7 +191,7 @@ impl SidebarPlugin for ViewsPlugin {
             };
             let selected = top + i == self.nav.selected();
             let current = self.current == Some(row.id);
-            let (fg, sel_bg, bold) = nav::row_colors(theme, focused, selected, &bg);
+            let (fg, sel_bg, bold) = nav::row_colors(theme, focus, selected, &bg);
             // The selection band wins on a row that is both, so that the j/k
             // cursor is never hidden. The `*` still marks the current view there.
             let band = if selected {
@@ -286,7 +286,7 @@ mod tests {
     /// The panel's lines with the trailing blanks trimmed, header at index 0.
     fn painted(p: &ViewsPlugin, cols: u16, rows: u16) -> Vec<String> {
         let theme = CompositorTheme::default();
-        p.render(cols, rows, true, &theme)
+        p.render(cols, rows, PanelFocus::Keyboard, &theme)
             .iter()
             .map(|row| {
                 row.iter()
@@ -301,7 +301,12 @@ mod tests {
     /// The panel rows painted edge to edge in `bg`.
     fn rows_in(p: &ViewsPlugin, focused: bool, bg: &CellColor) -> Vec<usize> {
         let theme = CompositorTheme::default();
-        p.render(24, 10, focused, &theme)
+        let focus = if focused {
+            PanelFocus::Keyboard
+        } else {
+            PanelFocus::Inactive
+        };
+        p.render(24, 10, focus, &theme)
             .iter()
             .enumerate()
             .filter(|(_, r)| r.iter().all(|c| &c.bg == bg))
@@ -450,9 +455,13 @@ mod tests {
         let mut p = ViewsPlugin::new();
         push(&mut p, vec![view(1, "a", 0)], None);
         let theme = CompositorTheme::default();
-        for focused in [false, true] {
-            let grid = p.render(24, 6, focused, &theme);
-            nav::assert_header_bar(&grid, focused, &theme);
+        for (focus, lit) in [
+            (PanelFocus::Inactive, false),
+            (PanelFocus::Remembered, true),
+            (PanelFocus::Keyboard, true),
+        ] {
+            let grid = p.render(24, 6, focus, &theme);
+            nav::assert_header_bar(&grid, lit, &theme);
         }
     }
 }
