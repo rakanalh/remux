@@ -5,7 +5,7 @@
 
 use crossterm::event::{KeyEvent, MouseEventKind};
 
-use super::{blank_grid, draw_text, PluginAction, PluginEvent, SidebarPlugin};
+use super::{blank_grid, draw_text, PanelFocus, PluginAction, PluginEvent, SidebarPlugin};
 use crate::config::theme::CompositorTheme;
 use crate::protocol::RenderCell;
 
@@ -38,7 +38,7 @@ impl SidebarPlugin for PlaceholderPlugin {
         &self,
         cols: u16,
         rows: u16,
-        focused: bool,
+        focus: PanelFocus,
         theme: &CompositorTheme,
     ) -> Vec<Vec<RenderCell>> {
         let bg = theme
@@ -49,9 +49,13 @@ impl SidebarPlugin for PlaceholderPlugin {
         if grid.is_empty() {
             return grid;
         }
-        super::nav::draw_header(&mut grid, self.title(), focused, theme);
+        super::nav::draw_header(&mut grid, self.title(), focus, theme);
         if rows > super::nav::LIST_HEADER_ROWS as u16 {
-            let marker = if focused { "focused" } else { "idle" };
+            let marker = if focus.has_keyboard() {
+                "focused"
+            } else {
+                "idle"
+            };
             draw_text(
                 &mut grid,
                 1,
@@ -89,7 +93,7 @@ impl SidebarPlugin for PlaceholderPlugin {
 
 #[cfg(test)]
 mod tests {
-    use crate::client::sidebar::{blank_grid, draw_text, make_plugin};
+    use crate::client::sidebar::{blank_grid, draw_text, make_plugin, PanelFocus};
     use crate::config::theme::CompositorTheme;
     use crate::protocol::CellColor;
 
@@ -110,7 +114,7 @@ mod tests {
     fn render_returns_exactly_the_requested_dimensions() {
         let p = make_plugin(&crate::config::sidebar::PanelConfig::named("placeholder")).unwrap();
         let theme = CompositorTheme::default();
-        let grid = p.render(24, 7, false, &theme);
+        let grid = p.render(24, 7, PanelFocus::Inactive, &theme);
         assert_eq!(grid.len(), 7);
         assert!(grid.iter().all(|r| r.len() == 24));
     }
@@ -119,14 +123,14 @@ mod tests {
     fn render_at_zero_size_returns_an_empty_grid_and_does_not_panic() {
         let p = make_plugin(&crate::config::sidebar::PanelConfig::named("placeholder")).unwrap();
         let theme = CompositorTheme::default();
-        assert!(p.render(0, 0, false, &theme).is_empty());
+        assert!(p.render(0, 0, PanelFocus::Inactive, &theme).is_empty());
     }
 
     #[test]
     fn the_title_appears_in_the_first_row() {
         let p = make_plugin(&crate::config::sidebar::PanelConfig::named("placeholder")).unwrap();
         let theme = CompositorTheme::default();
-        let grid = p.render(24, 4, false, &theme);
+        let grid = p.render(24, 4, PanelFocus::Inactive, &theme);
         let row: String = grid[0].iter().map(|c| c.c).collect();
         assert_eq!(row.trim_end(), " placeholder");
         assert!(

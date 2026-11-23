@@ -52,8 +52,8 @@ use crossterm::event::{KeyCode, KeyEvent, MouseEventKind};
 
 use super::nav::{self, NavKey, NavList};
 use super::{
-    blank_grid, draw_text, draw_text_with, shorten_path, tilde_path, PluginAction, PluginEvent,
-    PluginRequest, SidebarPlugin,
+    blank_grid, draw_text, draw_text_with, shorten_path, tilde_path, PanelFocus, PluginAction,
+    PluginEvent, PluginRequest, SidebarPlugin,
 };
 use crate::client::context_menu::{MenuAction, MenuItem};
 use crate::client::registry::ConnId;
@@ -411,7 +411,7 @@ impl SidebarPlugin for FilesPlugin {
         &self,
         cols: u16,
         rows: u16,
-        focused: bool,
+        focus: PanelFocus,
         theme: &CompositorTheme,
     ) -> Vec<Vec<RenderCell>> {
         let bg = theme.frame_bg.clone().unwrap_or(CellColor::Default);
@@ -434,7 +434,7 @@ impl SidebarPlugin for FilesPlugin {
         let pad = layout.pad();
         // The path is the header here, so it is not lowercased the way a fixed
         // panel name is.
-        nav::draw_header_bar(&mut grid, pad, &header, focused, theme);
+        nav::draw_header_bar(&mut grid, pad, &header, focus, theme);
 
         // The same budget rule the agents panel arrived at: at most half the
         // rows when there is a list to crowd out, all of them when there is not.
@@ -500,7 +500,7 @@ impl SidebarPlugin for FilesPlugin {
             };
             let y = layout.row_of(i);
             let selected = top + i == self.nav.selected();
-            let (fg, row_bg, bold) = nav::row_colors(theme, focused, selected, &bg);
+            let (fg, row_bg, bold) = nav::row_colors(theme, focus, selected, &bg);
             if selected {
                 nav::fill_row(&mut grid, y, cols, &fg, &row_bg);
             }
@@ -789,7 +789,7 @@ mod tests {
     fn painted(p: &FilesPlugin, cols: u16, rows: u16) -> Vec<String> {
         let theme = CompositorTheme::default();
         let mut lines: Vec<String> = p
-            .render(cols, rows + 1, true, &theme)
+            .render(cols, rows + 1, PanelFocus::Keyboard, &theme)
             .iter()
             .map(|row| {
                 let text: String = row.iter().map(|c| c.c).collect();
@@ -1675,11 +1675,11 @@ mod tests {
         let p = at("/w", vec![entry("a", false)]);
         let theme = CompositorTheme::default();
         assert_eq!(
-            p.render(20, 5, true, &theme)[0][1].fg,
+            p.render(20, 5, PanelFocus::Keyboard, &theme)[0][1].fg,
             theme.sidebar_header_active_fg
         );
         assert_eq!(
-            p.render(20, 5, false, &theme)[0][1].fg,
+            p.render(20, 5, PanelFocus::Inactive, &theme)[0][1].fg,
             theme.sidebar_dim_fg
         );
     }
@@ -1688,9 +1688,13 @@ mod tests {
     fn the_header_is_a_bar_whose_colours_follow_focus() {
         let p = at("/w", vec![entry("a", false)]);
         let theme = CompositorTheme::default();
-        for focused in [false, true] {
-            let grid = p.render(20, 5, focused, &theme);
-            nav::assert_header_bar(&grid, focused, &theme);
+        for (focus, lit) in [
+            (PanelFocus::Inactive, false),
+            (PanelFocus::Remembered, true),
+            (PanelFocus::Keyboard, true),
+        ] {
+            let grid = p.render(20, 5, focus, &theme);
+            nav::assert_header_bar(&grid, lit, &theme);
         }
     }
 }

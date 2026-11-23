@@ -236,6 +236,31 @@ pub enum PluginRequest {
     },
 }
 
+/// What a panel shows of the chrome's focus when it is drawn.
+///
+/// The header and the selected row answer different questions. A lit header
+/// marks the panel the sidebar returns to, so it stays lit after the keyboard
+/// leaves the sidebar. The selected row's bright name marks where keys go now.
+/// A panel with the keyboard always has a lit header, so this is one enum and
+/// not two independent flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelFocus {
+    Inactive,
+    /// The panel the sidebar returns to, drawn while the keyboard is elsewhere.
+    Remembered,
+    Keyboard,
+}
+
+impl PanelFocus {
+    pub fn header_lit(self) -> bool {
+        !matches!(self, Self::Inactive)
+    }
+
+    pub fn has_keyboard(self) -> bool {
+        matches!(self, Self::Keyboard)
+    }
+}
+
 /// A panel that can live inside a sidebar.
 pub trait SidebarPlugin: Send {
     /// Short name shown in the panel header.
@@ -251,7 +276,7 @@ pub trait SidebarPlugin: Send {
         &self,
         cols: u16,
         rows: u16,
-        focused: bool,
+        focus: PanelFocus,
         theme: &CompositorTheme,
     ) -> Vec<Vec<RenderCell>>;
 

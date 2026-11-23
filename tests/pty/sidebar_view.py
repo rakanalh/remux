@@ -694,25 +694,23 @@ def active_fg_cells(t, x0, x1):
 
 
 def sidebar_has_keyboard(t):
-    """Does the right sidebar carry the focused colour on its frame/header?
+    """Does the right sidebar carry the focused colour on its frame?
 
-    `draw_sidebar_frame` and `nav::draw_header` both ask
-    `compositor::border_fg(theme, focused)`, so this is the same answer the
-    chrome itself is painting from.
+    `draw_sidebar_frame` asks `compositor::border_fg(theme, active)`, so this
+    is the same answer the chrome itself is painting from. Only the zellij
+    border style lights the frame, which is this harness's default.
     """
     return bool(active_fg_cells(t, RIGHT_X0, COLS))
 
 
 def focused_panel_header(t):
-    """The title of the right sidebar's panel whose header bar is painted FOCUSED.
+    """The title of the right sidebar's lit panel: the one it returns to.
 
-    `nav::draw_header_bar` fills a focused panel's header with
-    `sidebar_header_active_bg`, so a bar in that colour is the panel the chrome
-    believes has the keyboard -- and it is what the user reads to find out where
-    their keys are going. Narrower than `sidebar_has_keyboard`, which the
-    sidebar's own frame also satisfies.
+    `nav::draw_header_bar` fills that panel's header with
+    `sidebar_header_active_bg` whether or not the sidebar has the keyboard, so
+    this names the keyboard panel only while `sidebar_has_keyboard` is true.
 
-    Returns None when no header is focused. When several are, returns their
+    Returns None when no header is lit. When several are, returns their
     titles joined with `|`, so a caller comparing against one title fails.
     """
     titles = []
@@ -836,13 +834,6 @@ def test_alt_l_at_a_views_right_edge_focuses_the_right_sidebar():
     leaked = pane_focus_leaks(t.log("server")[len(log_before):])
     if leaked:
         fails.append(f"the key was forwarded to the masked server as {leaked}")
-
-    # Where the keys went has to be VISIBLE, not merely true: a user who cannot
-    # see the focused panel cannot tell a captured key from a dropped one.
-    header = focused_panel_header(t)
-    if header is None:
-        t.dump("no panel header painted focused")
-        fails.append("no panel header painted in the focused colour")
 
     # Pin the keyboard on the TOP panel: `files` (the bottom one) acts on Enter
     # by opening a split, and the marker line below ends in one.

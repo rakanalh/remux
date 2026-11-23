@@ -30,7 +30,10 @@ use std::collections::HashMap;
 use crossterm::event::{KeyEvent, MouseEventKind};
 
 use super::nav::{self, ListLayout, NavKey, NavList};
-use super::{blank_grid, draw_text, draw_text_with, fit, PluginAction, PluginEvent, SidebarPlugin};
+use super::{
+    blank_grid, draw_text, draw_text_with, fit, PanelFocus, PluginAction, PluginEvent,
+    SidebarPlugin,
+};
 use crate::client::context_menu::{MenuAction, MenuItem};
 use crate::client::registry::ConnId;
 use crate::client::tree_model::JumpTarget;
@@ -472,7 +475,7 @@ impl SidebarPlugin for AgentsPlugin {
         &self,
         cols: u16,
         rows: u16,
-        focused: bool,
+        focus: PanelFocus,
         theme: &CompositorTheme,
     ) -> Vec<Vec<RenderCell>> {
         let bg = theme.frame_bg.clone().unwrap_or(CellColor::Default);
@@ -481,7 +484,7 @@ impl SidebarPlugin for AgentsPlugin {
             return grid;
         }
         let layout = self.layout();
-        nav::draw_header(&mut grid, self.title(), focused, theme);
+        nav::draw_header(&mut grid, self.title(), focus, theme);
 
         // The notes are CAPPED against the list, not just against the panel.
         // Uncapped, three unsupported remotes beside four blocked agents took
@@ -542,7 +545,7 @@ impl SidebarPlugin for AgentsPlugin {
             let selected = top + i == self.nav.selected();
             let current = self.current.as_ref() == Some(&row.key());
             let tab_name = self.tab_name(row);
-            let (fg, sel_bg, bold) = nav::row_colors(theme, focused, selected, &bg);
+            let (fg, sel_bg, bold) = nav::row_colors(theme, focus, selected, &bg);
             // The selection band wins on a row that is both, because the j/k
             // cursor must never be hidden. The current-pane band is drawn even
             // while this panel has focus: seeing where you are while scrolling
@@ -802,7 +805,12 @@ mod tests {
         focused: bool,
     ) -> (Option<usize>, usize) {
         let theme = CompositorTheme::default();
-        let grid = p.render(cols, rows + 1, focused, &theme);
+        let focus = if focused {
+            PanelFocus::Keyboard
+        } else {
+            PanelFocus::Inactive
+        };
+        let grid = p.render(cols, rows + 1, focus, &theme);
         let marked: Vec<usize> = grid
             .iter()
             .enumerate()
@@ -840,7 +848,7 @@ mod tests {
     /// Every row of a real render of the FOCUSED panel, exactly as drawn.
     fn painted_raw(p: &AgentsPlugin, cols: u16, rows: u16) -> Vec<String> {
         let theme = CompositorTheme::default();
-        p.render(cols, rows, true, &theme)
+        p.render(cols, rows, PanelFocus::Keyboard, &theme)
             .iter()
             .map(|row| {
                 row.iter()
@@ -952,7 +960,7 @@ mod tests {
         let mut p = AgentsPlugin::new();
         p.on_event(&push(ConnId::Local, vec![e]));
         let theme = CompositorTheme::default();
-        let grid = p.render(20, 5, false, &theme);
+        let grid = p.render(20, 5, PanelFocus::Inactive, &theme);
         let line: String = grid[DETAIL_ROW].iter().map(|c| c.c).collect();
         assert!(line.ends_with("*3"), "{line:?}");
         assert_eq!(grid[DETAIL_ROW][18].fg, theme.tab_bell_fg);
@@ -978,7 +986,7 @@ mod tests {
             narrow[DETAIL_ROW - 1].starts_with(" \u{25CB}"),
             "the marker survives: {narrow:?}"
         );
-        let fits: String = p.render(7, 5, false, &theme)[DETAIL_ROW]
+        let fits: String = p.render(7, 5, PanelFocus::Inactive, &theme)[DETAIL_ROW]
             .iter()
             .map(|c| c.c)
             .collect();
@@ -1005,7 +1013,7 @@ mod tests {
             vec![agent(1, "claude", "work", AgentState::NeedsInput)],
         ));
         let theme = CompositorTheme::default();
-        let grid = p.render(20, 4, true, &theme);
+        let grid = p.render(20, 4, PanelFocus::Keyboard, &theme);
         assert_eq!(
             grid[2][1].fg, theme.tab_bell_fg,
             "the selection must not swallow the state colour"
@@ -1391,7 +1399,7 @@ mod tests {
         ));
         p.on_event(&focus(ConnId::Local, Some(2)));
         let theme = CompositorTheme::default();
-        let grid = p.render(24, 7, false, &theme);
+        let grid = p.render(24, 7, PanelFocus::Inactive, &theme);
         for line in [4, 5] {
             for (x, cell) in grid[line].iter().enumerate() {
                 assert_eq!(cell.bg, theme.sidebar_current_bg, "row {line} column {x}");
@@ -1505,7 +1513,7 @@ mod tests {
         p.on_event(&focus(ConnId::Local, Some(2)));
         let theme = CompositorTheme::default();
         p.on_key(key(KeyCode::Char('j')));
-        let grid = p.render(24, 6, true, &theme);
+        let grid = p.render(24, 6, PanelFocus::Keyboard, &theme);
         for line in [4, 5] {
             for (x, cell) in grid[line].iter().enumerate() {
                 assert_eq!(
@@ -1514,7 +1522,7 @@ mod tests {
                 );
             }
         }
-        let grid = p.render(24, 6, false, &theme);
+        let grid = p.render(24, 6, PanelFocus::Inactive, &theme);
         for line in [4, 5] {
             for (x, cell) in grid[line].iter().enumerate() {
                 assert_eq!(
@@ -1582,7 +1590,7 @@ mod tests {
         ));
         p.on_event(&focus(ConnId::Local, Some(2)));
         let theme = CompositorTheme::default();
-        let grid = p.render(20, 6, false, &theme);
+        let grid = p.render(20, 6, PanelFocus::Inactive, &theme);
         assert_eq!(grid[4][1].fg, theme.tab_bell_fg);
         assert_eq!(grid[4][0].bg, theme.sidebar_current_bg);
     }
@@ -1598,7 +1606,7 @@ mod tests {
         let theme = CompositorTheme::default();
         // Row 0 is both the selection (a fresh panel selects it) and the current
         // pane.
-        let grid = p.render(20, 4, false, &theme);
+        let grid = p.render(20, 4, PanelFocus::Inactive, &theme);
         assert_eq!(grid[2][1].fg, theme.tab_bell_fg);
         assert_eq!(
             grid[2][4].bg, theme.sidebar_selection_bg,
@@ -1733,7 +1741,12 @@ mod tests {
     /// whether every cell carries `sidebar_selection_bg`.
     fn banded_rows(p: &AgentsPlugin, focused: bool, rows: u16) -> Vec<usize> {
         let theme = CompositorTheme::default();
-        p.render(24, rows, focused, &theme)
+        let focus = if focused {
+            PanelFocus::Keyboard
+        } else {
+            PanelFocus::Inactive
+        };
+        p.render(24, rows, focus, &theme)
             .iter()
             .enumerate()
             .filter(|(_, r)| r.iter().all(|c| c.bg == theme.sidebar_selection_bg))
@@ -1760,7 +1773,7 @@ mod tests {
     fn the_header_is_lowercase_bold_and_dim() {
         let p = plugin_with(1);
         let theme = CompositorTheme::default();
-        let grid = p.render(24, 6, false, &theme);
+        let grid = p.render(24, 6, PanelFocus::Inactive, &theme);
         assert_eq!(grid[0][1].c, 'a');
         assert!(grid[0][1].bold);
         assert_eq!(grid[0][1].fg, theme.sidebar_dim_fg);
@@ -1795,12 +1808,12 @@ mod tests {
     fn the_selected_name_is_bold_and_bright_only_with_focus() {
         let p = plugin_with(2);
         let theme = CompositorTheme::default();
-        let focused = p.render(24, 10, true, &theme);
+        let focused = p.render(24, 10, PanelFocus::Keyboard, &theme);
         assert_eq!(focused[2][3].fg, theme.sidebar_name_selected_fg);
         assert!(focused[2][3].bold);
         assert_eq!(focused[4][3].fg, theme.status_bar_fg);
         assert!(!focused[4][3].bold);
-        let idle = p.render(24, 10, false, &theme);
+        let idle = p.render(24, 10, PanelFocus::Inactive, &theme);
         assert_eq!(idle[2][3].fg, theme.status_bar_fg);
     }
 
@@ -1808,7 +1821,7 @@ mod tests {
     fn state_dots_keep_the_state_colours_and_idle_is_hollow() {
         let p = plugin_with(3);
         let theme = CompositorTheme::default();
-        let g = p.render(24, 10, true, &theme);
+        let g = p.render(24, 10, PanelFocus::Keyboard, &theme);
         assert_eq!(g[2][1].c, '\u{25CF}');
         assert_eq!(g[2][1].fg, state_fg(AgentState::Working, &theme));
         assert_eq!(g[4][1].c, '\u{25CB}');
@@ -1930,11 +1943,11 @@ mod tests {
         let p = plugin_with(1);
         let theme = CompositorTheme::default();
         assert_eq!(
-            p.render(24, 6, true, &theme)[0][1].fg,
+            p.render(24, 6, PanelFocus::Keyboard, &theme)[0][1].fg,
             theme.sidebar_header_active_fg
         );
         assert_eq!(
-            p.render(24, 6, false, &theme)[0][1].fg,
+            p.render(24, 6, PanelFocus::Inactive, &theme)[0][1].fg,
             theme.sidebar_dim_fg
         );
     }
@@ -1943,9 +1956,13 @@ mod tests {
     fn the_header_is_a_bar_whose_colours_follow_focus() {
         let p = plugin_with(1);
         let theme = CompositorTheme::default();
-        for focused in [false, true] {
-            let grid = p.render(24, 6, focused, &theme);
-            nav::assert_header_bar(&grid, focused, &theme);
+        for (focus, lit) in [
+            (PanelFocus::Inactive, false),
+            (PanelFocus::Remembered, true),
+            (PanelFocus::Keyboard, true),
+        ] {
+            let grid = p.render(24, 6, focus, &theme);
+            nav::assert_header_bar(&grid, lit, &theme);
         }
     }
 }

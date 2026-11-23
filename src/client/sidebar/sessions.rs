@@ -28,7 +28,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 #[cfg(test)]
 use super::nav::LIST_HEADER_ROWS;
 use super::nav::{self, ListLayout, NavKey};
-use super::{blank_grid, draw_text_with, PluginAction, PluginEvent, SidebarPlugin};
+use super::{blank_grid, draw_text_with, PanelFocus, PluginAction, PluginEvent, SidebarPlugin};
 use crate::client::context_menu::{self, MenuAction, MenuItem, RenameFor};
 use crate::client::registry::{ConnId, RemoteState};
 use crate::client::tree_model::{ConnTrees, JumpTarget, NodeType, TreeModel};
@@ -437,7 +437,7 @@ impl SidebarPlugin for SessionsPlugin {
         &self,
         cols: u16,
         rows: u16,
-        focused: bool,
+        focus: PanelFocus,
         theme: &CompositorTheme,
     ) -> Vec<Vec<RenderCell>> {
         let bg = theme.frame_bg.clone().unwrap_or(CellColor::Default);
@@ -446,7 +446,7 @@ impl SidebarPlugin for SessionsPlugin {
             return grid;
         }
         let layout = self.layout();
-        nav::draw_header(&mut grid, self.title(), focused, theme);
+        nav::draw_header(&mut grid, self.title(), focus, theme);
 
         let top = nav::scroll_offset_in(layout, self.model.selected, rows);
         self.last_top.set(top);
@@ -456,7 +456,7 @@ impl SidebarPlugin for SessionsPlugin {
             };
             let y = layout.row_of(i);
             let selected = top + i == self.model.selected;
-            let (fg, row_bg, bold) = nav::row_colors(theme, focused, selected, &bg);
+            let (fg, row_bg, bold) = nav::row_colors(theme, focus, selected, &bg);
             if selected {
                 nav::fill_row(&mut grid, y, cols, &fg, &row_bg);
             }
@@ -789,7 +789,7 @@ mod tests {
     /// The panel's visible rows, as `(indent-less) text`, from a real render.
     fn painted(p: &SessionsPlugin, cols: u16, rows: u16) -> Vec<String> {
         let theme = CompositorTheme::default();
-        p.render(cols, rows, true, &theme)
+        p.render(cols, rows, PanelFocus::Keyboard, &theme)
             .into_iter()
             .map(|r| {
                 r.iter()
@@ -1099,10 +1099,10 @@ mod tests {
         let mut p = SessionsPlugin::new(IconStyle::Emoji);
         p.on_event(&local_tree());
         let theme = CompositorTheme::default();
-        let grid = p.render(14, 5, false, &theme);
+        let grid = p.render(14, 5, PanelFocus::Inactive, &theme);
         assert_eq!(grid.len(), 5);
         assert!(grid.iter().all(|r| r.len() == 14));
-        assert!(p.render(0, 0, false, &theme).is_empty());
+        assert!(p.render(0, 0, PanelFocus::Inactive, &theme).is_empty());
     }
 
     #[test]
@@ -1110,8 +1110,8 @@ mod tests {
         let mut p = SessionsPlugin::new(IconStyle::Emoji);
         p.on_event(&local_tree());
         let theme = CompositorTheme::default();
-        let focused = p.render(24, 6, true, &theme);
-        let idle = p.render(24, 6, false, &theme);
+        let focused = p.render(24, 6, PanelFocus::Keyboard, &theme);
+        let idle = p.render(24, 6, PanelFocus::Inactive, &theme);
         assert_eq!(focused[2][0].bg, theme.sidebar_selection_bg);
         assert_eq!(focused[2][1].fg, theme.sidebar_name_selected_fg);
         assert!(focused[2][1].bold);
@@ -1861,7 +1861,7 @@ mod tests {
         for cols in min_cols..min_cols + 4 {
             for selected in 0..p.model.rows.len() {
                 p.model.selected = selected;
-                let grid = p.render(cols, 12, true, &theme);
+                let grid = p.render(cols, 12, PanelFocus::Keyboard, &theme);
                 for row in &grid {
                     assert_eq!(row.len(), usize::from(cols));
                     for (x, cell) in row.iter().enumerate() {
@@ -2014,7 +2014,7 @@ mod tests {
         let mut p = SessionsPlugin::new(IconStyle::Emoji);
         p.on_event(&local_tree());
         let theme = CompositorTheme::default();
-        let grid = p.render(24, 8, true, &theme);
+        let grid = p.render(24, 8, PanelFocus::Keyboard, &theme);
         assert!(grid[2].iter().all(|c| c.bg == theme.sidebar_selection_bg));
         assert!(grid[3].iter().all(|c| c.bg != theme.sidebar_selection_bg));
         let down = MouseEventKind::Down(MouseButton::Left);
@@ -2029,11 +2029,11 @@ mod tests {
         p.on_event(&local_tree());
         let theme = CompositorTheme::default();
         assert_eq!(
-            p.render(24, 6, true, &theme)[0][1].fg,
+            p.render(24, 6, PanelFocus::Keyboard, &theme)[0][1].fg,
             theme.sidebar_header_active_fg
         );
         assert_eq!(
-            p.render(24, 6, false, &theme)[0][1].fg,
+            p.render(24, 6, PanelFocus::Inactive, &theme)[0][1].fg,
             theme.sidebar_dim_fg
         );
     }
@@ -2043,12 +2043,16 @@ mod tests {
         let mut p = SessionsPlugin::new(IconStyle::Emoji);
         p.on_event(&local_tree());
         let theme = CompositorTheme::default();
-        for focused in [false, true] {
-            let grid = p.render(24, 6, focused, &theme);
-            nav::assert_header_bar(&grid, focused, &theme);
+        for (focus, lit) in [
+            (PanelFocus::Inactive, false),
+            (PanelFocus::Remembered, true),
+            (PanelFocus::Keyboard, true),
+        ] {
+            let grid = p.render(24, 6, focus, &theme);
+            nav::assert_header_bar(&grid, lit, &theme);
             assert!(
                 grid[2].iter().all(|c| c.bg == theme.sidebar_selection_bg),
-                "the selection band keeps its own colour (focused={focused})"
+                "the selection band keeps its own colour ({focus:?})"
             );
         }
     }

@@ -24,13 +24,13 @@ so the band is only asserted on rows the selection is not on.
   5  an empty Tab 2 is opened, so the session on screen shows neither marker
      and a different pane size. Enter on the composed row from the panel
      enters the view: both panes' markers in the content columns, `stty size`
-     in a cell reports the cell geometry, the panel header is no longer
-     focused, and the row is marked. No ViewList arrives for this transition,
+     in a cell reports the cell geometry, the panel loses the keyboard (frame
+     colour), and the row is marked. No ViewList arrives for this transition,
      so only the enter-path feed can mark it.
-  6  Enter on the row of the view already on screen: the header is FOCUSED
-     before Enter (Alt+h, since SidebarFocus* is refused inside a view), then
-     no new Detach reaches the server, the header is unfocused and a typed
-     marker lands in the view's cell
+  6  Enter on the row of the view already on screen: the panel holds the
+     keyboard (frame colour) before Enter (Alt+h, since SidebarFocus* is
+     refused inside a view), then no new Detach reaches the server, the panel
+     loses the keyboard and a typed marker lands in the view's cell
   7  Enter on another view switches: the mark moves; a session-manager jump
      to the session leaves the view and clears the mark
   8  selection identity: three views, the MIDDLE one selected, the other
@@ -117,7 +117,7 @@ def theme_hex(role):
 
 
 CURRENT_BG = theme_hex("sidebar_current_bg")
-HEADER_ACTIVE_BG = theme_hex("sidebar_header_active_bg")
+FRAME_ACTIVE_FG = theme_hex("frame_active_fg")
 
 
 class Wire:
@@ -201,11 +201,12 @@ def any_star(t):
     return any(text.strip().startswith("* ") for text in panel(t))
 
 
-def header_focused(t):
-    for y, text in enumerate(panel(t)):
-        if text.strip() == "views":
-            return str(t.screen.buffer[y][FRAME].bg) == HEADER_ACTIVE_BG
-    return False
+def panel_has_keyboard(t):
+    """The sidebar's frame is in the active colour only while a panel has the
+    keyboard. The header is no proxy: it stays lit for the panel the sidebar
+    returns to. This relies on the zellij border style, because
+    `draw_sidebar_frame` lights the frame only for `active && ZellijStyle`."""
+    return str(t.screen.buffer[0][0].fg) == FRAME_ACTIVE_FG
 
 
 def content(t):
@@ -325,13 +326,13 @@ def main():
 
         # --- 5 -----------------------------------------------------------
         t.send("\x1b2", 0.5)
-        check("5 Alt-2 focuses the panel", header_focused(t))
+        check("5 Alt-2 focuses the panel", panel_has_keyboard(t))
         check("5 the selection reaches the composed row", select_row(t, composed))
         t.send("\r", 2.0)
         check("5 Enter puts the view on screen", composed in status(t), repr(status(t)))
         check("5 both panes' markers are in the content columns",
               has_marker(t, "RAN:one") and has_marker(t, "RAN:two"))
-        check("5 the panel header lost focus", not header_focused(t))
+        check("5 the panel lost the keyboard", not panel_has_keyboard(t))
         y, marked = find_row(t, composed)
         check("5 the entered view's row is starred (no ViewList for this transition)",
               marked, "\n".join(panel(t)[:8]))
@@ -340,16 +341,16 @@ def main():
 
         # --- 6 -----------------------------------------------------------
         for _ in range(3):
-            if header_focused(t):
+            if panel_has_keyboard(t):
                 break
             t.send("\x1bh", 0.6)
-        check("6 Alt+h reaches the panel from the view (header focused before Enter)", header_focused(t))
+        check("6 Alt+h reaches the panel from the view (keyboard on it before Enter)", panel_has_keyboard(t))
         select_row(t, composed)
         before = detaches(t)
         t.send("\r", 1.2)
         check("6 Enter on the displayed view sends no Detach", detaches(t) == before,
               f"{before} -> {detaches(t)}")
-        check("6 the header is unfocused again", not header_focused(t))
+        check("6 the panel lost the keyboard again", not panel_has_keyboard(t))
         t.send("printf 'RAN:%s\\n' three\r", 0.8)
         check("6 a typed marker lands in the view's cell", has_marker(t, "RAN:three"))
         y, marked = find_row(t, composed)
@@ -357,7 +358,7 @@ def main():
 
         # --- 7 -----------------------------------------------------------
         for _ in range(3):
-            if header_focused(t):
+            if panel_has_keyboard(t):
                 break
             t.send("\x1bh", 0.6)
         select_row(t, "pre")

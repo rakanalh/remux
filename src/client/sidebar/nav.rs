@@ -42,7 +42,7 @@ use std::cell::Cell;
 
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEventKind};
 
-use super::{draw_text, draw_text_with};
+use super::{draw_text, draw_text_with, PanelFocus};
 use crate::config::theme::CompositorTheme;
 use crate::protocol::{CellColor, RenderCell};
 
@@ -232,14 +232,14 @@ pub fn is_select_click(kind: MouseEventKind) -> bool {
 /// holds the keyboard.
 pub fn row_colors(
     theme: &CompositorTheme,
-    focused: bool,
+    focus: PanelFocus,
     selected: bool,
     bg: &CellColor,
 ) -> (CellColor, CellColor, bool) {
     if !selected {
         return (theme.status_bar_fg.clone(), bg.clone(), false);
     }
-    let fg = if focused {
+    let fg = if focus.has_keyboard() {
         theme.sidebar_name_selected_fg.clone()
     } else {
         theme.status_bar_fg.clone()
@@ -262,11 +262,11 @@ pub fn fill_row(grid: &mut [Vec<RenderCell>], y: u16, cols: u16, fg: &CellColor,
     );
 }
 
-/// The colour of a panel's header title: its own accent while the panel holds
-/// the keyboard, so the user can tell which of several stacked panels takes
-/// their keys, and the dim colour otherwise.
-fn header_fg(focused: bool, theme: &CompositorTheme) -> CellColor {
-    if focused {
+/// The colour of a panel's header title: its own accent while the panel is its
+/// sidebar's active panel, so the user can tell which of several stacked panels
+/// the sidebar returns to, and the dim colour otherwise.
+fn header_fg(lit: bool, theme: &CompositorTheme) -> CellColor {
+    if lit {
         theme.sidebar_header_active_fg.clone()
     } else {
         theme.sidebar_dim_fg.clone()
@@ -274,8 +274,8 @@ fn header_fg(focused: bool, theme: &CompositorTheme) -> CellColor {
 }
 
 /// The background of a panel's header bar.
-fn header_bg(focused: bool, theme: &CompositorTheme) -> CellColor {
-    if focused {
+fn header_bg(lit: bool, theme: &CompositorTheme) -> CellColor {
+    if lit {
         theme.sidebar_header_active_bg.clone()
     } else {
         theme.sidebar_header_bg.clone()
@@ -292,14 +292,14 @@ pub fn draw_header_bar(
     grid: &mut [Vec<RenderCell>],
     x: u16,
     text: &str,
-    focused: bool,
+    focus: PanelFocus,
     theme: &CompositorTheme,
 ) {
     let Some(cols) = grid.first().map(Vec::len) else {
         return;
     };
-    let fg = header_fg(focused, theme);
-    let bg = header_bg(focused, theme);
+    let fg = header_fg(focus.header_lit(), theme);
+    let bg = header_bg(focus.header_lit(), theme);
     fill_row(grid, 0, cols as u16, &fg, &bg);
     draw_text_with(grid, x, 0, text, fg, bg, true);
 }
@@ -309,10 +309,10 @@ pub fn draw_header_bar(
 pub fn draw_header(
     grid: &mut [Vec<RenderCell>],
     title: &str,
-    focused: bool,
+    focus: PanelFocus,
     theme: &CompositorTheme,
 ) {
-    draw_header_bar(grid, 1, &title.to_lowercase(), focused, theme);
+    draw_header_bar(grid, 1, &title.to_lowercase(), focus, theme);
 }
 
 /// A cursor and a viewport over a panel's rows.
@@ -517,8 +517,8 @@ pub fn pick_row(hit: Hit, selected: &mut usize) -> Option<usize> {
 /// Test helper shared by every panel: row 0 is one bar edge to edge in the
 /// state's bar colour with the title in the state's fg, row 1 has no bar.
 #[cfg(test)]
-pub fn assert_header_bar(grid: &[Vec<RenderCell>], focused: bool, theme: &CompositorTheme) {
-    let (want_bg, want_fg) = if focused {
+pub fn assert_header_bar(grid: &[Vec<RenderCell>], lit: bool, theme: &CompositorTheme) {
+    let (want_bg, want_fg) = if lit {
         (
             &theme.sidebar_header_active_bg,
             &theme.sidebar_header_active_fg,
@@ -527,7 +527,7 @@ pub fn assert_header_bar(grid: &[Vec<RenderCell>], focused: bool, theme: &Compos
         (&theme.sidebar_header_bg, &theme.sidebar_dim_fg)
     };
     for (x, cell) in grid[0].iter().enumerate() {
-        assert_eq!(&cell.bg, want_bg, "header cell {x} (focused={focused})");
+        assert_eq!(&cell.bg, want_bg, "header cell {x} (lit={lit})");
     }
     let title = grid[0].iter().position(|c| c.c != ' ').expect("a title");
     assert_eq!(&grid[0][title].fg, want_fg);
@@ -765,10 +765,14 @@ mod tests {
     #[test]
     fn the_header_bar_spans_the_row_and_follows_focus() {
         let theme = CompositorTheme::default();
-        for focused in [false, true] {
+        for (focus, lit) in [
+            (PanelFocus::Inactive, false),
+            (PanelFocus::Remembered, true),
+            (PanelFocus::Keyboard, true),
+        ] {
             let mut grid = vec![vec![RenderCell::default(); 12]; 3];
-            draw_header(&mut grid, "Agents", focused, &theme);
-            assert_header_bar(&grid, focused, &theme);
+            draw_header(&mut grid, "Agents", focus, &theme);
+            assert_header_bar(&grid, lit, &theme);
             assert_eq!(grid[0][1].c, 'a', "lowercased, one column in");
             assert!(
                 grid[2].iter().all(|c| c.bg == RenderCell::default().bg),
