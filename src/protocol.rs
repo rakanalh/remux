@@ -1444,6 +1444,12 @@ pub enum ServerMessage {
         /// optional on the wire for back-compat with older peers.
         #[serde(default)]
         dormant: Vec<String>,
+        /// Every pane id in the dormant sessions' layout trees. A client
+        /// verifying a restored View cell on this server tells a dormant pane
+        /// from a gone one with it. Empty from a server built before views
+        /// were restored, so a cell on one of its dormant panes reads as gone.
+        #[serde(default)]
+        dormant_panes: Vec<u64>,
     },
     /// A full snapshot of one pane's rendered screen, pushed to every client
     /// subscribed to `pane_id`. Independent of the client's foreground
@@ -4449,6 +4455,7 @@ mod tests {
                 is_current: false,
             }],
             dormant: vec!["saved-a".to_string()],
+            dormant_panes: vec![4, 5],
         };
         let encoded = encode_message(&msg).unwrap();
         let len = decode_message_length(encoded[..4].try_into().unwrap());
@@ -4458,7 +4465,9 @@ mod tests {
                 folders,
                 unfiled,
                 dormant,
+                dormant_panes,
             } => {
+                assert_eq!(dormant_panes, vec![4, 5]);
                 assert_eq!(folders.len(), 1);
                 assert_eq!(folders[0].name, "work");
                 assert_eq!(folders[0].sessions[0].name, "proj");

@@ -3488,6 +3488,76 @@ async fn subscribe_view_cells(
     Ok(())
 }
 
+/// One verification pass over the restored remote cells of `infos`, the raw
+/// `ViewList` (never the filtered cache, which hides views of unverified
+/// cells). See [`crate::client::view_verify`].
+async fn verify_view_cells(
+    mgr: &mut ConnectionManager,
+    verifier: &mut crate::client::view_verify::Verifier,
+    infos: &[crate::protocol::ViewInfo],
+) -> Result<()> {
+    use crate::client::view_verify::{pending_remote_cells, Step};
+    let cells = pending_remote_cells(infos);
+    if cells.is_empty() {
+        return Ok(());
+    }
+    let steps = verifier.plan(&cells, |r| mgr.remote_state(r), |r| mgr.has_remote(r));
+    for step in steps {
+        match step {
+            Step::Dial(remote) => {
+                log::info!("view verify: dialling remote '{remote}' to check restored view cells");
+                mgr.begin_connect_remote(&remote);
+            }
+            Step::AskTree(remote) => {
+                let conn = ConnId::Remote(remote);
+                if let Err(e) = mgr.send(&conn, ClientMessage::ListSessionTree).await {
+                    log::warn!("view verify: ListSessionTree to {conn:?} failed: {e}");
+                }
+            }
+            Step::Unreachable(remote) => {
+                log::info!("view verify: remote '{remote}' is unreachable");
+                send_view_verdicts(mgr, verifier.unreachable(&remote, &cells)).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Judge the pending cells on `remote` from a session tree it sent.
+async fn verify_view_cells_from_tree(
+    mgr: &mut ConnectionManager,
+    verifier: &mut crate::client::view_verify::Verifier,
+    infos: &[crate::protocol::ViewInfo],
+    remote: &str,
+    tree: &crate::client::view_verify::RemoteTree,
+) -> Result<()> {
+    let cells = crate::client::view_verify::pending_remote_cells(infos);
+    if cells.is_empty() {
+        return Ok(());
+    }
+    let verdicts = verifier.verdict(remote, &cells, tree);
+    send_view_verdicts(mgr, verdicts).await
+}
+
+async fn send_view_verdicts(
+    mgr: &mut ConnectionManager,
+    verdicts: Vec<crate::client::view_verify::Verdict>,
+) -> Result<()> {
+    for v in verdicts {
+        mgr.send(
+            &ConnId::Local,
+            ClientMessage::ViewCellsVerified {
+                id: v.view,
+                live: v.live,
+                dormant: v.dormant,
+                gone: v.gone,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Whether `conn` can be subscribed over right now, and if not, the short label
 /// a view cell on it should show ([`ViewCell::unavailable`]).
 ///
@@ -4718,15 +4788,22 @@ async fn run_client_loop(
     // (captured during the handshake). Nothing is displayed yet, so this only
     // populates the cache — enough for the switcher to list pre-existing shared
     // views immediately.
+    // The registry as the server last sent it, unfiltered: the verifier reads
+    // the cells `views` hides (`view_verify::is_shown`).
+    let mut raw_view_infos: Vec<crate::protocol::ViewInfo> = Vec::new();
+    let mut verifier = crate::client::view_verify::Verifier::default();
     if let Some(infos) = mgr.take_initial_view_infos() {
         views = infos
             .iter()
+            .filter(|info| crate::client::view_verify::is_shown(info))
             .map(|info| crate::client::view::ClientView::from_info(info, None))
             .collect();
+        raw_view_infos = infos;
     }
     // The startup `ViewList` was captured during the handshake and never
     // reaches the loop's `ViewList` arm, so the panels are fed from the seed.
     broadcast_views(&mut chrome, &views, active_view_id);
+    verify_view_cells(mgr, &mut verifier, &raw_view_infos).await?;
     // A view this terminal created (via `w n` / `w a`→new) and should enter as
     // soon as the resulting `ViewList` carries it. Set from the `ViewCreated`
     // ack (creator-only), consumed by the `ViewList` sync.
@@ -8676,6 +8753,7 @@ async fn run_client_loop(
                     Incoming::RemoteDialed(name, result) => {
                         let connected = mgr.finish_remote_dial(&name, result);
                         log::debug!("srv: RemoteDialed '{name}' connected={connected}");
+                        verify_view_cells(mgr, &mut verifier, &raw_view_infos).await?;
                         if let Some(av) = active_view {
                             subscribe_view_cells(mgr, &chrome, &renderer, &mut views[av], &view_border_style).await?;
                             paint_view(
@@ -8724,7 +8802,13 @@ async fn run_client_loop(
                         .await?
                         {
                             AfterDrop::ExitClient => return Ok(()),
-                            AfterDrop::Continue => continue,
+                            AfterDrop::Continue => {
+                                if let ConnId::Remote(remote) = &src {
+                                    verifier.connection_closed(remote);
+                                    verify_view_cells(mgr, &mut verifier, &raw_view_infos).await?;
+                                }
+                                continue;
+                            }
                         }
                     }
                 };
@@ -9374,8 +9458,12 @@ async fn run_client_loop(
                         }
                         renderer.flush()?;
                     }
-                    Some(ServerMessage::SessionTree { folders, unfiled, dormant }) => {
+                    Some(ServerMessage::SessionTree { folders, unfiled, dormant, dormant_panes }) => {
                         log::debug!("srv: SessionTree src={:?} folders={} unfiled={} dormant={}", src, folders.len(), unfiled.len(), dormant.len());
+                        if let ConnId::Remote(remote) = &src {
+                            let tree = crate::client::view_verify::RemoteTree::from_tree(&folders, &unfiled, &dormant_panes);
+                            verify_view_cells_from_tree(mgr, &mut verifier, &raw_view_infos, remote, &tree).await?;
+                        }
                         live_sessions.insert(
                             src.clone(),
                             folders
@@ -9990,6 +10078,8 @@ async fn run_client_loop(
                         // Only the local server owns the registry this client drives.
                         if matches!(src, ConnId::Local) {
                             log::debug!("srv: ViewList {} view(s)", view_infos.len());
+                            raw_view_infos = view_infos.clone();
+                            verify_view_cells(mgr, &mut verifier, &raw_view_infos).await?;
                             // The displayed view's pane set BEFORE the rebuild, for
                             // the subscribe/unsubscribe diff. Keyed by (conn, pane):
                             // a pane still aliased by any surviving cell must keep its
@@ -10009,6 +10099,7 @@ async fn run_client_loop(
                             let old_views = std::mem::take(&mut views);
                             views = view_infos
                                 .iter()
+                                .filter(|info| crate::client::view_verify::is_shown(info))
                                 .map(|info| {
                                     let prev = old_views.iter().find(|v| v.id == info.id);
                                     crate::client::view::ClientView::from_info(info, prev)

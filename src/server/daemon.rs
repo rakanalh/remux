@@ -10780,11 +10780,13 @@ async fn send_session_tree_to(
         return;
     }
 
-    let dormant_names: Vec<String> = {
+    let (dormant_names, dormant_panes) = {
         let d = dormant.lock().await;
         let mut names: Vec<String> = d.state.sessions.keys().cloned().collect();
         names.sort();
-        names
+        let mut panes: Vec<PaneId> = d.state.layout_pane_ids().into_iter().collect();
+        panes.sort_unstable();
+        (names, panes)
     };
 
     let st = state.lock().await;
@@ -10865,6 +10867,7 @@ async fn send_session_tree_to(
             folders,
             unfiled,
             dormant: dormant_names.clone(),
+            dormant_panes: dormant_panes.clone(),
         });
     }
 }

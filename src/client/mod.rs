@@ -18,4 +18,5 @@ pub mod ssh_stderr;
 pub mod terminal;
 pub mod tree_model;
 pub mod view;
+pub mod view_verify;
 pub mod whichkey;

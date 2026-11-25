@@ -2340,9 +2340,20 @@ impl ServerState {
         }
         folders.sort_by(|a, b| a.name.cmp(&b.name));
 
+        // A session whose folder does not list it is in no folder entry. It is
+        // listed unfiled, so that no tree ever omits a live session: a client
+        // verifying a restored View cell reads a pane missing from the tree as
+        // gone and deletes the cell.
+        let filed: HashSet<&str> = self
+            .folders
+            .values()
+            .flat_map(|f| f.session_ids.iter())
+            .filter(|id| self.sessions.contains_key(*id))
+            .map(String::as_str)
+            .collect();
         let mut unfiled = Vec::new();
         for session in self.sessions.values() {
-            if session.folder.is_none() {
+            if session.folder.is_none() || !filed.contains(session.name.as_str()) {
                 unfiled.push(build_entry(session));
             }
         }
@@ -3926,6 +3937,48 @@ mod tests {
         assert!(deserialized.sessions.contains_key("s1"));
         assert!(deserialized.sessions.contains_key("s2"));
         assert!(deserialized.folders.contains_key("work"));
+    }
+
+    #[test]
+    fn every_session_and_pane_is_in_the_tree_even_with_a_broken_folder() {
+        let mut st = ServerState::new();
+        let mode = LayoutMode::Grid(GridLayout);
+        st.create_session("plain", None, BorderStyle::ZellijStyle, mode.clone())
+            .unwrap();
+        st.create_session(
+            "filed",
+            Some("work"),
+            BorderStyle::ZellijStyle,
+            mode.clone(),
+        )
+        .unwrap();
+        st.create_session("lost", Some("work"), BorderStyle::ZellijStyle, mode.clone())
+            .unwrap();
+        st.create_session("orphan", Some("gone"), BorderStyle::ZellijStyle, mode)
+            .unwrap();
+        st.folders
+            .get_mut("work")
+            .unwrap()
+            .session_ids
+            .retain(|s| s != "lost");
+        st.folders.remove("gone");
+        let (folders, unfiled) =
+            st.build_session_tree(None, &HashMap::new(), &HashMap::new(), &HashMap::new());
+        let listed: Vec<&SessionTreeEntry> = folders
+            .iter()
+            .flat_map(|f| f.sessions.iter())
+            .chain(unfiled.iter())
+            .collect();
+        let mut names: Vec<&str> = listed.iter().map(|s| s.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["filed", "lost", "orphan", "plain"]);
+        let panes: HashSet<PaneId> = listed
+            .iter()
+            .flat_map(|s| s.tabs.iter())
+            .flat_map(|t| t.panes.iter())
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(panes, st.layout_pane_ids());
     }
 
     #[test]

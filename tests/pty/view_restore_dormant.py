@@ -141,7 +141,9 @@ def main():
         c.close()
         t.pump(1.5)
         t.send("printf 'LIVE:%s\\n' alpha\r", 0.5)
-        live = wait_for(t, "LIVE:alpha", 6.0)
+        # Read with the status bar: typed into a plain session, the same line
+        # would print the marker with no View on screen.
+        live = in_view and wait_for(t, "LIVE:alpha", 6.0) and VIEW in t.cell_rows()[-1]
         check(live, "after the resurrect the cell streams what its pane printed")
         check(not screen_has(t, "session not restored"), "and the label is gone")
         check(not screen_has(t, "pane closed"), "and it never read 'pane closed'")
