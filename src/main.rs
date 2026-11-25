@@ -8030,7 +8030,11 @@ async fn run_client_loop(
                                 } else {
                                     views[av].focused
                                 };
-                                if let Some(cell) = views[av].cells.get(target) {
+                                // A pending cell's pane is not known to be the
+                                // one saved, so it is never scrolled.
+                                if let Some(cell) =
+                                    views[av].cells.get(target).filter(|c| c.pending.is_none())
+                                {
                                     let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
                                     // The wheel position in the cell's content
                                     // coordinates: the server needs it to build a

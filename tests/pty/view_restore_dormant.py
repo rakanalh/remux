@@ -11,6 +11,9 @@ client paints, so this drives the real client:
      and the server restarts with `remux stop` and a relaunch on the same dirs;
   2  the real client enters the View from the switcher: the cell reads
      `session not restored`, never `pane closed`;
+     A wheel over the cell sends no `ScrollPane`: server.log names every
+     inbound message, so the line count is the evidence. Then a wheel over the
+     live cell after the resurrect must send one, which proves the probe;
   3  a frame client resurrects `nap`; keys typed into the View reach the
      resurrected pane, which prints a marker it assembles itself
      (`printf 'LIVE:%s' alpha` typed, `LIVE:alpha` searched for), without
@@ -126,6 +129,11 @@ def main():
             t.dump("not in view")
         check(screen_has(t, "session not restored"), "the dormant cell reads 'session not restored'")
         check(not screen_has(t, "pane closed"), "and never 'pane closed'")
+        wheel = f"\x1b[<64;{t.cols // 2};{t.rows // 2}M"
+        scrolls = srv.log().count("ScrollPane")
+        t.send(wheel, 0.8)
+        check(srv.log().count("ScrollPane") == scrolls,
+              "a wheel over the pending cell sends no ScrollPane")
 
         c = frame(srv)
         c.send({"ResurrectSession": {"name": "nap"}})
@@ -137,6 +145,10 @@ def main():
         check(live, "after the resurrect the cell streams what its pane printed")
         check(not screen_has(t, "session not restored"), "and the label is gone")
         check(not screen_has(t, "pane closed"), "and it never read 'pane closed'")
+        scrolls = srv.log().count("ScrollPane")
+        t.send(wheel, 0.8)
+        check(srv.log().count("ScrollPane") > scrolls,
+              "a wheel over the live cell sends ScrollPane (the probe can see one)")
         check(t.alive(), "the client is alive")
         logs = t.log("client") + t.log("server")
         check("panicked at" not in logs, "no panic in either log")
