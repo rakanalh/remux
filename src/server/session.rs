@@ -50,14 +50,15 @@ pub struct ServerState {
     pub sessions: HashMap<SessionId, Session>,
     next_pane_id: u64,
     next_tab_id: u64,
-    /// The server-owned shared-view registry. Runtime-only: views alias live
-    /// panes and are meaningless once a session is dormant/restored, so they are
-    /// never persisted (`#[serde(skip)]`) — a restarted server starts with none.
-    #[serde(skip)]
+    /// The server-owned shared-view registry, persisted with the sessions. A
+    /// restore keeps it verbatim; the daemon then prunes the cells whose pane
+    /// did not come back. `#[serde(default)]` because a file written before
+    /// views were persisted has no such key.
+    #[serde(default)]
     pub views: Vec<ServerView>,
-    /// Monotonic source for [`ViewId`]s. Runtime-only (see `views`); guarded to
-    /// stay 1-based even after a deserialize resets it to 0.
-    #[serde(skip)]
+    /// Monotonic source for [`ViewId`]s. Guarded to stay 1-based, because a
+    /// file without the key deserializes it as 0.
+    #[serde(default)]
     next_view_id: ViewId,
 }
 
@@ -849,7 +850,7 @@ impl ServerState {
 
     // -- Shared view registry ------------------------------------------------
     //
-    // Pure mutators over the runtime-only view registry. Each returns enough for
+    // Pure mutators over the view registry. Each returns enough for
     // the daemon to decide what to send; the daemon owns the `ViewList`
     // broadcast. `find_view_mut` centralises the fail-silent "unknown id" path
     // so every handler is index/id safe (no panics on a stale view/cell id).
@@ -1178,6 +1179,34 @@ impl ServerState {
         if self.next_tab_id <= max_tab {
             self.next_tab_id = max_tab + 1;
         }
+        self.ensure_view_counters();
+    }
+
+    /// Raise the view id counter above every view's id, and each view's cell
+    /// id counter above its cells' ids. A client keys its cache by [`ViewId`]
+    /// and a cell by [`CellId`], so a reused id would alias a deleted one.
+    fn ensure_view_counters(&mut self) {
+        let max_view = self.views.iter().map(|v| v.id).max().unwrap_or(0);
+        if self.next_view_id <= max_view {
+            self.next_view_id = max_view + 1;
+        }
+        for v in &mut self.views {
+            let max_cell = v.cells.iter().map(|c| c.id).max().unwrap_or(0);
+            if v.next_cell_id <= max_cell {
+                v.next_cell_id = max_cell + 1;
+            }
+        }
+    }
+
+    /// Move the view registry of a loaded state into this one, leaving `other`
+    /// with none. The dormant store must hold no views: a resurrect merges a
+    /// dormant session into live state, and a view still in the store could
+    /// come back after it was deleted.
+    pub fn adopt_views_from(&mut self, other: &mut ServerState) {
+        self.views = std::mem::take(&mut other.views);
+        self.next_view_id = self.next_view_id.max(other.next_view_id);
+        other.next_view_id = 1;
+        self.ensure_view_counters();
     }
 
     /// Never issue a pane id at or below `id` from now on.
@@ -2217,6 +2246,87 @@ mod tests {
     }
 
     // -- Shared view registry (Phase 2: logic moved here from the client) -----
+
+    fn reload(st: &ServerState) -> ServerState {
+        let mut loaded: ServerState =
+            serde_json::from_str(&serde_json::to_string(st).unwrap()).unwrap();
+        loaded.ensure_id_counters();
+        loaded
+    }
+
+    #[test]
+    fn views_survive_a_serde_round_trip() {
+        let mut st = ServerState::new();
+        let id = st.view_create("V".into(), &EnabledLayouts::default());
+        st.view_add_cells(
+            id,
+            vec![
+                (ConnDescriptor::Local, 4),
+                (ConnDescriptor::Remote("mini".into()), 9),
+            ],
+        );
+        st.view_set_focus(id, st.views[0].cells[1].id);
+        st.view_cycle_layout(id, &EnabledLayouts::default());
+        let loaded = reload(&st);
+        assert_eq!(loaded.views.len(), 1);
+        let (a, b) = (&st.views[0], &loaded.views[0]);
+        assert_eq!((a.id, &a.name, a.focused), (b.id, &b.name, b.focused));
+        assert_eq!(a.layout_name(), b.layout_name());
+        let cells = |v: &ServerView| {
+            v.cells
+                .iter()
+                .map(|c| (c.id, c.conn.clone(), c.pane_id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cells(a), cells(b));
+    }
+
+    #[test]
+    fn a_loaded_registry_never_reissues_a_view_or_cell_id() {
+        let mut st = ServerState::new();
+        let id = st.view_create("V".into(), &EnabledLayouts::default());
+        st.view_add_cells(
+            id,
+            vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+        );
+        let mut json: serde_json::Value = serde_json::to_value(&st).unwrap();
+        json["next_view_id"] = 0.into();
+        json["views"][0]["next_cell_id"] = 0.into();
+        let mut loaded: ServerState = serde_json::from_value(json).unwrap();
+        loaded.ensure_id_counters();
+        let fresh = loaded.view_create("W".into(), &EnabledLayouts::default());
+        assert!(fresh > id);
+        loaded.view_add_cells(id, vec![(ConnDescriptor::Local, 3)]);
+        let ids: Vec<CellId> = loaded.views[0].cells.iter().map(|c| c.id).collect();
+        assert!(ids[2] > ids[0].max(ids[1]), "{ids:?}");
+    }
+
+    #[test]
+    fn a_state_with_no_views_key_loads_an_empty_registry() {
+        let mut json: serde_json::Value = serde_json::to_value(ServerState::new()).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("views");
+        obj.remove("next_view_id");
+        let mut loaded: ServerState = serde_json::from_value(json).unwrap();
+        loaded.ensure_id_counters();
+        assert!(loaded.views.is_empty());
+        assert_eq!(
+            loaded.view_create("V".into(), &EnabledLayouts::default()),
+            1
+        );
+    }
+
+    #[test]
+    fn adopting_views_empties_the_source() {
+        let mut dormant = ServerState::new();
+        let id = dormant.view_create("V".into(), &EnabledLayouts::default());
+        dormant.view_add_cells(id, vec![(ConnDescriptor::Local, 7)]);
+        let mut live = ServerState::new();
+        live.adopt_views_from(&mut dormant);
+        assert!(dormant.views.is_empty());
+        assert_eq!(live.views.len(), 1);
+        assert!(live.view_create("W".into(), &EnabledLayouts::default()) > id);
+    }
 
     #[test]
     fn view_add_cells_assigns_ids_and_splices_custom_tree() {

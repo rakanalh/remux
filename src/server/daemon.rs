@@ -6015,9 +6015,11 @@ impl RemuxServer {
                         // Reserve live id space above the whole dormant id range
                         // so sessions created before a resurrect never collide
                         // with dormant pane/tab ids in the global pane map.
+                        let mut persisted = persisted;
                         {
                             let mut st = server.state.lock().await;
                             st.reserve_ids_above(&persisted.state);
+                            st.adopt_views_from(&mut persisted.state);
                         }
                         let mut d = server.dormant.lock().await;
                         *d = persisted;
@@ -7914,8 +7916,9 @@ entries={} error={:?} truncated={}",
 
         // -- Shared View intents --------------------------------------------
         // Each mutates the server-owned registry (behind the `state` lock) then
-        // broadcasts the full `ViewList` to every connected client via the one
-        // helper. `ViewCreate` additionally acks the creator directly.
+        // broadcasts the full `ViewList` to every connected client and saves,
+        // through `view_registry_changed`. A request that changes nothing does
+        // neither. `ViewCreate` additionally acks the creator directly.
         ClientMessage::ViewCreate { name } => {
             let id = {
                 let mut st = state.lock().await;
@@ -7927,7 +7930,7 @@ entries={} error={:?} truncated={}",
                     let _ = conn.tx.send(ServerMessage::ViewCreated { id });
                 }
             }
-            broadcast_view_list(state, clients, config).await;
+            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewDelete { id } => {
@@ -7935,7 +7938,7 @@ entries={} error={:?} truncated={}",
                 let mut st = state.lock().await;
                 st.view_delete(id);
             }
-            broadcast_view_list(state, clients, config).await;
+            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewRename { id, name } => {
@@ -7943,7 +7946,7 @@ entries={} error={:?} truncated={}",
                 let mut st = state.lock().await;
                 st.view_rename(id, name);
             }
-            broadcast_view_list(state, clients, config).await;
+            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewAddCells { id, cells } => {
@@ -7951,7 +7954,7 @@ entries={} error={:?} truncated={}",
                 let mut st = state.lock().await;
                 st.view_add_cells(id, cells);
             }
-            broadcast_view_list(state, clients, config).await;
+            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewRemoveCell { id, cell_id } => {
@@ -7959,7 +7962,7 @@ entries={} error={:?} truncated={}",
                 let mut st = state.lock().await;
                 st.view_remove_cell(id, cell_id);
             }
-            broadcast_view_list(state, clients, config).await;
+            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewSetFocus { id, cell_id } => {
@@ -7967,7 +7970,7 @@ entries={} error={:?} truncated={}",
                 let mut st = state.lock().await;
                 st.view_set_focus(id, cell_id);
             }
-            broadcast_view_list(state, clients, config).await;
+            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewCycleLayout { id } => {
@@ -7975,7 +7978,7 @@ entries={} error={:?} truncated={}",
                 let mut st = state.lock().await;
                 st.view_cycle_layout(id, &config.layouts);
             }
-            broadcast_view_list(state, clients, config).await;
+            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ListViewLayouts { request, id } => {
@@ -8001,7 +8004,7 @@ entries={} error={:?} truncated={}",
                 st.view_set_layout(id, name, &config.layouts)
             };
             match outcome {
-                Ok(true) => broadcast_view_list(state, clients, config).await,
+                Ok(true) => view_registry_changed(state, panes, clients, config, dormant).await,
                 Ok(false) => {}
                 Err(why) => {
                     log::info!("server: ViewSetLayout id={id} name={name:?} refused: {why}");
@@ -8016,7 +8019,7 @@ entries={} error={:?} truncated={}",
                 st.view_toggle_zoom(id, mode)
             };
             match outcome {
-                Ok(()) => broadcast_view_list(state, clients, config).await,
+                Ok(()) => view_registry_changed(state, panes, clients, config, dormant).await,
                 Err(why) => {
                     log::info!("server: ViewToggleZoom id={id} mode={mode:?} refused: {why}");
                 }
@@ -8029,7 +8032,7 @@ entries={} error={:?} truncated={}",
                 st.view_release_float(id)
             };
             if released {
-                broadcast_view_list(state, clients, config).await;
+                view_registry_changed(state, panes, clients, config, dormant).await;
             }
             Ok(())
         }
@@ -8038,7 +8041,7 @@ entries={} error={:?} truncated={}",
                 let mut st = state.lock().await;
                 st.view_set_master(id);
             }
-            broadcast_view_list(state, clients, config).await;
+            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewResizeCell {
@@ -8051,7 +8054,7 @@ entries={} error={:?} truncated={}",
                 let mut st = state.lock().await;
                 st.view_resize_cell(id, cell_id, dir, amount);
             }
-            broadcast_view_list(state, clients, config).await;
+            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewMoveCell { id, cell_id, dir } => {
@@ -8060,7 +8063,7 @@ entries={} error={:?} truncated={}",
                 let mut st = state.lock().await;
                 st.view_move_cell(id, cell_id, dir, area);
             }
-            broadcast_view_list(state, clients, config).await;
+            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
     }
@@ -15751,6 +15754,20 @@ async fn broadcast_view_list(
     for conn in cls.values() {
         let _ = conn.tx.send(msg.clone());
     }
+}
+
+/// Broadcast the registry after a change and save it, so a View outlives a
+/// server restart. `save_if_enabled` takes `state` and then `panes`, so no lock
+/// may be held here.
+async fn view_registry_changed(
+    state: &Arc<Mutex<ServerState>>,
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+    config: &Arc<Config>,
+    dormant: &DormantStore,
+) {
+    broadcast_view_list(state, clients, config).await;
+    save_if_enabled(state, panes, config, dormant).await;
 }
 
 /// A reference area for view geometry (the `find_neighbor` search in
