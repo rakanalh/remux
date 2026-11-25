@@ -8037,6 +8037,32 @@ entries={} error={:?} truncated={}",
             }
             Ok(())
         }
+        ClientMessage::ViewCellsVerified {
+            id,
+            ref live,
+            dormant: ref asleep,
+            ref gone,
+        } => {
+            let outcome = {
+                let mut st = state.lock().await;
+                st.view_apply_verdict(id, live, asleep, gone)
+            };
+            if outcome.changed() {
+                log::info!(
+                    "view restore: verdict on view {id}: {} live, {} dormant, {} gone{}",
+                    outcome.live,
+                    outcome.dormant,
+                    outcome.gone,
+                    if outcome.view_dropped {
+                        ", view dropped"
+                    } else {
+                        ""
+                    }
+                );
+                view_registry_changed(state, panes, clients, config, dormant).await;
+            }
+            Ok(())
+        }
         ClientMessage::ViewSetMaster { id } => {
             {
                 let mut st = state.lock().await;
@@ -18558,12 +18584,14 @@ async fn settle_restored_views(server: &RemuxServer) {
         log::info!("view restore: view {id} dropped, no cells left");
     }
     log::info!(
-        "view restore: {} view(s), {} cell(s), dropped {} cell(s) and {} view(s), {} cell(s) dormant",
+        "view restore: {} view(s), {} cell(s), dropped {} cell(s) and {} view(s), \
+         {} cell(s) dormant, {} remote cell(s) unverified",
         report.views,
         report.cells,
         report.dropped_cells,
         report.dropped_views.len(),
-        report.dormant_cells
+        report.dormant_cells,
+        report.unverified_cells
     );
     if report.changed() {
         save_if_enabled(

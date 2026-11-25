@@ -235,7 +235,13 @@ pub enum ConnDescriptor {
 /// 25 -> 26: [`RemuxCommand::PaneClear`], [`RemuxCommand::PaneClearScrollback`]
 /// and [`ClientMessage::ClearPaneScrollback`]. A 25 server cannot decode any of
 /// them and drops the connection.
-pub const PROTOCOL_VERSION: u32 = 26;
+///
+/// 26 -> 27: Views survive a restart. Adds [`ClientMessage::ViewCellsVerified`],
+/// a client's verdict on the remote cells a restore could not check. A 26
+/// server cannot decode it and drops the connection. The fields added with it
+/// ([`CellInfo`]'s `pending`, and the others the restore needs) are all
+/// `#[serde(default)]`.
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// Full build version string ("0.1.0+<githash>") used in Hello/Welcome so
 /// version skew between rebuilt binaries is detectable. Falls back to
@@ -752,6 +758,21 @@ pub enum ClientMessage {
         id: ViewId,
         #[serde(default)]
         mode: Option<crate::config::ZoomMode>,
+    },
+    /// A client's verdict on the pending Remote cells of view `id`, after it
+    /// checked them against the remote: `live` cells stream, `dormant` cells
+    /// wait for their session's resurrect, `gone` cells are removed, and a view
+    /// left with no cell is deleted. Only a Remote cell still pending is
+    /// touched, so the first verdict wins; anything else is ignored and
+    /// broadcasts nothing.
+    ViewCellsVerified {
+        id: ViewId,
+        #[serde(default)]
+        live: Vec<CellId>,
+        #[serde(default)]
+        dormant: Vec<CellId>,
+        #[serde(default)]
+        gone: Vec<CellId>,
     },
     /// End view `id`'s float zoom, if it has one, leaving a fullscreen zoom
     /// alone. Unlike a toggle it cannot take a zoom, so a press that crosses
@@ -4586,6 +4607,12 @@ mod tests {
                 mode: Some(crate::config::ZoomMode::Float),
             },
             ClientMessage::ViewReleaseFloat { id: 7 },
+            ClientMessage::ViewCellsVerified {
+                id: 7,
+                live: vec![1],
+                dormant: vec![2],
+                gone: vec![3, 4],
+            },
             ClientMessage::ViewSetMaster { id: 7 },
             ClientMessage::ViewResizeCell {
                 id: 7,
@@ -4802,11 +4829,12 @@ mod tests {
     }
 
     /// A peer on 23 drops the `mode` of a `ViewToggleZoom` without an error,
-    /// a peer on 24 cannot decode `TabMoveToSession`, and a peer on 25 cannot
-    /// decode the pane clears, so the handshake has to refuse each pairing.
+    /// a peer on 24 cannot decode `TabMoveToSession`, a peer on 25 cannot
+    /// decode the pane clears, and a peer on 26 cannot decode
+    /// `ViewCellsVerified`, so the handshake has to refuse each pairing.
     #[test]
-    fn protocol_version_is_26_for_the_pane_clears() {
-        assert_eq!(PROTOCOL_VERSION, 26);
+    fn protocol_version_is_27_for_view_restore() {
+        assert_eq!(PROTOCOL_VERSION, 27);
     }
 
     #[test]

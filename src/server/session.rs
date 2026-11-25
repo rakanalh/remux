@@ -216,6 +216,8 @@ pub struct ViewPruneReport {
     pub dropped_cells: usize,
     /// Kept cells marked [`CellPending::Dormant`].
     pub dormant_cells: usize,
+    /// Remote cells marked [`CellPending::Unverified`].
+    pub unverified_cells: usize,
     /// `(view, cells kept, cells before)` for each view that lost a cell and
     /// still has one.
     pub pruned_views: Vec<(ViewId, usize, usize)>,
@@ -226,6 +228,22 @@ pub struct ViewPruneReport {
 impl ViewPruneReport {
     pub fn changed(&self) -> bool {
         self.dropped_cells > 0 || !self.dropped_views.is_empty()
+    }
+}
+
+/// What [`ServerState::view_apply_verdict`] changed.
+#[derive(Debug, Default, PartialEq)]
+pub struct VerdictOutcome {
+    pub live: usize,
+    pub dormant: usize,
+    pub gone: usize,
+    /// The view lost its last cell and was deleted.
+    pub view_dropped: bool,
+}
+
+impl VerdictOutcome {
+    pub fn changed(&self) -> bool {
+        self.live + self.dormant + self.gone > 0
     }
 }
 
@@ -949,6 +967,56 @@ impl ServerState {
         changed
     }
 
+    /// Apply one client's verdict on the pending Remote cells of view `id`:
+    /// `live` clears the marker, `dormant` marks the cell
+    /// [`CellPending::Dormant`], and `gone` removes it, deleting the view when
+    /// no cell is left. Only a Remote cell that is still pending is touched, so
+    /// the first verdict for a cell wins and a repeat, a Local cell, an
+    /// unknown cell or an unknown view change nothing. Every connected client
+    /// verifies on its own, and this guard is what makes that safe.
+    pub fn view_apply_verdict(
+        &mut self,
+        id: ViewId,
+        live: &[CellId],
+        dormant: &[CellId],
+        gone: &[CellId],
+    ) -> VerdictOutcome {
+        let mut out = VerdictOutcome::default();
+        let Some(v) = self.find_view_mut(id) else {
+            return out;
+        };
+        let pending_remote = |v: &ServerView, cell_id: CellId| {
+            v.cells.iter().position(|c| {
+                c.id == cell_id && c.conn != ConnDescriptor::Local && c.pending.is_some()
+            })
+        };
+        for &cell_id in live {
+            if let Some(i) = pending_remote(v, cell_id) {
+                v.cells[i].pending = None;
+                out.live += 1;
+            }
+        }
+        for &cell_id in dormant {
+            if let Some(i) = pending_remote(v, cell_id) {
+                if v.cells[i].pending != Some(CellPending::Dormant) {
+                    v.cells[i].pending = Some(CellPending::Dormant);
+                    out.dormant += 1;
+                }
+            }
+        }
+        for &cell_id in gone {
+            if pending_remote(v, cell_id).is_some() {
+                v.remove_cell(cell_id);
+                out.gone += 1;
+            }
+        }
+        if out.gone > 0 && v.cells.is_empty() {
+            self.views.retain(|v| v.id != id);
+            out.view_dropped = true;
+        }
+        out
+    }
+
     /// Delete view `id`. Fail-silent if absent.
     pub fn view_delete(&mut self, id: ViewId) {
         self.views.retain(|v| v.id != id);
@@ -1008,8 +1076,10 @@ impl ServerState {
     /// [`CellPending::Dormant`] until its session is resurrected. `live` and
     /// `dormant` are the pane ids in the layout trees of the live and of the
     /// dormant sessions. Popup panes are in neither, because a popup is not
-    /// restored. Remote cells are left alone, because only a client can reach
-    /// a remote. Runs once, at startup.
+    /// restored. Every Remote cell is kept and marked
+    /// [`CellPending::Unverified`], because only a client can reach a remote;
+    /// a client's [`Self::view_apply_verdict`] resolves it. Runs once, at
+    /// startup.
     pub fn prune_restored_views(
         &mut self,
         live: &HashSet<PaneId>,
@@ -1032,7 +1102,10 @@ impl ServerState {
                 v.remove_cell(*cell_id);
             }
             for c in &mut v.cells {
-                if c.conn == ConnDescriptor::Local && !live.contains(&c.pane_id) {
+                if c.conn != ConnDescriptor::Local {
+                    c.pending = Some(CellPending::Unverified);
+                    report.unverified_cells += 1;
+                } else if !live.contains(&c.pane_id) {
                     c.pending = Some(CellPending::Dormant);
                     report.dormant_cells += 1;
                 }
@@ -2522,6 +2595,7 @@ mod tests {
         let report = st.prune_restored_views(&set(&[1]), &set(&[2]));
         assert_eq!(pane_ids_of(&st.views[0]), vec![1, 2, 2]);
         assert!(!report.changed());
+        assert_eq!(report.unverified_cells, 1);
         let report = st.prune_restored_views(&set(&[]), &set(&[]));
         assert_eq!(st.views[0].cells.len(), 1);
         assert_eq!(
@@ -2538,8 +2612,100 @@ mod tests {
         st.view_add_cells(id, vec![(ConnDescriptor::Remote("mini".into()), 2)]);
         let report = st.prune_restored_views(&set(&[1]), &set(&[2]));
         let pending: Vec<_> = st.views[0].cells.iter().map(|c| c.pending).collect();
-        assert_eq!(pending, vec![None, Some(CellPending::Dormant), None]);
+        assert_eq!(
+            pending,
+            vec![
+                None,
+                Some(CellPending::Dormant),
+                Some(CellPending::Unverified)
+            ]
+        );
         assert_eq!(report.dormant_cells, 1);
+        assert_eq!(report.unverified_cells, 1);
+    }
+
+    /// A view with Local cells on panes 1 and 2 and Remote cells on `mini`
+    /// panes 7, 8 and 9, as a restore leaves it: pane 2 dormant, every
+    /// remote cell unverified. Returns the view id and the cell ids.
+    fn restored_mixed_view() -> (ServerState, ViewId, Vec<CellId>) {
+        let mut st = view_of(&[1, 2]);
+        let id = st.views[0].id;
+        let mini = || ConnDescriptor::Remote("mini".into());
+        st.view_add_cells(id, vec![(mini(), 7), (mini(), 8), (mini(), 9)]);
+        st.prune_restored_views(&set(&[1]), &set(&[2]));
+        let cells = st.views[0].cells.iter().map(|c| c.id).collect();
+        (st, id, cells)
+    }
+
+    fn pending_of(st: &ServerState) -> Vec<Option<CellPending>> {
+        st.views[0].cells.iter().map(|c| c.pending).collect()
+    }
+
+    #[test]
+    fn a_verdict_resolves_each_pending_remote_cell_once() {
+        let (mut st, id, c) = restored_mixed_view();
+        let out = st.view_apply_verdict(id, &[c[2]], &[c[3]], &[c[4]]);
+        assert_eq!(
+            out,
+            VerdictOutcome {
+                live: 1,
+                dormant: 1,
+                gone: 1,
+                view_dropped: false
+            }
+        );
+        assert_eq!(
+            pending_of(&st),
+            vec![
+                None,
+                Some(CellPending::Dormant),
+                None,
+                Some(CellPending::Dormant)
+            ]
+        );
+        assert!(!st
+            .view_apply_verdict(id, &[c[2]], &[c[3]], &[c[4]])
+            .changed());
+    }
+
+    #[test]
+    fn a_verdict_never_touches_a_local_cell_or_a_resolved_one() {
+        let (mut st, id, c) = restored_mixed_view();
+        st.view_apply_verdict(id, &[c[2]], &[], &[]);
+        let out = st.view_apply_verdict(id, &[c[0], c[1]], &[c[0]], &[c[0], c[1], c[2]]);
+        assert!(!out.changed(), "{out:?}");
+        assert_eq!(st.views[0].cells.len(), 5);
+        assert_eq!(st.views[0].cells[1].pending, Some(CellPending::Dormant));
+    }
+
+    #[test]
+    fn a_verdict_for_an_unknown_view_or_cell_changes_nothing() {
+        let (mut st, id, _) = restored_mixed_view();
+        assert!(!st.view_apply_verdict(id + 9, &[1], &[2], &[3]).changed());
+        assert!(!st.view_apply_verdict(id, &[99], &[98], &[97]).changed());
+        assert_eq!(st.views[0].cells.len(), 5);
+    }
+
+    #[test]
+    fn a_dormant_remote_cell_can_still_go_live_or_gone() {
+        let (mut st, id, c) = restored_mixed_view();
+        st.view_apply_verdict(id, &[], &[c[2], c[3]], &[]);
+        assert!(!st.view_apply_verdict(id, &[], &[c[2]], &[]).changed());
+        assert_eq!(st.view_apply_verdict(id, &[c[2]], &[], &[c[3]]).gone, 1);
+        assert_eq!(st.views[0].cells.len(), 4);
+        assert_eq!(st.views[0].cells[2].pending, None);
+    }
+
+    #[test]
+    fn a_gone_verdict_deletes_the_view_it_empties() {
+        let mut st = ServerState::new();
+        let id = st.view_create("R".into(), &EnabledLayouts::default());
+        st.view_add_cells(id, vec![(ConnDescriptor::Remote("mini".into()), 3)]);
+        st.prune_restored_views(&set(&[]), &set(&[]));
+        let cell = st.views[0].cells[0].id;
+        let out = st.view_apply_verdict(id, &[], &[], &[cell]);
+        assert!(out.view_dropped);
+        assert!(st.views.is_empty());
     }
 
     #[test]

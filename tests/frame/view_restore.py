@@ -25,6 +25,22 @@ dormant          with `automatic_restore = false`, a cell on a dormant session's
                  with the marker cleared, and `SubscribePane` then answers
                  `PaneContent`, not `PaneExited`.
 
+The `verdict_*` cases share one rig and run in the order listed, with `automatic_restore = false` so that
+the View's Local cell is itself pending (`Dormant`) and only the Local check
+can keep a verdict off it. Its Remote cells name a remote `mini` that does not
+exist: the server never resolves a remote itself, so none is needed. Client A
+sends each verdict; client B must receive exactly one `ViewList` for a verdict
+that changes something and none for one that does not.
+
+verdict_pending  after the restart every Remote cell is `Unverified` and the
+                 Local one is `Dormant`, never `Unverified`.
+verdict_apply    `live` clears a marker, `dormant` sets `Dormant`, `gone`
+                 removes the cell from the list and from `state.json`.
+verdict_noop     a repeat, a verdict on the Local cell, on a resolved cell, on
+                 an unknown cell and on an unknown View change nothing.
+verdict_late     a later `live` or `gone` for a `Dormant` remote cell applies.
+verdict_last     `gone` for a View's only cells deletes the View.
+
 Run:  python3 tests/frame/view_restore.py [case ...]
 """
 import json
@@ -365,6 +381,126 @@ def dormant():
         srv.kill()
 
 
+class VerdictRig:
+    """One restarted server holding View `mixed` (one Local cell, four Remote
+    cells on `mini` panes 7, 8, 9, 10) and View `remote` (two Remote cells)."""
+
+    def __init__(self):
+        self.srv = server("verdict", restore=False)
+        c, _ = connect(self.srv)
+        local = session_panes(c, splits=0)
+        mini = lambda p: [{"Remote": "mini"}, p]  # noqa: E731
+        self.mixed = make_view(c, "Mixed", [["Local", local[0]]] + [mini(p) for p in (7, 8, 9, 10)])
+        self.remote = make_view(c, "Remote", [mini(11), mini(12)])
+        c.close()
+        self.srv.restart()
+        self.a, self.views = connect(self.srv)
+        self.b, _ = connect(self.srv)
+        v = find(self.views, self.mixed)
+        self.local_cell = v["cells"][0]["id"]
+        self.r = [x["id"] for x in v["cells"][1:]]
+        self.rr = [x["id"] for x in find(self.views, self.remote)["cells"]]
+
+    def verdict(self, vid, live=(), dormant=(), gone=()):
+        """Send one verdict from A; return the ViewLists B received for it."""
+        self.b.drain(0.2)
+        self.a.send({"ViewCellsVerified": {"id": vid, "live": list(live),
+                                           "dormant": list(dormant), "gone": list(gone)}})
+        self.a.drain(0.4)
+        return view_lists(self.b.drain(0.6))
+
+    def close(self):
+        self.a.close()
+        self.b.close()
+        self.srv.kill()
+
+
+RIG = None
+
+
+def rig():
+    global RIG
+    if RIG is None:
+        RIG = VerdictRig()
+    return RIG
+
+
+def cell_pending(views, vid):
+    v = find(views, vid)
+    return None if v is None else {x["id"]: x.get("pending") for x in v["cells"]}
+
+
+def saved_cells(srv, vid):
+    st = state_json(srv) or {}
+    for v in st.get("state", {}).get("views", []):
+        if v["id"] == vid:
+            return [x["id"] for x in v["cells"]]
+    return None
+
+
+def verdict_pending():
+    g = rig()
+    got = cell_pending(g.views, g.mixed)
+    check(got == {g.local_cell: "Dormant", **{r: "Unverified" for r in g.r}},
+          f"verdict_pending: Remote cells Unverified, the Local one Dormant ({got})")
+    got = cell_pending(g.views, g.remote)
+    check(got == {r: "Unverified" for r in g.rr}, f"verdict_pending: and in the all-remote View ({got})")
+
+
+def verdict_apply():
+    g = rig()
+    lists = g.verdict(g.mixed, live=[g.r[0]])
+    check(len(lists) == 1 and cell_pending(lists[0], g.mixed).get(g.r[0], "x") is None,
+          f"verdict_apply: live clears the marker, one ViewList ({len(lists)})")
+    lists = g.verdict(g.mixed, dormant=[g.r[1]])
+    check(len(lists) == 1 and cell_pending(lists[0], g.mixed).get(g.r[1]) == "Dormant",
+          f"verdict_apply: dormant sets Dormant, one ViewList ({len(lists)})")
+    lists = g.verdict(g.mixed, gone=[g.r[2]])
+    check(len(lists) == 1 and g.r[2] not in cell_pending(lists[0], g.mixed),
+          f"verdict_apply: gone removes the cell, one ViewList ({len(lists)})")
+    check(poll(lambda: g.r[2] not in (saved_cells(g.srv, g.mixed) or [g.r[2]])),
+          f"verdict_apply: state.json no longer holds it ({saved_cells(g.srv, g.mixed)})")
+    check("view restore: verdict on view %d: 0 live, 0 dormant, 1 gone" % g.mixed in g.srv.log(),
+          "verdict_apply: server.log names the applied verdict")
+
+
+def verdict_noop():
+    g = rig()
+    for label, kw in (("a repeat", {"live": [g.r[0]]}),
+                      ("the Local cell", {"live": [g.local_cell], "dormant": [g.local_cell],
+                                          "gone": [g.local_cell]}),
+                      ("a resolved cell", {"gone": [g.r[0]], "dormant": [g.r[0]]}),
+                      ("an unknown cell", {"live": [999], "gone": [998]})):
+        lists = g.verdict(g.mixed, **kw)
+        check(lists == [], f"verdict_noop: {label} broadcasts nothing ({len(lists)} ViewList)")
+    lists = g.verdict(g.mixed + 999, gone=[g.r[3]])
+    check(lists == [], f"verdict_noop: an unknown View broadcasts nothing ({len(lists)})")
+    _, views = connect(g.srv)
+    got = cell_pending(views, g.mixed)
+    check(got == {g.local_cell: "Dormant", g.r[0]: None, g.r[1]: "Dormant", g.r[3]: "Unverified"},
+          f"verdict_noop: the View is as verdict_apply left it ({got})")
+
+
+def verdict_late():
+    g = rig()
+    lists = g.verdict(g.mixed, dormant=[g.r[1]])
+    check(lists == [], "verdict_late: a repeat Dormant broadcasts nothing")
+    lists = g.verdict(g.mixed, gone=[g.r[1]])
+    check(len(lists) == 1 and g.r[1] not in cell_pending(lists[0], g.mixed),
+          "verdict_late: a later gone for a Dormant remote cell applies")
+
+
+def verdict_last():
+    g = rig()
+    lists = g.verdict(g.remote, gone=g.rr)
+    check(len(lists) == 1 and find(lists[0], g.remote) is None,
+          f"verdict_last: the emptied View is deleted ({lists and lists[0]})")
+    check(poll(lambda: g.remote not in saved_view_ids(g.srv)),
+          f"verdict_last: and gone from state.json ({saved_view_ids(g.srv)})")
+    check(find(lists[0] if lists else [], g.mixed) is not None, "verdict_last: the other View stays")
+    no_panic(g.srv, "verdict")
+
+
 CASES = {
     "survive": survive,
     "saved_on_change": saved_on_change,
@@ -373,14 +509,23 @@ CASES = {
     "prune_all": prune_all,
     "saved_empty": saved_empty,
     "dormant": dormant,
+    "verdict_pending": verdict_pending,
+    "verdict_apply": verdict_apply,
+    "verdict_noop": verdict_noop,
+    "verdict_late": verdict_late,
+    "verdict_last": verdict_last,
 }
 
 
 def main():
     chosen = sys.argv[1:] or list(CASES)
-    for name in chosen:
-        print(f"--- {name}")
-        CASES[name]()
+    try:
+        for name in chosen:
+            print(f"--- {name}")
+            CASES[name]()
+    finally:
+        if RIG is not None:
+            RIG.close()
     if failures:
         print(f"\n{len(failures)} FAILED")
         for f in failures:
