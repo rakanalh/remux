@@ -166,6 +166,30 @@ impl ServerView {
         self.layout.build_tree(&ids, self.focused_id())
     }
 
+    /// Remove cell `cell_id`, pruning it from any custom tree. Focus stays on
+    /// the cell it was on, or is clamped if that cell went. A zoom names the
+    /// focused cell, so removing a lower cell without this would move the zoom
+    /// to another pane. Returns whether the cell existed.
+    fn remove_cell(&mut self, cell_id: CellId) -> bool {
+        let Some(idx) = self.index_of_id(cell_id) else {
+            return false;
+        };
+        if idx == self.focused {
+            self.release_float_zoom();
+        }
+        self.cells.remove(idx);
+        if let Some(tree) = self.custom_tree.as_mut() {
+            if tree.close_pane(cell_id).is_none() {
+                self.custom_tree = None;
+            }
+        }
+        if idx < self.focused {
+            self.focused -= 1;
+        }
+        self.clamp_focus();
+        true
+    }
+
     /// Clamp `focused` into range after the cell list changed.
     fn clamp_focus(&mut self) {
         if self.cells.is_empty() {
@@ -173,6 +197,27 @@ impl ServerView {
         } else if self.focused >= self.cells.len() {
             self.focused = self.cells.len() - 1;
         }
+    }
+}
+
+/// What [`ServerState::prune_restored_views`] changed, for the log.
+#[derive(Debug, Default, PartialEq)]
+pub struct ViewPruneReport {
+    /// Views in the registry before the prune.
+    pub views: usize,
+    /// Cells in the registry before the prune.
+    pub cells: usize,
+    pub dropped_cells: usize,
+    /// `(view, cells kept, cells before)` for each view that lost a cell and
+    /// still has one.
+    pub pruned_views: Vec<(ViewId, usize, usize)>,
+    /// Views deleted because no cell was left.
+    pub dropped_views: Vec<ViewId>,
+}
+
+impl ViewPruneReport {
+    pub fn changed(&self) -> bool {
+        self.dropped_cells > 0 || !self.dropped_views.is_empty()
     }
 }
 
@@ -921,28 +966,54 @@ impl ServerState {
         }
     }
 
-    /// Remove cell `cell_id` from view `id`, pruning it from any custom tree.
-    /// Focus stays on the cell it was on, or is clamped if that cell went. A zoom
-    /// names the focused cell, so removing a lower cell without this would move
-    /// the zoom to another pane. Fail-silent on unknown view/cell.
+    /// Remove cell `cell_id` from view `id` through [`ServerView::remove_cell`].
+    /// A view left with no cells stays: an empty view is a normal state at run
+    /// time, which `ViewCreate` makes before `ViewAddCells`. Fail-silent on an
+    /// unknown view or cell.
     pub fn view_remove_cell(&mut self, id: ViewId, cell_id: CellId) {
         if let Some(v) = self.find_view_mut(id) {
-            if let Some(idx) = v.index_of_id(cell_id) {
-                if idx == v.focused {
-                    v.release_float_zoom();
-                }
-                v.cells.remove(idx);
-                if let Some(tree) = v.custom_tree.as_mut() {
-                    if tree.close_pane(cell_id).is_none() {
-                        v.custom_tree = None;
-                    }
-                }
-                if idx < v.focused {
-                    v.focused -= 1;
-                }
-                v.clamp_focus();
+            v.remove_cell(cell_id);
+        }
+    }
+
+    /// Drop every Local cell whose pane did not come back from a restore, and
+    /// every view left with no cells, including one that was saved empty.
+    /// `live` and `dormant` are the pane ids in the layout trees of the live
+    /// and of the dormant sessions. Popup panes are in neither, because a
+    /// popup is not restored. Remote cells are left alone, because only a
+    /// client can reach a remote. Runs once, at startup.
+    pub fn prune_restored_views(
+        &mut self,
+        live: &HashSet<PaneId>,
+        dormant: &HashSet<PaneId>,
+    ) -> ViewPruneReport {
+        let mut report = ViewPruneReport::default();
+        for v in &mut self.views {
+            let total = v.cells.len();
+            let dead: Vec<CellId> = v
+                .cells
+                .iter()
+                .filter(|c| {
+                    c.conn == ConnDescriptor::Local
+                        && !live.contains(&c.pane_id)
+                        && !dormant.contains(&c.pane_id)
+                })
+                .map(|c| c.id)
+                .collect();
+            for cell_id in &dead {
+                v.remove_cell(*cell_id);
+            }
+            report.cells += total;
+            report.dropped_cells += dead.len();
+            if v.cells.is_empty() {
+                report.dropped_views.push(v.id);
+            } else if !dead.is_empty() {
+                report.pruned_views.push((v.id, v.cells.len(), total));
             }
         }
+        self.views.retain(|v| !v.cells.is_empty());
+        report.views = self.views.len() + report.dropped_views.len();
+        report
     }
 
     /// Focus cell `cell_id` within view `id`. Moving to another cell ends a
@@ -1207,6 +1278,15 @@ impl ServerState {
         self.next_view_id = self.next_view_id.max(other.next_view_id);
         other.next_view_id = 1;
         self.ensure_view_counters();
+    }
+
+    /// Every pane id in a tab's layout tree, in every session.
+    pub fn layout_pane_ids(&self) -> HashSet<PaneId> {
+        self.sessions
+            .values()
+            .flat_map(|s| s.tabs.iter())
+            .flat_map(|t| layout::all_pane_ids(&t.layout))
+            .collect()
     }
 
     /// Never issue a pane id at or below `id` from now on.
@@ -2314,6 +2394,116 @@ mod tests {
             loaded.view_create("V".into(), &EnabledLayouts::default()),
             1
         );
+    }
+
+    fn view_of(panes: &[PaneId]) -> ServerState {
+        let mut st = ServerState::new();
+        let id = st.view_create("V".into(), &EnabledLayouts::default());
+        st.view_add_cells(
+            id,
+            panes.iter().map(|&p| (ConnDescriptor::Local, p)).collect(),
+        );
+        st
+    }
+
+    fn set(ids: &[PaneId]) -> HashSet<PaneId> {
+        ids.iter().copied().collect()
+    }
+
+    fn pane_ids_of(v: &ServerView) -> Vec<PaneId> {
+        v.cells.iter().map(|c| c.pane_id).collect()
+    }
+
+    #[test]
+    fn a_prune_keeps_focus_on_the_cell_it_was_on() {
+        for (focused, dead, want_focus_pane) in [(2, 1, 3), (0, 2, 1), (1, 3, 2)] {
+            let mut st = view_of(&[1, 2, 3]);
+            st.views[0].focused = focused;
+            st.prune_restored_views(&(&set(&[1, 2, 3]) - &set(&[dead])), &set(&[]));
+            let v = &st.views[0];
+            assert_eq!(v.cells.len(), 2);
+            assert!(v.focused < 2);
+            assert_eq!(v.cells[v.focused].pane_id, want_focus_pane, "dead {dead}");
+        }
+    }
+
+    #[test]
+    fn a_prune_that_drops_the_focused_cell_clamps_focus() {
+        let mut st = view_of(&[1, 2, 3]);
+        st.views[0].focused = 2;
+        st.prune_restored_views(&set(&[1, 2]), &set(&[]));
+        assert_eq!(st.views[0].focused, 1);
+    }
+
+    #[test]
+    fn a_prune_drops_the_cell_from_the_custom_tree() {
+        use super::super::layout::all_pane_ids;
+        let mut st = view_of(&[1, 2, 3]);
+        let tree = st.views[0].auto_tree();
+        st.views[0].custom_tree = Some(tree);
+        let keep: Vec<CellId> = vec![st.views[0].cells[0].id, st.views[0].cells[2].id];
+        st.prune_restored_views(&set(&[1, 3]), &set(&[]));
+        let mut ids = all_pane_ids(st.views[0].custom_tree.as_ref().unwrap());
+        ids.sort();
+        assert_eq!(ids, keep);
+    }
+
+    #[test]
+    fn a_prune_ends_a_float_only_on_the_dropped_focused_cell() {
+        for (mode, focused, dead, want) in [
+            (ZoomMode::Float, 1, 2, None),
+            (ZoomMode::Float, 0, 2, Some(ZoomMode::Float)),
+            (ZoomMode::Fullscreen, 1, 2, Some(ZoomMode::Fullscreen)),
+            (ZoomMode::Fullscreen, 0, 2, Some(ZoomMode::Fullscreen)),
+        ] {
+            let mut st = view_of(&[1, 2, 3]);
+            st.views[0].focused = focused;
+            st.views[0].zoom = Some(mode);
+            st.prune_restored_views(&(&set(&[1, 2, 3]) - &set(&[dead])), &set(&[]));
+            assert_eq!(st.views[0].zoom, want, "{mode:?} focused {focused}");
+        }
+    }
+
+    #[test]
+    fn a_prune_deletes_a_view_with_no_cell_left_and_one_saved_empty() {
+        let mut st = view_of(&[1, 2]);
+        st.view_create("empty".into(), &EnabledLayouts::default());
+        let keep = st.view_create("keep".into(), &EnabledLayouts::default());
+        st.view_add_cells(keep, vec![(ConnDescriptor::Local, 5)]);
+        let report = st.prune_restored_views(&set(&[5]), &set(&[]));
+        assert_eq!(
+            st.views.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![keep]
+        );
+        assert_eq!(report.dropped_views, vec![1, 2]);
+        assert_eq!(report.dropped_cells, 2);
+        assert!(report.changed());
+    }
+
+    #[test]
+    fn a_prune_keeps_dormant_and_remote_cells() {
+        let mut st = view_of(&[1, 2]);
+        let id = st.views[0].id;
+        st.view_add_cells(id, vec![(ConnDescriptor::Remote("mini".into()), 2)]);
+        let report = st.prune_restored_views(&set(&[1]), &set(&[2]));
+        assert_eq!(pane_ids_of(&st.views[0]), vec![1, 2, 2]);
+        assert!(!report.changed());
+        let report = st.prune_restored_views(&set(&[]), &set(&[]));
+        assert_eq!(st.views[0].cells.len(), 1);
+        assert_eq!(
+            st.views[0].cells[0].conn,
+            ConnDescriptor::Remote("mini".into())
+        );
+        assert_eq!(report.pruned_views, vec![(id, 1, 3)]);
+    }
+
+    #[test]
+    fn removing_the_last_cell_at_run_time_keeps_the_view() {
+        let mut st = view_of(&[1]);
+        let (id, cell) = (st.views[0].id, st.views[0].cells[0].id);
+        st.view_remove_cell(id, cell);
+        assert_eq!(st.views.len(), 1);
+        assert!(st.views[0].cells.is_empty());
     }
 
     #[test]

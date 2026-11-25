@@ -6032,6 +6032,7 @@ impl RemuxServer {
                     log::warn!("failed to load persisted state: {e}, starting fresh");
                 }
             }
+            settle_restored_views(&server).await;
         } else {
             log::info!("save_sessions disabled: persistence is off");
         }
@@ -18537,6 +18538,40 @@ async fn restore_state(
 
     log::info!("restored {} sessions", session_names.len());
     Ok(())
+}
+
+/// Bring the restored view registry in line with the restored sessions, once,
+/// before the first client connects. Runs after either restore path, and after
+/// a failed one, since `restore_state` swaps the state in before it spawns.
+async fn settle_restored_views(server: &RemuxServer) {
+    let dormant = server.dormant.lock().await.state.layout_pane_ids();
+    let report = {
+        let mut st = server.state.lock().await;
+        let live = st.layout_pane_ids();
+        st.prune_restored_views(&live, &dormant)
+    };
+    for (id, kept, total) in &report.pruned_views {
+        log::info!("view restore: view {id} kept {kept} of {total} cells");
+    }
+    for id in &report.dropped_views {
+        log::info!("view restore: view {id} dropped, no cells left");
+    }
+    log::info!(
+        "view restore: {} view(s), {} cell(s), dropped {} cell(s) and {} view(s)",
+        report.views,
+        report.cells,
+        report.dropped_cells,
+        report.dropped_views.len()
+    );
+    if report.changed() {
+        save_if_enabled(
+            &server.state,
+            &server.panes,
+            &server.config,
+            &server.dormant,
+        )
+        .await;
+    }
 }
 
 /// Move the named session from a dormant snapshot into live `ServerState`,

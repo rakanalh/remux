@@ -14,6 +14,11 @@ saved_on_change  `state.json` holds the View right after `ViewCreate` and
                  it right after `ViewDelete`.
 ids_not_reused   after the restart a new View gets an id above every restored
                  one, and a cell added to a restored View an id above its cells.
+prune_one        a three-cell View whose middle pane exited comes back with the
+                 other two, focus on the same cell and a custom tree holding
+                 exactly the surviving cells.
+prune_all        a View whose every pane exited is gone; a control View is not.
+saved_empty      a View saved with no cells is gone; a control View is not.
 
 Run:  python3 tests/frame/view_restore.py [case ...]
 """
@@ -219,10 +224,115 @@ def ids_not_reused():
         srv.kill()
 
 
+def tree_leaves(node):
+    if node is None:
+        return []
+    if "Stack" in node:
+        return list(node["Stack"]["panes"])
+    split = node["Split"]
+    return tree_leaves(split["first"]) + tree_leaves(split["second"])
+
+
+def exit_pane(c, pane):
+    c.send({"InputToPane": {"pane_id": pane, "data": list(b"exit\n")}})
+
+
+def prune_one():
+    srv = server("prune1")
+    try:
+        c, _ = connect(srv)
+        panes = session_panes(c, splits=2)
+        check(len(panes) == 3, f"prune_one: setup has three panes ({panes})")
+        vid = make_view(c, "Three", [["Local", p] for p in panes])
+        _, views = connect(srv)
+        cells = [x["id"] for x in find(views, vid)["cells"]]
+        c.send({"ViewSetFocus": {"id": vid, "cell_id": cells[2]}})
+        c.send({"ViewResizeCell": {"id": vid, "cell_id": cells[2], "dir": "Up", "amount": 5}})
+        c.drain(0.5)
+        exit_pane(c, panes[1])
+        check(poll(lambda: panes[1] not in tree_panes(c, "main")),
+              "prune_one: the middle pane exited")
+        _, before = connect(srv)
+        v = find(before, vid)
+        check(v is not None and [x["pane_id"] for x in v["cells"]] == panes,
+              f"prune_one: pre-state still lists the dead cell ({v and v['cells']})")
+        check(v is not None and v["focused"] == 2 and v["custom_tree"] is not None,
+              f"prune_one: pre-state focus on the third cell, custom tree set "
+              f"({v and (v['focused'], v['layout'], v['custom_tree'])})")
+        c.close()
+        srv.restart()
+        _, after = connect(srv)
+        v = find(after, vid)
+        check(v is not None and [x["id"] for x in v["cells"]] == [cells[0], cells[2]],
+              f"prune_one: the other two cells came back ({v and v['cells']})")
+        if v is not None:
+            check(v["cells"][v["focused"]]["id"] == cells[2],
+                  f"prune_one: focus is on the same cell (focused {v['focused']})")
+            leaves = sorted(tree_leaves(v["custom_tree"]))
+            check(leaves == sorted([cells[0], cells[2]]),
+                  f"prune_one: the custom tree holds exactly the survivors ({leaves})")
+        check("view restore: view %d kept 2 of 3 cells" % vid in srv.log(),
+              "prune_one: server.log names the prune")
+        no_panic(srv, "prune_one")
+    finally:
+        srv.kill()
+
+
+def prune_all():
+    srv = server("pruneall")
+    try:
+        c, _ = connect(srv)
+        main = session_panes(c)
+        doomed = session_panes(c, "doomed", splits=1)
+        c.send({"Attach": {"session_name": "main"}})
+        c.drain(0.3)
+        control = make_view(c, "Control", [["Local", main[0]]])
+        gone = make_view(c, "Gone", [["Local", p] for p in doomed])
+        for p in doomed:
+            exit_pane(c, p)
+        check(poll(lambda: tree_panes(c, "doomed") == []), "prune_all: every pane of the View exited")
+        _, before = connect(srv)
+        check(find(before, gone) is not None and len(find(before, gone)["cells"]) == 2,
+              "prune_all: pre-state lists the View with both dead cells")
+        c.close()
+        srv.restart()
+        _, after = connect(srv)
+        check(find(after, gone) is None, f"prune_all: the View is gone ({after})")
+        check(find(after, control) is not None, "prune_all: the control View is intact")
+        check(poll(lambda: gone not in saved_view_ids(srv) and control in saved_view_ids(srv)),
+              f"prune_all: state.json agrees ({saved_view_ids(srv)})")
+        no_panic(srv, "prune_all")
+    finally:
+        srv.kill()
+
+
+def saved_empty():
+    srv = server("empty")
+    try:
+        c, _ = connect(srv)
+        main = session_panes(c)
+        control = make_view(c, "Control", [["Local", main[0]]])
+        empty = make_view(c, "Empty", [])
+        _, before = connect(srv)
+        check(find(before, empty) is not None, "saved_empty: pre-state lists the empty View")
+        check(poll(lambda: empty in saved_view_ids(srv)), "saved_empty: and it is on disk")
+        c.close()
+        srv.restart()
+        _, after = connect(srv)
+        check(find(after, empty) is None, "saved_empty: the empty View is gone")
+        check(find(after, control) is not None, "saved_empty: the control View is intact")
+        no_panic(srv, "saved_empty")
+    finally:
+        srv.kill()
+
+
 CASES = {
     "survive": survive,
     "saved_on_change": saved_on_change,
     "ids_not_reused": ids_not_reused,
+    "prune_one": prune_one,
+    "prune_all": prune_all,
+    "saved_empty": saved_empty,
 }
 
 
