@@ -15,7 +15,8 @@ use super::layout::{
 };
 use crate::config::{BorderStyle, ZoomMode};
 use crate::protocol::{
-    CellId, ConnDescriptor, FolderTreeEntry, PaneTreeEntry, SessionTreeEntry, TabTreeEntry, ViewId,
+    CellId, CellPending, ConnDescriptor, FolderTreeEntry, PaneTreeEntry, SessionTreeEntry,
+    TabTreeEntry, ViewId,
 };
 
 /// Unique identifier for a session (its name).
@@ -72,6 +73,11 @@ pub struct ServerViewCell {
     pub id: CellId,
     pub conn: ConnDescriptor,
     pub pane_id: PaneId,
+    /// Why the cell cannot be streamed yet. Set by a restore and never saved,
+    /// so a clone through serde (`PersistedState::from_server`) drops it and
+    /// every restore sets it again.
+    #[serde(skip)]
+    pub pending: Option<CellPending>,
 }
 
 /// A shared, server-owned View: a virtual tab whose cells alias real panes on
@@ -208,6 +214,8 @@ pub struct ViewPruneReport {
     /// Cells in the registry before the prune.
     pub cells: usize,
     pub dropped_cells: usize,
+    /// Kept cells marked [`CellPending::Dormant`].
+    pub dormant_cells: usize,
     /// `(view, cells kept, cells before)` for each view that lost a cell and
     /// still has one.
     pub pruned_views: Vec<(ViewId, usize, usize)>,
@@ -924,6 +932,23 @@ impl ServerState {
         id
     }
 
+    /// Clear the [`CellPending::Dormant`] marker of every Local cell on one of
+    /// `panes`, the panes of a session just resurrected. Returns whether any
+    /// cell changed.
+    pub fn view_wake_dormant_cells(&mut self, panes: &HashSet<PaneId>) -> bool {
+        let mut changed = false;
+        for c in self.views.iter_mut().flat_map(|v| v.cells.iter_mut()) {
+            if c.conn == ConnDescriptor::Local
+                && c.pending == Some(CellPending::Dormant)
+                && panes.contains(&c.pane_id)
+            {
+                c.pending = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Delete view `id`. Fail-silent if absent.
     pub fn view_delete(&mut self, id: ViewId) {
         self.views.retain(|v| v.id != id);
@@ -958,6 +983,7 @@ impl ServerState {
                     id: cell_id,
                     conn,
                     pane_id,
+                    pending: None,
                 });
                 if let (Some(tree), Some(target_id)) = (v.custom_tree.as_mut(), target) {
                     tree.split_vertical(target_id, cell_id);
@@ -977,11 +1003,13 @@ impl ServerState {
     }
 
     /// Drop every Local cell whose pane did not come back from a restore, and
-    /// every view left with no cells, including one that was saved empty.
-    /// `live` and `dormant` are the pane ids in the layout trees of the live
-    /// and of the dormant sessions. Popup panes are in neither, because a
-    /// popup is not restored. Remote cells are left alone, because only a
-    /// client can reach a remote. Runs once, at startup.
+    /// every view left with no cells, including one that was saved empty. A
+    /// kept Local cell whose pane is only in a dormant session is marked
+    /// [`CellPending::Dormant`] until its session is resurrected. `live` and
+    /// `dormant` are the pane ids in the layout trees of the live and of the
+    /// dormant sessions. Popup panes are in neither, because a popup is not
+    /// restored. Remote cells are left alone, because only a client can reach
+    /// a remote. Runs once, at startup.
     pub fn prune_restored_views(
         &mut self,
         live: &HashSet<PaneId>,
@@ -1002,6 +1030,12 @@ impl ServerState {
                 .collect();
             for cell_id in &dead {
                 v.remove_cell(*cell_id);
+            }
+            for c in &mut v.cells {
+                if c.conn == ConnDescriptor::Local && !live.contains(&c.pane_id) {
+                    c.pending = Some(CellPending::Dormant);
+                    report.dormant_cells += 1;
+                }
             }
             report.cells += total;
             report.dropped_cells += dead.len();
@@ -2495,6 +2529,37 @@ mod tests {
             ConnDescriptor::Remote("mini".into())
         );
         assert_eq!(report.pruned_views, vec![(id, 1, 3)]);
+    }
+
+    #[test]
+    fn a_prune_marks_a_cell_on_a_dormant_pane_only() {
+        let mut st = view_of(&[1, 2]);
+        let id = st.views[0].id;
+        st.view_add_cells(id, vec![(ConnDescriptor::Remote("mini".into()), 2)]);
+        let report = st.prune_restored_views(&set(&[1]), &set(&[2]));
+        let pending: Vec<_> = st.views[0].cells.iter().map(|c| c.pending).collect();
+        assert_eq!(pending, vec![None, Some(CellPending::Dormant), None]);
+        assert_eq!(report.dormant_cells, 1);
+    }
+
+    #[test]
+    fn waking_clears_only_the_resurrected_panes() {
+        let mut st = view_of(&[1, 2, 3]);
+        st.prune_restored_views(&set(&[]), &set(&[1, 2, 3]));
+        assert!(st.view_wake_dormant_cells(&set(&[1, 3])));
+        let pending: Vec<_> = st.views[0].cells.iter().map(|c| c.pending).collect();
+        assert_eq!(pending, vec![None, Some(CellPending::Dormant), None]);
+        assert!(!st.view_wake_dormant_cells(&set(&[1, 3])));
+    }
+
+    #[test]
+    fn a_pending_marker_is_never_saved() {
+        let mut st = view_of(&[1]);
+        st.prune_restored_views(&set(&[]), &set(&[1]));
+        assert_eq!(st.views[0].cells[0].pending, Some(CellPending::Dormant));
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(!json.contains("pending"), "{json}");
+        assert_eq!(reload(&st).views[0].cells[0].pending, None);
     }
 
     #[test]

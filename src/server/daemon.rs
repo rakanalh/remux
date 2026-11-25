@@ -15725,6 +15725,7 @@ fn build_view_list_message(st: &ServerState, zoom: &crate::config::ZoomConfig) -
                     id: c.id,
                     conn: c.conn.clone(),
                     pane_id: c.pane_id,
+                    pending: c.pending,
                 })
                 .collect(),
             layout: v.layout.clone(),
@@ -18557,11 +18558,12 @@ async fn settle_restored_views(server: &RemuxServer) {
         log::info!("view restore: view {id} dropped, no cells left");
     }
     log::info!(
-        "view restore: {} view(s), {} cell(s), dropped {} cell(s) and {} view(s)",
+        "view restore: {} view(s), {} cell(s), dropped {} cell(s) and {} view(s), {} cell(s) dormant",
         report.views,
         report.cells,
         report.dropped_cells,
-        report.dropped_views.len()
+        report.dropped_views.len(),
+        report.dormant_cells
     );
     if report.changed() {
         save_if_enabled(
@@ -18693,6 +18695,21 @@ async fn handle_resurrect_session(
         dormant,
     )
     .await?;
+    let woke = {
+        let mut st = state.lock().await;
+        let resurrected: std::collections::HashSet<PaneId> = st
+            .sessions
+            .get(name)
+            .into_iter()
+            .flat_map(|s| s.tabs.iter())
+            .flat_map(|t| layout::all_pane_ids(&t.layout))
+            .collect();
+        st.view_wake_dormant_cells(&resurrected)
+    };
+    if woke {
+        log::info!("view restore: cells on resurrected session '{name}' are live");
+        broadcast_view_list(state, clients, config).await;
+    }
     Ok(())
 }
 

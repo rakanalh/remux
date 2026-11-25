@@ -19,6 +19,11 @@ prune_one        a three-cell View whose middle pane exited comes back with the
                  exactly the surviving cells.
 prune_all        a View whose every pane exited is gone; a control View is not.
 saved_empty      a View saved with no cells is gone; a control View is not.
+dormant          with `automatic_restore = false`, a cell on a dormant session's
+                 pane is listed `pending = Dormant` and a cell on a pane in no
+                 session is gone. `ResurrectSession` is followed by a `ViewList`
+                 with the marker cleared, and `SubscribePane` then answers
+                 `PaneContent`, not `PaneExited`.
 
 Run:  python3 tests/frame/view_restore.py [case ...]
 """
@@ -326,6 +331,40 @@ def saved_empty():
         srv.kill()
 
 
+def dormant():
+    srv = server("dormant", restore=False)
+    try:
+        c, _ = connect(srv)
+        panes = session_panes(c, splits=2)
+        vid = make_view(c, "Sleepy", [["Local", p] for p in panes])
+        exit_pane(c, panes[2])
+        check(poll(lambda: panes[2] not in tree_panes(c, "main")), "dormant: the third pane exited")
+        _, before = connect(srv)
+        check(len(find(before, vid)["cells"]) == 3, "dormant: pre-state lists all three cells")
+        c.close()
+        srv.restart()
+        c, after = connect(srv)
+        v = find(after, vid)
+        check(v is not None and [x["pane_id"] for x in v["cells"]] == panes[:2],
+              f"dormant: the dead cell is gone, the two dormant ones kept ({v and v['cells']})")
+        check(v is not None and all(x.get("pending") == "Dormant" for x in v["cells"]),
+              f"dormant: both are pending Dormant ({v and v['cells']})")
+        c.send({"ResurrectSession": {"name": "main"}})
+        lists = view_lists(c.drain(1.5))
+        woke = [find(views, vid) for views in lists]
+        check(any(w and all(x.get("pending") is None for x in w["cells"]) for w in woke),
+              f"dormant: a ViewList after the resurrect clears the marker ({woke})")
+        c.send({"SubscribePane": {"pane_id": panes[0], "cols": 40, "rows": 10, "size_demand": True}})
+        msgs = c.drain(1.5)
+        got = [name_of(m) for m in msgs]
+        exited = [m for m in msgs if name_of(m) == "Event" and "PaneExited" in json.dumps(m)]
+        check("PaneContent" in got and not exited,
+              f"dormant: SubscribePane answers PaneContent ({sorted(set(got))}, exited {exited})")
+        no_panic(srv, "dormant")
+    finally:
+        srv.kill()
+
+
 CASES = {
     "survive": survive,
     "saved_on_change": saved_on_change,
@@ -333,6 +372,7 @@ CASES = {
     "prune_one": prune_one,
     "prune_all": prune_all,
     "saved_empty": saved_empty,
+    "dormant": dormant,
 }
 
 

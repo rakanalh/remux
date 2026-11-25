@@ -1499,6 +1499,22 @@ pub struct CellInfo {
     pub conn: ConnDescriptor,
     /// The aliased pane's id on that connection.
     pub pane_id: PaneId,
+    /// Why the cell cannot be streamed yet. A client never subscribes a
+    /// pending cell and never sends it input. `None` from a server built before
+    /// views were restored, which never has one.
+    #[serde(default)]
+    pub pending: Option<CellPending>,
+}
+
+/// Why a restored view cell is not streamed yet. Set only by a restore, and
+/// never persisted, so every restore sets it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CellPending {
+    /// A remote cell that no client has checked against the remote yet.
+    Unverified,
+    /// The cell's pane is in a dormant session. A `SubscribePane` for it would
+    /// answer `PaneExited`, and the client treats that as final.
+    Dormant,
 }
 
 /// A snapshot of one shared view's state, as carried in [`ServerMessage::ViewList`].
@@ -4602,6 +4618,7 @@ mod tests {
                     id: 4,
                     conn: ConnDescriptor::Local,
                     pane_id: 12,
+                    pending: Some(CellPending::Dormant),
                 }],
                 layout: crate::server::layout::LayoutMode::Grid(crate::server::layout::GridLayout),
                 custom_tree: None,
@@ -4622,6 +4639,7 @@ mod tests {
                 assert_eq!(views[0].cells[0].id, 4);
                 assert_eq!(views[0].cells[0].pane_id, 12);
                 assert_eq!(views[0].cells[0].conn, ConnDescriptor::Local);
+                assert_eq!(views[0].cells[0].pending, Some(CellPending::Dormant));
                 assert_eq!(views[0].layout.name(), "grid");
             }
             other => panic!("unexpected variant: {other:?}"),

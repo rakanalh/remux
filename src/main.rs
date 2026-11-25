@@ -3410,6 +3410,13 @@ async fn subscribe_view_cells(
         if cell.exited {
             continue;
         }
+        // The server says the pane cannot stream yet. A dormant pane answers
+        // `SubscribePane` with `PaneExited`, which would mark the cell `exited`
+        // for good, and an unverified remote cell must not dial from here. The
+        // `ViewList` that clears the marker runs this pass again.
+        if cell.pending.is_some() {
+            continue;
+        }
         // Visible cells subscribe at their rect's interior. Cells hidden by the
         // current layout (e.g. Monocle's unfocused cells) still get a
         // subscription -- at the full cell area with NO size demand -- so a
@@ -3954,8 +3961,9 @@ async fn enter_view(
 /// (never to the foreground: a client showing a view is detached, so anything
 /// sent to the foreground is dropped by the server).
 ///
-/// Cells that have `exited`, are `disconnected`, or are `is_session_visible()`
-/// take no input: the first two have no pane left to write to, and the third
+/// Cells that have `exited`, are `disconnected`, are `pending`, or are
+/// `is_session_visible()` take no input: the first two have no pane left to
+/// write to, a pending cell's pane is not known to be the one saved, and the last
 /// paints a placeholder while its real session drives the pane.
 ///
 /// Crash-safe by contract: a failed send (a torn-down remote writer) is NOT
@@ -3988,7 +3996,7 @@ async fn send_to_focused_cell_with(
     let target = view
         .cells
         .get(focused)
-        .filter(|c| !c.exited && !c.disconnected && !c.is_session_visible())
+        .filter(|c| !c.exited && !c.disconnected && c.pending.is_none() && !c.is_session_visible())
         .map(|c| (c.conn.clone(), c.pane_id));
     let (conn, pane_id) = match target {
         Some(t) => t,

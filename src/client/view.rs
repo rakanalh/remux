@@ -31,7 +31,9 @@
 use crate::client::registry::ConnId;
 use crate::config::theme::CompositorTheme;
 use crate::config::{BorderStyle, ZoomMode};
-use crate::protocol::{CellColor, ConnDescriptor, PaneId, RenderCell, ViewId, ViewInfo};
+use crate::protocol::{
+    CellColor, CellPending, ConnDescriptor, PaneId, RenderCell, ViewId, ViewInfo,
+};
 use crate::server::compositor::{
     build_top_border_content, draw_right_segments, draw_tmux_dividers, draw_tmux_tab_bar,
     draw_zellij_border, fits_zellij_border, float_zoom_box, status_right_segments,
@@ -131,6 +133,10 @@ pub struct ViewCell {
     /// subscription goes out or a `PaneContent` arrives. Without it such a cell
     /// would sit on `waiting…` forever, since no snapshot can ever come.
     pub unavailable: Option<String>,
+    /// The server's reason the cell cannot be streamed yet, from the latest
+    /// `ViewList`. Never carried from `prev`, because only the server can
+    /// clear it. A pending cell is not subscribed and takes no input.
+    pub pending: Option<CellPending>,
     /// `session / tab` title for the cell's source pane, learned from
     /// `PaneContent`. `None` until the first snapshot; kept live so a rename on
     /// the source updates the border label. Remote cells are host-prefixed by
@@ -254,6 +260,7 @@ impl ClientView {
                     exited: carried.map(|c| c.exited).unwrap_or(false),
                     disconnected: carried.map(|c| c.disconnected).unwrap_or(false),
                     unavailable: carried.and_then(|c| c.unavailable.clone()),
+                    pending: ci.pending,
                     title: carried.and_then(|c| c.title.clone()),
                 }
             })
@@ -828,7 +835,7 @@ pub fn cell_content_geometry(
     style: &BorderStyle,
 ) -> Option<CellContentGeometry> {
     let cell = view.cells.get(idx)?;
-    if cell.exited || cell.disconnected || cell.unavailable.is_some() {
+    if cell.exited || cell.disconnected || cell.unavailable.is_some() || cell.pending.is_some() {
         return None;
     }
     let snap = cell.snapshot.as_ref()?;
@@ -1166,6 +1173,11 @@ fn draw_cell_content(
         return;
     }
 
+    if let Some(label) = pending_label(cell) {
+        draw_centered(buf, ix, iy, iw, ih, &label);
+        return;
+    }
+
     // A disconnected cell shows a centered `disconnected` label instead of a
     // (now stale) snapshot -- its source is gone.
     if cell.disconnected {
@@ -1208,6 +1220,15 @@ fn draw_cell_content(
 /// it is not itself a status word: a "waiting…" fallback composed into the
 /// no-snapshot placeholder produced the nonsense `waiting for waiting……`.
 /// Never empty — the Monocle strip's tab widths derive from these titles.
+/// The label a pending cell shows in place of content.
+pub fn pending_label(cell: &ViewCell) -> Option<String> {
+    match (cell.pending?, &cell.conn) {
+        (CellPending::Unverified, ConnId::Remote(name)) => Some(format!("checking {name}…")),
+        (CellPending::Unverified, ConnId::Local) => Some("checking…".to_string()),
+        (CellPending::Dormant, _) => Some("session not restored".to_string()),
+    }
+}
+
 fn cell_title(cell: &ViewCell) -> String {
     cell.title.clone().unwrap_or_else(|| match &cell.conn {
         ConnId::Remote(host) => format!("{host}: pane {}", cell.pane_id),
@@ -1694,6 +1715,7 @@ mod tests {
             snapshot,
             disconnected: false,
             unavailable: None,
+            pending: None,
             title: None,
         }
     }
@@ -2871,6 +2893,7 @@ mod tests {
                 id: 5,
                 conn: ConnDescriptor::Remote("mini".into()),
                 pane_id: 5,
+                pending: None,
             }],
             layout: gridv(),
             custom_tree: None,
@@ -2933,6 +2956,54 @@ mod tests {
     /// reset on every broadcast, be re-subscribed, and flicker between
     /// `waiting…` and `pane closed` as the server re-reported the death.
     #[test]
+    fn a_pending_cell_shows_its_reason_and_maps_no_content() {
+        let mut cell = cell_with(3, Some(snap_filled(10, 4, 'S')));
+        cell.pending = Some(CellPending::Dormant);
+        assert_eq!(
+            pending_label(&cell).as_deref(),
+            Some("session not restored")
+        );
+        cell.conn = ConnId::Remote("mini".into());
+        cell.pending = Some(CellPending::Unverified);
+        assert_eq!(pending_label(&cell).as_deref(), Some("checking mini…"));
+        let view = view_of(vec![cell], gridv(), 0);
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 12,
+        };
+        assert!(cell_content_geometry(&view, area, 0, &BorderStyle::ZellijStyle).is_none());
+    }
+
+    #[test]
+    fn from_info_takes_pending_from_the_server_never_from_prev() {
+        let mut prev_cell = cell_with(9, None);
+        prev_cell.pending = Some(CellPending::Dormant);
+        let prev = view_of(vec![prev_cell], gridv(), 0);
+        let info = ViewInfo {
+            id: prev.id,
+            name: prev.name.clone(),
+            cells: vec![crate::protocol::CellInfo {
+                id: 9,
+                conn: ConnDescriptor::Local,
+                pane_id: 9,
+                pending: None,
+            }],
+            layout: gridv(),
+            custom_tree: None,
+            focused: 0,
+            zoomed: false,
+            zoom_mode: ZoomMode::Fullscreen,
+            float_pct: (90, 90),
+        };
+        assert_eq!(
+            ClientView::from_info(&info, Some(&prev)).cells[0].pending,
+            None
+        );
+    }
+
+    #[test]
     fn from_info_carries_exited_forward() {
         let mut prev_cell = cell_with(9, None);
         prev_cell.exited = true;
@@ -2944,6 +3015,7 @@ mod tests {
                 id: 9,
                 conn: ConnDescriptor::Local,
                 pane_id: 9,
+                pending: None,
             }],
             layout: gridv(),
             custom_tree: None,
