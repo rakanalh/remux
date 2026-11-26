@@ -252,6 +252,11 @@
 # mode_visual_bg = "#cba6f7"
 # mode_search_fg = "#1e1e2e"
 # mode_search_bg = "#f9e2af"
+# The [MIRROR N] chip (N: the panes a key reaches), red because it is the one mode where a key reaches every
+# pane. On a tab the SERVER draws the bar, so a change there needs
+# `remux restart`; a View's bar takes it from the client's config.
+# mode_mirror_fg = "#1e1e2e"
+# mode_mirror_bg = "#f38ba8"
 
 # Pane frame. `frame_bg` is UNSET by default, which leaves the border cells on
 # the terminal's own background; set it to paint the frame on a solid color.
@@ -459,6 +464,7 @@
 # "Alt-z" = "PaneToggleZoom"
 # "Alt-p" = "PopupToggle"
 # "Alt-m" = "SetMaster"
+# "Alt-i" = "MirrorToggle"   # set it to "" to give ESC i back to your programs
 # "Alt-Space" = "LayoutNext"
 # Cmd-k / Cmd-l reach remux only from a terminal that sends them as CSI u
 # (ESC[107;9u and ESC[108;9u); see the docs' macOS install notes. "Super-k"
@@ -626,6 +632,7 @@
 #   z     = "PaneToggleZoom; EnterNormal"    — zoom the focused pane
 #   ":"   = "CommandPaletteOpen"             — open the command palette
 #   r     = "Redraw"                         — repaint everything, e.g. after Cmd+K
+#   m     = "MirrorToggle"                   — type into every pane of the tab at once
 #   a     = "SendKey Ctrl-a; EnterNormal"    — send the prefix key to the terminal
 #   "}"   = "TabNext; EnterNormal"           — quick next tab
 #   "{"   = "TabPrev; EnterNormal"           — quick prev tab
@@ -806,6 +813,10 @@
 #   EnterVisualMode                 — Enter Visual mode (scrollback selection)
 #   SendKey <key-notation>          — Send a key (e.g. "Ctrl-a") to the active PTY
 #   CommandPaletteOpen              — Open the command palette
+#   MirrorToggle                    — Mirror mode on/off: typed and pasted input
+#                                     in Normal mode reaches every pane of the
+#                                     tab, or every cell of the View on screen
+#                                     (the bar reads [MIRROR N]); Esc also ends it
 #
 # Layout commands:
 #   ToggleStyle                     — Toggle border style between zellij and tmux

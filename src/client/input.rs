@@ -494,6 +494,12 @@ pub enum InputAction {
     ViewRemovePane,
     /// Repaint the whole screen and re-send the terminal modes.
     Redraw,
+    /// Turn mirror mode on or off. The main loop decides which, because only
+    /// it knows the scope that is armed.
+    MirrorToggle,
+    /// A bare `Esc` while mirror mode is armed: leave mirror mode. The key is
+    /// consumed, so no pane receives it.
+    MirrorExit,
     /// Rename the active view to the given name (empty = no-op).
     ViewRename(String),
     /// Cycle the active view's layout (Grid -> Monocle -> ...).
@@ -651,6 +657,11 @@ pub struct InputHandler {
     /// menu, which names its target. `None` for a prompt opened by a key, which
     /// renames the focused entity.
     pub rename_explicit: Option<crate::client::context_menu::RenameFor>,
+    /// Mirror mode is armed. A flag over Normal mode rather than a [`Mode`],
+    /// so a prefix chord or an overlay returns to a Normal that is still
+    /// mirroring. Written only by the main loop's `arm_mirror` and
+    /// `end_mirror`, outside tests.
+    pub mirror: bool,
 }
 
 /// Inline text input overlay state used for rename operations.
@@ -1933,7 +1944,26 @@ impl InputHandler {
             pending_editor_open: false,
             context_menu: None,
             rename_explicit: None,
+            mirror: false,
         }
+    }
+
+    /// Whether mirrored input reaches every pane now: armed, in Normal mode,
+    /// with no overlay holding the keyboard. Outside that, a paste is for the
+    /// overlay's mode or the focused pane, exactly as with mirror off.
+    pub fn mirror_reaches_panes(&self) -> bool {
+        self.mirror
+            && self.mode == Mode::Normal
+            && self.rename_overlay.is_none()
+            && self.command_palette.is_none()
+            && self.session_manager.is_none()
+            && self.folder_select.is_none()
+            && self.session_switch.is_none()
+            && self.agent_switch.is_none()
+            && self.view_picker.is_none()
+            && self.tab_picker.is_none()
+            && self.layout_switch.is_none()
+            && self.context_menu.is_none()
     }
 
     /// Open the layout switcher for `target`, pinned to `conn`, and return the
@@ -2132,6 +2162,13 @@ impl InputHandler {
                 };
             }
             return InputAction::ModeChanged(Mode::Command);
+        }
+
+        // After the shortcut and leader tests, so that remux's own bindings
+        // keep running as commands while mirroring. `Alt+x` arrives as one key
+        // with the ALT modifier, not as `Esc`, so it is still mirrored.
+        if self.mirror && key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            return InputAction::MirrorExit;
         }
 
         // All other keys are forwarded to the PTY.
@@ -2539,6 +2576,10 @@ impl InputHandler {
             ClientAction::Redraw => {
                 self.mode = Mode::Normal;
                 InputAction::Redraw
+            }
+            ClientAction::MirrorToggle => {
+                self.mode = Mode::Normal;
+                InputAction::MirrorToggle
             }
         }
     }
@@ -4034,6 +4075,98 @@ mod tests {
 
     fn ctrl_key(c: char) -> KeyEvent {
         make_key(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn prefix_m_asks_for_a_mirror_toggle_and_leaves_the_flag_alone() {
+        let mut handler = InputHandler::with_defaults();
+        handler.handle_key(ctrl_key('a'));
+        assert_eq!(handler.handle_key(char_key('m')), InputAction::MirrorToggle);
+        assert_eq!(handler.mode, Mode::Normal);
+        assert!(!handler.mirror);
+    }
+
+    #[test]
+    fn mirror_reaches_panes_only_in_normal_mode_with_no_overlay() {
+        let mut handler = InputHandler::with_defaults();
+        assert!(!handler.mirror_reaches_panes(), "not armed");
+        handler.mirror = true;
+        assert!(handler.mirror_reaches_panes());
+        handler.mode = Mode::Visual;
+        assert!(!handler.mirror_reaches_panes(), "Visual");
+        handler.mode = Mode::Normal;
+        handler.handle_key(ctrl_key('a'));
+        handler.handle_key(char_key('p'));
+        handler.handle_key(char_key('r'));
+        assert!(
+            handler.rename_overlay.is_some(),
+            "fixture: the rename prompt opened"
+        );
+        assert!(!handler.mirror_reaches_panes(), "a rename prompt");
+    }
+
+    #[test]
+    fn a_cancelled_chord_does_not_exit_mirror() {
+        let mut handler = InputHandler::with_defaults();
+        handler.mirror = true;
+        handler.handle_key(ctrl_key('a'));
+        assert_ne!(handler.handle_key(esc_key()), InputAction::MirrorExit);
+        assert_eq!(handler.mode, Mode::Normal);
+        assert!(handler.mirror);
+    }
+
+    #[test]
+    fn esc_in_mirror_exits_and_sends_nothing() {
+        let mut handler = InputHandler::with_defaults();
+        handler.mirror = true;
+        assert_eq!(handler.handle_key(esc_key()), InputAction::MirrorExit);
+    }
+
+    #[test]
+    fn esc_without_mirror_is_sent() {
+        let mut handler = InputHandler::with_defaults();
+        assert_eq!(
+            handler.handle_key(esc_key()),
+            InputAction::SendToPty(vec![0x1b])
+        );
+    }
+
+    #[test]
+    fn alt_key_in_mirror_is_bytes_not_exit() {
+        let mut handler = InputHandler::with_defaults();
+        handler.mirror = true;
+        assert_eq!(
+            handler.handle_key(make_key(KeyCode::Char('x'), KeyModifiers::ALT)),
+            InputAction::SendToPty(b"\x1bx".to_vec())
+        );
+        assert!(handler.mirror);
+    }
+
+    #[test]
+    fn shortcut_and_leader_in_mirror_are_commands() {
+        let mut handler = InputHandler::with_defaults();
+        handler.mirror = true;
+        assert_eq!(
+            handler.handle_key(make_key(KeyCode::Char('l'), KeyModifiers::ALT)),
+            InputAction::Execute(RemuxCommand::PaneFocusRight)
+        );
+        assert!(matches!(
+            handler.handle_key(ctrl_key('a')),
+            InputAction::ShowWhichKey { .. }
+        ));
+        assert_eq!(handler.mode, Mode::Command);
+        assert!(handler.mirror);
+    }
+
+    #[test]
+    fn chord_returns_to_an_armed_normal() {
+        let mut handler = InputHandler::with_defaults();
+        handler.mirror = true;
+        handler.handle_key(ctrl_key('a'));
+        handler.handle_key(char_key('p'));
+        handler.handle_key(char_key('l'));
+        assert_eq!(handler.mode, Mode::Normal);
+        assert!(handler.mirror);
     }
 
     #[test]

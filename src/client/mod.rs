@@ -6,6 +6,7 @@ pub mod context_menu;
 pub mod editor;
 pub mod hook_cli;
 pub mod input;
+pub mod mirror;
 pub mod msg_cli;
 pub mod notify;
 pub mod popup;

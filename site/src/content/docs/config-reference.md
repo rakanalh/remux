@@ -61,6 +61,7 @@ Defaults are the Catppuccin Mocha palette. Colours for pane frames, tab chips an
 | `mode_command_fg` / `mode_command_bg` | `"#1e1e2e"` / `"#89b4fa"` |
 | `mode_visual_fg` / `mode_visual_bg` | `"#1e1e2e"` / `"#cba6f7"` |
 | `mode_search_fg` / `mode_search_bg` | `"#1e1e2e"` / `"#f9e2af"` |
+| `mode_mirror_fg` / `mode_mirror_bg` | `"#1e1e2e"` / `"#f38ba8"` |
 | `mode_unknown_fg` / `mode_unknown_bg` | `{ ansi = 15 }` / `{ ansi = 238 }` |
 | `frame_fg` | `"#585b70"` |
 | `frame_active_fg` | `"#89b4fa"` |

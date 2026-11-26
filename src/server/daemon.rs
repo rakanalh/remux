@@ -5846,6 +5846,18 @@ struct ClientConnection {
     /// pointer is by then: a release the application never saw a press for,
     /// or a press with no release, would leave its button state wrong.
     right_press: Option<PaneId>,
+    /// The tab this client's mirror mode is pinned to, from
+    /// [`ClientMessage::SetMirror`]. Tab ids are server-global, so a pin can
+    /// never name a tab other than the one armed. See [`mirror_live`].
+    mirror: Option<session::TabId>,
+    /// The `seq` of the last `SetMirror` handled from this client. A
+    /// `MirrorState` the server pushes unasked carries it, so the client can
+    /// tell a push from before its latest request from the answer to it.
+    mirror_seq: u64,
+    /// The [`MIRROR_ARMS`] number of this client's last `SetMirror`, which
+    /// tells a render's sweep whether its read of the active tab predates the
+    /// pin.
+    mirror_armed: u64,
 }
 
 impl ClientConnection {
@@ -6357,6 +6369,9 @@ impl RemuxServer {
                     tab_style: None,
                     popup_want: None,
                     right_press: None,
+                    mirror: None,
+                    mirror_seq: 0,
+                    mirror_armed: 0,
                 },
             );
             log::debug!("server: new client connection, assigned client_id={id}");
@@ -6655,6 +6670,18 @@ async fn handle_client_message(
         ClientMessage::InputToPane { pane_id, data } => {
             log::debug!(
                 "server: client_id={client_id} msg=InputToPane(pane_id={pane_id}, {} bytes)",
+                data.len()
+            );
+        }
+        ClientMessage::Paste { data } => {
+            log::debug!(
+                "server: client_id={client_id} msg=Paste({} bytes)",
+                data.len()
+            );
+        }
+        ClientMessage::PasteToPane { pane_id, data } => {
+            log::debug!(
+                "server: client_id={client_id} msg=PasteToPane(pane_id={pane_id}, {} bytes)",
                 data.len()
             );
         }
@@ -7176,12 +7203,48 @@ async fn handle_client_message(
             Ok(())
         }
         ClientMessage::Input { data } => {
-            handle_input(client_id, &data, state, panes, clients).await?;
-            // Typing leaves scrollback, as it does in tmux and zellij. The
-            // server owns `session_scroll`, so the server ends it -- see
-            // `snap_client_to_live_tail` for why the client cannot be trusted to
-            // ask.
-            snap_client_to_live_tail(client_id, state, panes, clients, config, prev_frames).await;
+            deliver_input(
+                client_id,
+                &data,
+                InputBytes::Keys,
+                state,
+                panes,
+                clients,
+                config,
+                prev_frames,
+            )
+            .await
+        }
+        ClientMessage::Paste { data } => {
+            deliver_input(
+                client_id,
+                &data,
+                InputBytes::Paste,
+                state,
+                panes,
+                clients,
+                config,
+                prev_frames,
+            )
+            .await
+        }
+        ClientMessage::SetMirror {
+            on,
+            seq,
+            expect_tab,
+        } => {
+            handle_set_mirror(
+                client_id,
+                on,
+                seq,
+                expect_tab,
+                state,
+                panes,
+                clients,
+                config,
+                prev_frames,
+            )
+            .await;
             Ok(())
         }
         ClientMessage::Resize { cols, rows } => {
@@ -7790,6 +7853,25 @@ entries={} error={:?} truncated={}",
             recompute_pane_size(pane_id, state, panes, clients, config).await;
             Ok(())
         }
+        ClientMessage::PasteToPane { pane_id, data } => {
+            // Wrapped here, by the pane's own live 2004 flag, for the reason
+            // `Paste` is: the sender's copy of that flag can be stale. Built
+            // before the lock, so the lock is held only to pick and write.
+            let wrapped = crate::protocol::bracketed_paste(&data, true);
+            let mut ps = panes.lock().await;
+            match ps.get_mut(&pane_id) {
+                Some(pane_data) => {
+                    let payload = if pane_data.screen.bracketed_paste {
+                        wrapped.as_slice()
+                    } else {
+                        data.as_slice()
+                    };
+                    pane_data.send_human_input(payload);
+                }
+                None => log::warn!("server: PasteToPane pane_id={pane_id} dropped: pane is gone"),
+            }
+            Ok(())
+        }
         ClientMessage::InputToPane { pane_id, data } => {
             // Route input to a pane by identity (View cell), independent of this
             // client's foreground session/tab. No focus lookup -- the target is
@@ -8181,6 +8263,11 @@ async fn handle_attach(
                 client.prev_scroll_offset = 0;
                 client.prev_scroll_pane = None;
             }
+            // A jump to another pane of the same session is a focus move; a
+            // jump to another tab of it is ended by the render sweep.
+            if client.session_name.as_deref() != Some(session_name) {
+                end_mirror_pin(client_id, client, client.mirror, "attach");
+            }
             let left = client
                 .session_name
                 .replace(session_name.to_string())
@@ -8279,52 +8366,149 @@ async fn handle_detach(
     log::debug!("server: client_id={client_id} detach");
     let left = {
         let mut cls = clients.lock().await;
-        cls.get_mut(&client_id)
-            .and_then(|client| client.session_name.take())
+        cls.get_mut(&client_id).and_then(|client| {
+            end_mirror_pin(client_id, client, client.mirror, "detach");
+            client.session_name.take()
+        })
     };
     if let Some(left) = left {
         refit_popups_after_leave(&left, state, panes, clients, config, prev_frames).await;
     }
 }
 
-async fn handle_input(
+/// [`handle_input`], then the return to the live tail that typing or pasting
+/// makes: every mirrored receiver this client has scrolled, then the pane that
+/// owns input. Typing leaves scrollback, as it does in tmux and zellij. The
+/// server owns `session_scroll`, so the server ends it -- see
+/// `snap_client_to_live_tail` for why the client cannot be trusted to ask.
+#[allow(clippy::too_many_arguments)]
+async fn deliver_input(
     client_id: u64,
     data: &[u8],
+    bytes: InputBytes,
     state: &Arc<Mutex<ServerState>>,
     panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
     clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+    config: &Arc<Config>,
+    prev_frames: &PrevFrameCache,
 ) -> Result<()> {
-    let session_name = {
+    let mirrored = handle_input(client_id, data, bytes, state, panes, clients).await?;
+    if let Some(receivers) = mirrored {
+        snap_receivers_to_live_tail(
+            client_id,
+            &receivers,
+            state,
+            panes,
+            clients,
+            config,
+            prev_frames,
+        )
+        .await;
+    }
+    snap_client_to_live_tail(client_id, state, panes, clients, config, prev_frames).await;
+    Ok(())
+}
+
+/// How [`handle_input`] writes its bytes to each receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputBytes {
+    /// As given: keystrokes, or a paste the client already wrapped.
+    Keys,
+    /// Wrapped in the 2004 markers for a receiver that asked for them, and
+    /// bare for one that did not.
+    Paste,
+}
+
+/// Write `data` to the pane that owns this client's input, or to every pane of
+/// the active tab while the client's mirror pin is live. Returns the receivers
+/// when the input was mirrored, so the caller can return each of them to the
+/// live tail.
+///
+/// A pin that is set but no longer live is cleared here and the client is told
+/// with a `MirrorState`. The input then goes to the one target it would have
+/// had with no pin, because the user can no longer see `[MIRROR]` on the bar.
+async fn handle_input(
+    client_id: u64,
+    data: &[u8],
+    bytes: InputBytes,
+    state: &Arc<Mutex<ServerState>>,
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+) -> Result<Option<Vec<PaneId>>> {
+    let (session_name, pin, normal) = {
         let cls = clients.lock().await;
-        cls.get(&client_id).and_then(|c| c.session_name.clone())
+        match cls.get(&client_id) {
+            Some(c) => (c.session_name.clone(), c.mirror, c.mode == "NORMAL"),
+            None => return Ok(None),
+        }
     };
     let session_name = match session_name {
         Some(s) => s,
-        None => return Ok(()),
+        None => return Ok(None),
     };
 
     // THE input chokepoint: `Session::input_target` routes to the popup while it
     // is visible, without touching `tab.focused_pane`.
-    let active_pane = {
+    let (receivers, mirror_tab, stale_pin) = {
         let st = state.lock().await;
-        match st
-            .sessions
-            .get(&session_name)
-            .and_then(Session::input_target)
-        {
-            Some(p) => p,
-            None => return Ok(()),
+        let Some(session) = st.sessions.get(&session_name) else {
+            return Ok(None);
+        };
+        let live = mirror_live(pin, session);
+        // Outside Normal mode the keys belong to that mode or an overlay, so
+        // a live pin is kept but does not fan out.
+        if live && normal {
+            match session.tabs.get(session.active_tab) {
+                Some(tab) => (tab.panes().to_vec(), Some(tab.id), false),
+                None => return Ok(None),
+            }
+        } else {
+            let target = session.input_target();
+            (target.into_iter().collect(), None, pin.is_some() && !live)
         }
     };
+    if stale_pin {
+        if let Some(client) = clients.lock().await.get_mut(&client_id) {
+            end_mirror_pin(client_id, client, pin, "no longer live at input");
+        }
+    }
+    if receivers.is_empty() {
+        return Ok(None);
+    }
 
-    log::debug!(
-        "server: client_id={client_id} input {} bytes -> pane_id={active_pane}",
-        data.len()
-    );
+    let what = match bytes {
+        InputBytes::Keys => "input",
+        InputBytes::Paste => "paste",
+    };
+    match mirror_tab {
+        Some(tab_id) => log::debug!(
+            "server: client_id={client_id} {what} {} bytes -> {} panes of tab {tab_id}",
+            data.len(),
+            receivers.len()
+        ),
+        None => log::debug!(
+            "server: client_id={client_id} {what} {} bytes -> pane_id={}",
+            data.len(),
+            receivers[0]
+        ),
+    }
 
+    // Built once, before the lock: under it each receiver only picks the
+    // wrapped or the bare form by its own 2004 flag.
+    let wrapped_paste = match bytes {
+        InputBytes::Paste => Some(crate::protocol::bracketed_paste(data, true)),
+        InputBytes::Keys => None,
+    };
     let mut ps = panes.lock().await;
-    if let Some(pane_data) = ps.get_mut(&active_pane) {
-        pane_data.send_human_input(data);
+    for pane_id in &receivers {
+        let Some(pane_data) = ps.get_mut(pane_id) else {
+            continue;
+        };
+        let payload = match &wrapped_paste {
+            Some(wrapped) if pane_data.screen.bracketed_paste => wrapped.as_slice(),
+            _ => data,
+        };
+        pane_data.send_human_input(payload);
 
         // Ctrl+L (0x0C / FF): shells' readline/zsh clear-screen typically emits
         // only \e[H\e[2J (no \e[3J), so the scrollback would otherwise survive.
@@ -8338,7 +8522,316 @@ async fn handle_input(
             pane_data.screen.scrollback.clear();
         }
     }
-    Ok(())
+    Ok(mirror_tab.map(|_| receivers))
+}
+
+/// What decides whether a mirror pin on a session is live: the id of its
+/// active tab, and whether that tab shows its popup. Read under the `state`
+/// lock and then carried into a `clients` pass, so the two locks are never
+/// held together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveTab {
+    id: Option<session::TabId>,
+    popup: bool,
+    /// How many panes the active tab holds: the receivers of a live pin, and
+    /// the `<n>` of `MIRROR <n>`.
+    panes: usize,
+    /// [`MIRROR_ARMS`] as it was just BEFORE `id` and `popup` were read. Only
+    /// [`sweep_mirror_pin`] reads it.
+    arms: u64,
+}
+
+impl ActiveTab {
+    fn of(session: &Session, arms: u64) -> ActiveTab {
+        let tab = session.tabs.get(session.active_tab);
+        ActiveTab {
+            id: tab.map(|t| t.id),
+            popup: session.visible_popup().is_some(),
+            panes: tab.map_or(0, |t| t.panes().len()),
+            arms,
+        }
+    }
+}
+
+/// Every arm the server has granted, counted server-wide.
+///
+/// A render path reads the active tab, then awaits other work, then sweeps the
+/// pins against that read. A client can re-arm on a new tab in that gap, and
+/// the old read would make its fresh pin look stale. An arm takes its number
+/// AFTER it has read the active tab, and a snapshot reads this counter BEFORE
+/// it reads the active tab, so a pin numbered at or below a snapshot's count
+/// was armed on a state at least as old as the snapshot, and only such a pin
+/// is judged by it. A pin armed later is left for the next render.
+static MIRROR_ARMS: AtomicU64 = AtomicU64::new(0);
+
+/// [`ActiveTab::of`] for the session named `session_name`; no tab when it is
+/// gone, so every pin on it reads as not live.
+async fn session_active_tab(session_name: &str, state: &Arc<Mutex<ServerState>>) -> ActiveTab {
+    let arms = MIRROR_ARMS.load(Ordering::SeqCst);
+    let st = state.lock().await;
+    st.sessions
+        .get(session_name)
+        .map(|s| ActiveTab::of(s, arms))
+        .unwrap_or(ActiveTab {
+            id: None,
+            popup: false,
+            panes: 0,
+            arms,
+        })
+}
+
+/// Whether a client pinned to `pin` mirrors its input across the active tab:
+/// the pin names that tab, and the tab shows no popup. The popup owns input
+/// while it is visible, so a pin it covers is not live. Pins are tab ids, so
+/// moving the pinned tab to another position keeps the pin live.
+///
+/// This is the one predicate behind the routing and the bar, so `[MIRROR]` on
+/// screen and the fan-out cannot disagree. It runs per frame and must not log.
+fn pin_is_live(pin: Option<session::TabId>, active: Option<session::TabId>, popup: bool) -> bool {
+    pin.is_some_and(|id| !popup && active == Some(id))
+}
+
+/// [`pin_is_live`] against `session`'s active tab.
+fn mirror_live(pin: Option<session::TabId>, session: &Session) -> bool {
+    pin_is_live(
+        pin,
+        session.tabs.get(session.active_tab).map(|t| t.id),
+        session.visible_popup().is_some(),
+    )
+}
+
+/// Clear `client`'s pin when it is still `pin`, log why, and tell the client
+/// with a `MirrorState` stamped with the `seq` of its last `SetMirror`. That
+/// stamp is what lets the client drop this push when it crosses a newer
+/// request on the wire. The comparison stops a caller that read the pin under
+/// an earlier lock from ending a pin set since.
+fn end_mirror_pin(
+    client_id: u64,
+    client: &mut ClientConnection,
+    pin: Option<session::TabId>,
+    why: &str,
+) {
+    let Some(tab) = pin.filter(|_| client.mirror == pin) else {
+        return;
+    };
+    client.mirror = None;
+    log::info!(
+        "server: client_id={client_id} mirror ended ({why}) tab={tab} seq={}",
+        client.mirror_seq
+    );
+    let _ = client.tx.send(ServerMessage::MirrorState {
+        on: false,
+        seq: client.mirror_seq,
+    });
+}
+
+/// End `client`'s pin when it is set and no longer live against `at`. Every
+/// render path runs this for every client attached to the rendered session,
+/// before any test that can skip the client, so a client that receives no
+/// frame is still told.
+fn sweep_mirror_pin(client_id: u64, client: &mut ClientConnection, at: ActiveTab) {
+    if client.mirror.is_none()
+        || client.mirror_armed > at.arms
+        || pin_is_live(client.mirror, at.id, at.popup)
+    {
+        return;
+    }
+    let why = if at.id == client.mirror {
+        "popup"
+    } else {
+        "tab changed"
+    };
+    end_mirror_pin(client_id, client, client.mirror, why);
+}
+
+/// The mode a client's frame is composited with. `MIRROR <n>`, where `<n>`
+/// is `receivers` (the panes a mirrored key reaches), replaces `NORMAL` only:
+/// a prefix chord, Visual or Search shows its own mode while the pin stays
+/// set underneath.
+///
+/// Only the compositor reads this. Every other reader of `ClientConnection::mode`
+/// (the right-click gate, the copy-mode tests) keeps the raw mode, because a
+/// mirroring client is in Normal mode for every purpose but the bar.
+fn bar_mode(mode: &str, receivers: Option<usize>) -> String {
+    match receivers {
+        Some(n) if mode == "NORMAL" => format!("MIRROR {n}"),
+        _ => mode.to_string(),
+    }
+}
+
+/// [`bar_mode`] for a client whose pin is `pin`, attached to `session_name`.
+/// Takes the `state` lock, so the caller must not hold `clients`.
+async fn compositor_mode(
+    mode: &str,
+    pin: Option<session::TabId>,
+    session_name: &str,
+    state: &Arc<Mutex<ServerState>>,
+) -> String {
+    let receivers = if pin.is_some() {
+        let st = state.lock().await;
+        st.sessions
+            .get(session_name)
+            .filter(|s| mirror_live(pin, s))
+            .and_then(|s| s.tabs.get(s.active_tab))
+            .map(|t| t.panes().len())
+    } else {
+        None
+    };
+    bar_mode(mode, receivers)
+}
+
+/// What a `SetMirror` did, for its log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MirrorAnswer {
+    Armed,
+    Disarmed,
+    /// Refused, for this reason.
+    Refused(&'static str),
+}
+
+/// Pin or unpin this client's mirror mode, and answer with the pin's state.
+///
+/// Every request is answered, a refused arm included, and the answer echoes
+/// the request's `seq`: the client sets its flag before the answer arrives
+/// and adopts the answer only when its `seq` is the latest it sent.
+///
+/// An arm is refused with no session, because there is no tab to pin; with
+/// the popup visible, because the popup owns input and a pin on a covered tab
+/// would not be live; and when `expect_tab` names another tab than the active
+/// one, because the client would pin a tab it has not seen.
+#[allow(clippy::too_many_arguments)]
+async fn handle_set_mirror(
+    client_id: u64,
+    on: bool,
+    seq: u64,
+    expect_tab: Option<session::TabId>,
+    state: &Arc<Mutex<ServerState>>,
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+    config: &Arc<Config>,
+    prev_frames: &PrevFrameCache,
+) {
+    let session_name = {
+        let cls = clients.lock().await;
+        let Some(client) = cls.get(&client_id) else {
+            return;
+        };
+        client.session_name.clone()
+    };
+    let (pin, answer) = match (on, &session_name) {
+        (false, _) => (None, MirrorAnswer::Disarmed),
+        (true, None) => (None, MirrorAnswer::Refused("no session")),
+        (true, Some(name)) => {
+            let st = state.lock().await;
+            match st.sessions.get(name) {
+                None => (None, MirrorAnswer::Refused("no session")),
+                Some(s) if s.visible_popup().is_some() => (None, MirrorAnswer::Refused("popup")),
+                Some(s) => {
+                    let active = s.tabs.get(s.active_tab).map(|t| t.id);
+                    if expect_tab.is_some() && expect_tab != active {
+                        (None, MirrorAnswer::Refused("tab changed"))
+                    } else {
+                        (active, MirrorAnswer::Armed)
+                    }
+                }
+            }
+        }
+    };
+    let armed = MIRROR_ARMS.fetch_add(1, Ordering::SeqCst) + 1;
+    let changed = {
+        let mut cls = clients.lock().await;
+        let Some(client) = cls.get_mut(&client_id) else {
+            return;
+        };
+        let changed = client.mirror != pin;
+        match answer {
+            MirrorAnswer::Refused(why) => log::info!(
+                "server: client_id={client_id} mirror refused: {why} seq={seq} expect_tab={expect_tab:?}"
+            ),
+            _ if changed => {
+                log::info!("server: client_id={client_id} mirror {answer:?} tab={pin:?} seq={seq}")
+            }
+            _ => {}
+        }
+        client.mirror = pin;
+        client.mirror_seq = seq;
+        client.mirror_armed = armed;
+        let _ = client.tx.send(ServerMessage::MirrorState {
+            on: pin.is_some(),
+            seq,
+        });
+        changed
+    };
+    // A request that leaves the pin as it was changes no bar.
+    if !changed {
+        return;
+    }
+    // The session is read again, by client id: the client can have been
+    // re-pointed or its session renamed since the read above, and a broadcast
+    // to that stale name would leave the requester without the frame that
+    // shows its new bar. A requester the broadcast skips (it is scrolled
+    // back) is then sent its own frame.
+    let session_name = clients
+        .lock()
+        .await
+        .get(&client_id)
+        .and_then(|c| c.session_name.clone());
+    if let Some(name) = session_name {
+        broadcast_full_render(&name, state, panes, clients, config, prev_frames).await;
+        repaint_scrolled_requester(client_id, state, panes, clients, config, prev_frames).await;
+    }
+}
+
+/// Return every pane a mirrored keystroke reached to the live tail for this
+/// client, as [`snap_client_to_live_tail`] does for the one pane that owns
+/// input. Each receiver took the keystroke, so a scroll on any of them is
+/// made pointless by it. The same exemption for Visual and Search applies.
+async fn snap_receivers_to_live_tail(
+    client_id: u64,
+    receivers: &[PaneId],
+    state: &Arc<Mutex<ServerState>>,
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+    config: &Arc<Config>,
+    prev_frames: &PrevFrameCache,
+) {
+    let session_name = {
+        let mut cls = clients.lock().await;
+        let Some(client) = cls.get_mut(&client_id) else {
+            return;
+        };
+        if client.mode == COPY_MODE || client.mode == SEARCH_MODE {
+            return;
+        }
+        let mut moved = 0;
+        for pane_id in receivers {
+            if client.session_scroll.remove(pane_id).is_some() {
+                moved += 1;
+            }
+        }
+        if moved == 0 {
+            return;
+        }
+        log::debug!(
+            "server: returning client_id={client_id} {moved} mirrored pane(s) to the live tail"
+        );
+        client.prev_scroll_offset = 0;
+        client.needs_full_render = true;
+        client.session_name.clone()
+    };
+    if let Some(session_name) = session_name {
+        send_full_render_to_client(
+            client_id,
+            &session_name,
+            state,
+            panes,
+            clients,
+            config,
+            prev_frames,
+            RenderCtx::default(),
+        )
+        .await;
+    }
 }
 
 /// `^L`: the shell's clear-screen key, which also makes a shell redraw its
@@ -9945,23 +10438,19 @@ async fn handle_command(
             clear_pane_scrollback(pane_id, state, panes, clients, config, prev_frames).await;
         }
         RemuxCommand::SendKey(bytes) => {
-            // Forward raw key bytes to the active pane's PTY.
-            let pane_id = {
-                let st = state.lock().await;
-                let sess = match st.sessions.get(&session_name) {
-                    Some(s) => s,
-                    None => return Ok(()),
-                };
-                let tab = match sess.tabs.get(sess.active_tab) {
-                    Some(t) => t,
-                    None => return Ok(()),
-                };
-                tab.focused_pane
-            };
-            let mut panes_lock = panes.lock().await;
-            if let Some(pane) = panes_lock.get_mut(&pane_id) {
-                pane.send_human_input(&bytes);
-            }
+            // The same delivery as a typed key: to the pane that owns input,
+            // or to every pane of the tab under a live mirror pin.
+            deliver_input(
+                client_id,
+                &bytes,
+                InputBytes::Keys,
+                state,
+                panes,
+                clients,
+                config,
+                prev_frames,
+            )
+            .await?;
         }
         RemuxCommand::PaneNew => {
             create_pane_in_tab(
@@ -12599,7 +13088,7 @@ async fn handle_mouse_scroll(
     config: &Arc<Config>,
     prev_frames: &PrevFrameCache,
 ) -> Result<()> {
-    let (session_name, mode, naming, theme, asking) = {
+    let (session_name, mode, pin, naming, theme, asking) = {
         let cls = clients.lock().await;
         let client = match cls.get(&client_id) {
             Some(c) => c,
@@ -12608,6 +13097,7 @@ async fn handle_mouse_scroll(
         (
             client.session_name.clone(),
             client.mode.clone(),
+            client.mirror,
             client.naming(),
             client.theme(config),
             client.popup_want.is_some(),
@@ -12623,12 +13113,13 @@ async fn handle_mouse_scroll(
 
     // Build composite to get hit regions and pane rects.
     update_auto_pane_names(&session_name, state, panes).await;
+    let bar = compositor_mode(&mode, pin, &session_name, state).await;
     let (_cells, _cx, _cy, _cv, _cs, _fpr, mut hit_regions, pane_rects, _ack, _bp, layer, _status) =
         build_composite(
             &session_name,
             cols,
             rows,
-            &mode,
+            &bar,
             state,
             panes,
             config,
@@ -13075,7 +13566,7 @@ async fn handle_mouse_button(
     config: &Arc<Config>,
     prev_frames: &PrevFrameCache,
 ) -> Result<()> {
-    let (session_name, mode, naming, theme, asking) = {
+    let (session_name, mode, pin, naming, theme, asking) = {
         let mut cls = clients.lock().await;
         let client = match cls.get_mut(&client_id) {
             Some(c) => c,
@@ -13095,6 +13586,7 @@ async fn handle_mouse_button(
         (
             client.session_name.clone(),
             client.mode.clone(),
+            client.mirror,
             client.naming(),
             client.theme(config),
             client.popup_want.is_some(),
@@ -13113,12 +13605,13 @@ async fn handle_mouse_button(
 
     // Build composite to get hit regions and pane rects.
     update_auto_pane_names(&session_name, state, panes).await;
+    let bar = compositor_mode(&mode, pin, &session_name, state).await;
     let (_cells, _cx, _cy, _cv, _cs, _fpr, mut hit_regions, pane_rects, _ack, _bp, layer, _status) =
         build_composite(
             &session_name,
             cols,
             rows,
-            &mode,
+            &bar,
             state,
             panes,
             config,
@@ -13676,7 +14169,7 @@ async fn handle_mouse_drag(
     log::debug!(
         "server: MouseDrag client_id={client_id} start=({start_x},{start_y}) end=({end_x},{end_y}) is_final={is_final} popup={popup_local}"
     );
-    let (session_name, mode, naming, theme, asking) = {
+    let (session_name, mode, pin, naming, theme, asking) = {
         let cls = clients.lock().await;
         let client = match cls.get(&client_id) {
             Some(c) => c,
@@ -13685,6 +14178,7 @@ async fn handle_mouse_drag(
         (
             client.session_name.clone(),
             client.mode.clone(),
+            client.mirror,
             client.naming(),
             client.theme(config),
             client.popup_want.is_some(),
@@ -13703,12 +14197,13 @@ async fn handle_mouse_drag(
 
     // Build composite to get pane rects for coordinate mapping.
     update_auto_pane_names(&session_name, state, panes).await;
+    let bar = compositor_mode(&mode, pin, &session_name, state).await;
     let (_cells, _cx, _cy, _cv, _cs, _fpr, mut hit_regions, pane_rects, _ack, _bp, layer, _status) =
         build_composite(
             &session_name,
             cols,
             rows,
-            &mode,
+            &bar,
             state,
             panes,
             config,
@@ -16059,12 +16554,17 @@ async fn send_full_render_to_client(
     log::debug!(
         "server: send_full_render_to_client client_id={client_id} session={session_name:?} dims={cols}x{rows}"
     );
-    let (mode, selection, client_search_info, client_scroll, naming, theme, asking) = {
-        let cls = clients.lock().await;
+    let at = session_active_tab(session_name, state).await;
+    let (mode, pin, selection, client_search_info, client_scroll, naming, theme, asking) = {
+        let mut cls = clients.lock().await;
+        if let Some(client) = cls.get_mut(&client_id) {
+            sweep_mirror_pin(client_id, client, at);
+        }
         let client = cls.get(&client_id);
         let mode = client
             .map(|c| c.mode.clone())
             .unwrap_or_else(|| "NORMAL".to_string());
+        let pin = client.and_then(|c| c.mirror);
         let selection = client.and_then(|c| c.mouse_selection.clone());
         let si = client.and_then(|c| c.search_info);
         let scroll = client.map(|c| c.session_scroll.clone()).unwrap_or_default();
@@ -16075,8 +16575,9 @@ async fn send_full_render_to_client(
             .map(|c| c.theme(config))
             .unwrap_or_else(|| config.compositor_theme());
         let asking = client.is_some_and(|c| c.popup_want.is_some());
-        (mode, selection, si, scroll, naming, theme, asking)
+        (mode, pin, selection, si, scroll, naming, theme, asking)
     };
+    let mode = bar_mode(&mode, pin_is_live(pin, at.id, at.popup).then_some(at.panes));
     // The pane that owns input is the one the wire's single `scroll_offset`
     // describes: the client gates its `ScrollReset` on that field, and the
     // reset it then asks for applies to the pane its keystrokes reach. It is
@@ -16325,7 +16826,7 @@ async fn broadcast_full_render(
     config: &Arc<Config>,
     prev_frames: &PrevFrameCache,
 ) {
-    let (cols, rows, mode, selection, si, client_count, naming, theme) = {
+    let (cols, rows, mode, pin, selection, si, client_count, naming, theme) = {
         let cls = clients.lock().await;
         let attached: Vec<_> = cls
             .values()
@@ -16342,6 +16843,7 @@ async fn broadcast_full_render(
         let mode = first
             .map(|c| c.mode.clone())
             .unwrap_or_else(|| "NORMAL".to_string());
+        let pin = first.and_then(|c| c.mirror);
         let selection = first.and_then(|c| c.mouse_selection.clone());
         let si = first.and_then(|c| c.search_info);
         // The shared frame names panes and caps tabs the way the first client
@@ -16350,8 +16852,11 @@ async fn broadcast_full_render(
         let theme = first
             .map(|c| c.theme(config))
             .unwrap_or_else(|| config.compositor_theme());
-        (cols, rows, mode, selection, si, count, naming, theme)
+        (cols, rows, mode, pin, selection, si, count, naming, theme)
     };
+    let at = session_active_tab(session_name, state).await;
+    let first_live = pin_is_live(pin, at.id, at.popup);
+    let mode = bar_mode(&mode, first_live.then_some(at.panes));
 
     log::debug!("server: broadcast_full_render session={session_name:?} clients={client_count}");
 
@@ -16487,6 +16992,7 @@ async fn broadcast_full_render(
             if c.session_name.as_deref() != Some(session_name) {
                 continue;
             }
+            sweep_mirror_pin(*id, c, at);
             if input_target.is_some_and(|fp| clamped_scroll(c, fp) != 0) {
                 continue;
             }
@@ -16495,6 +17001,7 @@ async fn broadcast_full_render(
             if visible_panes.iter().any(|p| clamped_scroll(c, *p) != 0)
                 || c.naming() != naming
                 || c.tab_style(config) != theme.tab_style
+                || pin_is_live(c.mirror, at.id, at.popup) != first_live
             {
                 per_client.push((*id, force_full));
             } else {
@@ -17402,6 +17909,10 @@ async fn handle_session_removed(
                 let mut cls = clients.lock().await;
                 for (id, c) in cls.iter_mut() {
                     if c.session_name.as_deref() == Some(removed) {
+                        // As in `handle_attach`. The pinned tab can be the
+                        // survivor's active tab (a tab moved there), which no
+                        // render sweep would end.
+                        end_mirror_pin(*id, c, c.mirror, "re-homed");
                         c.session_name = Some(next.clone());
                         // As in `handle_attach`: these offsets index panes of
                         // the session being left.
@@ -17449,8 +17960,9 @@ async fn handle_session_removed(
             // No sessions left -- notify affected clients so they disconnect
             // (or fall back to another server).
             let mut cls = clients.lock().await;
-            for c in cls.values_mut() {
+            for (id, c) in cls.iter_mut() {
                 if c.session_name.as_deref() == Some(removed) {
+                    end_mirror_pin(*id, c, c.mirror, "re-homed");
                     c.session_name = None;
                     let _ = c.tx.send(ServerMessage::Event(SessionEvent::SessionDeleted(
                         removed.to_string(),
@@ -20960,6 +21472,9 @@ mod popup_tests {
             closer: None,
             popup_want: want,
             right_press: None,
+            mirror: None,
+            mirror_seq: 0,
+            mirror_armed: 0,
         }
     }
 
@@ -21189,6 +21704,466 @@ mod popup_tests {
             let ids: Vec<PaneId> = self.panes.lock().await.keys().copied().collect();
             reap_panes(&ids, &self.panes, &self.clients).await;
         }
+
+        async fn message(&self, msg: ClientMessage) {
+            handle_client_message(
+                CLIENT,
+                msg,
+                &Arc::new(identity::Peer::unpinned()),
+                &self.state,
+                &self.panes,
+                &self.clients,
+                &self.config,
+                &self.prev_frames,
+                &self.dormant,
+            )
+            .await
+            .expect("message");
+        }
+
+        /// The `MirrorState` messages sent to [`CLIENT`] since the last call.
+        fn mirror_states(&mut self) -> Vec<(bool, u64)> {
+            let mut out = Vec::new();
+            while let Ok(msg) = self.rx.try_recv() {
+                if let ServerMessage::MirrorState { on, seq } = msg {
+                    out.push((on, seq));
+                }
+            }
+            out
+        }
+
+        /// The panes that took human input since the last call, sorted.
+        async fn typed_into(&self) -> Vec<PaneId> {
+            let mut ps = self.panes.lock().await;
+            let mut out: Vec<PaneId> = ps
+                .iter_mut()
+                .filter_map(|(id, p)| p.last_human_input.take().map(|_| *id))
+                .collect();
+            out.sort_unstable();
+            out
+        }
+    }
+
+    #[test]
+    fn the_bar_counts_the_receivers_only_in_normal_mode() {
+        assert_eq!(bar_mode("NORMAL", Some(3)), "MIRROR 3");
+        assert_eq!(bar_mode("NORMAL", Some(1)), "MIRROR 1");
+        assert_eq!(bar_mode("COMMAND", Some(3)), "COMMAND");
+        assert_eq!(bar_mode("NORMAL", None), "NORMAL");
+    }
+
+    fn set_mirror(on: bool, seq: u64) -> ClientMessage {
+        ClientMessage::SetMirror {
+            on,
+            seq,
+            expect_tab: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn mirrored_input_reaches_every_pane_of_the_pinned_tab() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let first = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
+        let second = rig.split(dir.path()).await;
+        let third = rig.split(dir.path()).await;
+        rig.new_tab(dir.path()).await;
+        rig.command(RemuxCommand::TabGoto(0)).await;
+        rig.typed_into().await;
+
+        rig.message(set_mirror(true, 4)).await;
+        assert_eq!(rig.mirror_states(), vec![(true, 4)]);
+        rig.message(ClientMessage::Input {
+            data: b"x".to_vec(),
+        })
+        .await;
+        let mut tab = vec![first, second, third];
+        tab.sort_unstable();
+        assert_eq!(rig.typed_into().await, tab);
+
+        rig.message(set_mirror(false, 5)).await;
+        assert_eq!(rig.mirror_states(), vec![(false, 5)]);
+        rig.message(ClientMessage::Input {
+            data: b"x".to_vec(),
+        })
+        .await;
+        assert_eq!(rig.typed_into().await, vec![third]);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mirrored_input_returns_every_scrolled_receiver_to_the_live_tail() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let first = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
+        let second = rig.split(dir.path()).await;
+        rig.split(dir.path()).await;
+        rig.message(set_mirror(true, 1)).await;
+        assert_eq!(rig.mirror_states(), vec![(true, 1)]);
+        {
+            let mut cls = rig.clients.lock().await;
+            let client = cls.get_mut(&CLIENT).expect("client");
+            client.set_scroll(first, 3);
+            client.set_scroll(second, 5);
+        }
+        rig.message(ClientMessage::Input {
+            data: b"x".to_vec(),
+        })
+        .await;
+        assert!(rig.clients.lock().await[&CLIENT].session_scroll.is_empty());
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn paste_is_wrapped_per_pane() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let first = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
+        let second = rig.split(dir.path()).await;
+        let third = rig.split(dir.path()).await;
+        rig.typed_into().await;
+        rig.message(ClientMessage::Paste {
+            data: b"x".to_vec(),
+        })
+        .await;
+        assert_eq!(
+            rig.typed_into().await,
+            vec![third],
+            "unarmed: the input target only"
+        );
+        rig.message(set_mirror(true, 1)).await;
+        assert_eq!(rig.mirror_states(), vec![(true, 1)]);
+        rig.message(ClientMessage::Paste {
+            data: b"x".to_vec(),
+        })
+        .await;
+        let mut tab = vec![first, second, third];
+        tab.sort_unstable();
+        assert_eq!(rig.typed_into().await, tab, "armed: every pane of the tab");
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pin_ends_when_the_tab_changes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        rig.new_tab(dir.path()).await;
+        rig.command(RemuxCommand::TabGoto(0)).await;
+        rig.message(set_mirror(true, 3)).await;
+        assert_eq!(rig.mirror_states(), vec![(true, 3)]);
+        rig.command(RemuxCommand::TabNext).await;
+        assert_eq!(rig.mirror_states(), vec![(false, 3)]);
+        assert_eq!(rig.clients.lock().await[&CLIENT].mirror, None);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_sweep_from_before_an_arm_keeps_the_pin() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        rig.new_tab(dir.path()).await;
+        rig.command(RemuxCommand::TabGoto(0)).await;
+        let stale = session_active_tab("main", &rig.state).await;
+        rig.command(RemuxCommand::TabGoto(1)).await;
+        rig.message(set_mirror(true, 2)).await;
+        assert_eq!(rig.mirror_states(), vec![(true, 2)]);
+        {
+            let mut cls = rig.clients.lock().await;
+            let client = cls.get_mut(&CLIENT).expect("client");
+            sweep_mirror_pin(CLIENT, client, stale);
+            assert!(
+                client.mirror.is_some(),
+                "a snapshot older than the arm ended it"
+            );
+        }
+        assert_eq!(rig.mirror_states(), vec![]);
+        let fresh = session_active_tab("main", &rig.state).await;
+        rig.state.lock().await.goto_tab("main", 0).expect("goto");
+        let moved = session_active_tab("main", &rig.state).await;
+        {
+            let mut cls = rig.clients.lock().await;
+            let client = cls.get_mut(&CLIENT).expect("client");
+            sweep_mirror_pin(CLIENT, client, fresh);
+            assert!(
+                client.mirror.is_some(),
+                "a snapshot of the pinned tab ended it"
+            );
+            sweep_mirror_pin(CLIENT, client, moved);
+            assert_eq!(
+                client.mirror, None,
+                "a snapshot taken after the arm did not end it"
+            );
+        }
+        assert_eq!(rig.mirror_states(), vec![(false, 2)]);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pin_survives_tab_move_and_focus() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        rig.split(dir.path()).await;
+        rig.new_tab(dir.path()).await;
+        rig.command(RemuxCommand::TabGoto(0)).await;
+        rig.message(set_mirror(true, 1)).await;
+        let pin = rig.clients.lock().await[&CLIENT].mirror;
+        assert!(pin.is_some());
+        rig.command(RemuxCommand::TabMoveBy(1)).await;
+        rig.command(RemuxCommand::PaneFocusLeft).await;
+        rig.command(RemuxCommand::LayoutNext).await;
+        assert_eq!(rig.mirror_states(), vec![(true, 1)]);
+        assert_eq!(rig.clients.lock().await[&CLIENT].mirror, pin);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn attach_to_the_same_session_keeps_the_pin() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        rig.message(set_mirror(true, 6)).await;
+        assert_eq!(rig.mirror_states(), vec![(true, 6)]);
+        let pin = rig.clients.lock().await[&CLIENT].mirror;
+        rig.message(ClientMessage::Attach {
+            session_name: "main".to_string(),
+        })
+        .await;
+        assert_eq!(rig.mirror_states(), vec![]);
+        assert_eq!(rig.clients.lock().await[&CLIENT].mirror, pin);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn attach_to_another_session_clears_the_pin() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        rig.new_session("other", dir.path()).await;
+        rig.message(set_mirror(true, 6)).await;
+        assert_eq!(rig.mirror_states(), vec![(true, 6)]);
+        rig.message(ClientMessage::Attach {
+            session_name: "other".to_string(),
+        })
+        .await;
+        assert_eq!(rig.mirror_states(), vec![(false, 6)]);
+        assert_eq!(rig.clients.lock().await[&CLIENT].mirror, None);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn mirrored_input_is_single_pane_outside_normal_mode() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let first = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
+        let second = rig.split(dir.path()).await;
+        let third = rig.split(dir.path()).await;
+        rig.message(set_mirror(true, 1)).await;
+        assert_eq!(rig.mirror_states(), vec![(true, 1)]);
+        rig.message(ClientMessage::ModeChanged {
+            mode: "VISUAL".to_string(),
+        })
+        .await;
+        rig.typed_into().await;
+        for msg in [
+            ClientMessage::Input {
+                data: b"x".to_vec(),
+            },
+            ClientMessage::Paste {
+                data: b"x".to_vec(),
+            },
+        ] {
+            rig.message(msg).await;
+            assert_eq!(
+                rig.typed_into().await,
+                vec![third],
+                "outside Normal: one pane"
+            );
+        }
+        assert_eq!(rig.mirror_states(), vec![], "the pin is kept");
+        rig.message(ClientMessage::ModeChanged {
+            mode: "NORMAL".to_string(),
+        })
+        .await;
+        rig.message(ClientMessage::Input {
+            data: b"x".to_vec(),
+        })
+        .await;
+        let mut tab = vec![first, second, third];
+        tab.sort_unstable();
+        assert_eq!(rig.typed_into().await, tab, "back in Normal: every pane");
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_set_mirror_for_another_tab_is_refused() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let tab = rig.state.lock().await.sessions["main"].tabs[0].id;
+        rig.message(ClientMessage::SetMirror {
+            on: true,
+            seq: 1,
+            expect_tab: Some(tab + 1000),
+        })
+        .await;
+        assert_eq!(rig.mirror_states(), vec![(false, 1)]);
+        assert_eq!(rig.clients.lock().await[&CLIENT].mirror, None);
+        rig.message(ClientMessage::SetMirror {
+            on: true,
+            seq: 2,
+            expect_tab: Some(tab),
+        })
+        .await;
+        assert_eq!(rig.mirror_states(), vec![(true, 2)]);
+        rig.message(set_mirror(true, 3)).await;
+        assert_eq!(
+            rig.mirror_states(),
+            vec![(true, 3)],
+            "no expect_tab arms the active tab"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_server_side_send_key_is_mirrored() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let first = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
+        let second = rig.split(dir.path()).await;
+        rig.message(set_mirror(true, 1)).await;
+        rig.mirror_states();
+        rig.typed_into().await;
+        rig.command(RemuxCommand::SendKey(b"x".to_vec())).await;
+        let mut tab = vec![first, second];
+        tab.sort_unstable();
+        assert_eq!(rig.typed_into().await, tab);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_set_mirror_that_changes_nothing_renders_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        rig.message(set_mirror(true, 1)).await;
+        while rig.rx.try_recv().is_ok() {}
+        rig.message(set_mirror(true, 2)).await;
+        let mut frames = 0;
+        let mut states = Vec::new();
+        while let Ok(msg) = rig.rx.try_recv() {
+            match msg {
+                ServerMessage::MirrorState { on, seq } => states.push((on, seq)),
+                ServerMessage::FullRender { .. } | ServerMessage::RenderDiff { .. } => frames += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(states, vec![(true, 2)], "still answered");
+        assert_eq!(frames, 0, "a no-op arm sends no frame");
+        rig.finish().await;
+    }
+
+    /// The bytes each pane reads, from `cat -v` writing them to a file per
+    /// pane. Each shell is parked on `cat` first, and the 2004 flags are set
+    /// after, because the shell itself turns bracketed paste on and off
+    /// around every command it runs.
+    async fn read_back(dir: &std::path::Path, prefix: &str, panes: &[PaneId]) -> Vec<String> {
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let got: Vec<String> = panes
+                .iter()
+                .map(|p| {
+                    std::fs::read_to_string(dir.join(format!("{prefix}{p}"))).unwrap_or_default()
+                })
+                .collect();
+            if got.iter().all(|g| g.ends_with('\n')) || tokio::time::Instant::now() > end {
+                return got;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn paste_bytes_are_wrapped_per_pane_by_each_panes_flag() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let first = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
+        let second = rig.split(dir.path()).await;
+        let third = rig.split(dir.path()).await;
+        let panes = [first, second, third];
+        rig.message(set_mirror(true, 1)).await;
+        rig.mirror_states();
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        for (prefix, on, paste) in [("p-", first, None), ("q-", second, Some([second, third]))] {
+            let line = format!("cat -v > {}/{prefix}$REMUX_PANE\n", dir.path().display());
+            rig.message(ClientMessage::Input {
+                data: line.into_bytes(),
+            })
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            {
+                let mut ps = rig.panes.lock().await;
+                for p in panes {
+                    ps.get_mut(&p).expect("pane").screen.bracketed_paste = p == on;
+                }
+            }
+            match paste {
+                None => {
+                    rig.message(ClientMessage::Paste {
+                        data: b"x\x1b[201~y".to_vec(),
+                    })
+                    .await
+                }
+                Some(to) => {
+                    for pane_id in to {
+                        rig.message(ClientMessage::PasteToPane {
+                            pane_id,
+                            data: b"z".to_vec(),
+                        })
+                        .await;
+                    }
+                }
+            }
+            rig.message(ClientMessage::Input {
+                data: b"\n\x04".to_vec(),
+            })
+            .await;
+            let got = read_back(dir.path(), prefix, &panes).await;
+            let want: Vec<String> = match paste {
+                None => vec![
+                    "^[[200~xy^[[201~\n".to_string(),
+                    "x^[[201~y\n".to_string(),
+                    "x^[[201~y\n".to_string(),
+                ],
+                Some(_) => vec![
+                    "\n".to_string(),
+                    "^[[200~z^[[201~\n".to_string(),
+                    "z\n".to_string(),
+                ],
+            };
+            assert_eq!(got, want, "{prefix}");
+        }
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn popup_refuses_the_pin_and_ends_a_pin_it_covers() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
+        rig.split(dir.path()).await;
+
+        rig.message(set_mirror(true, 1)).await;
+        assert_eq!(rig.mirror_states(), vec![(true, 1)]);
+        rig.command(RemuxCommand::PopupToggle(None)).await;
+        let popup = rig.popup_of(0).await.expect("popup");
+        rig.typed_into().await;
+        rig.message(ClientMessage::Input {
+            data: b"x".to_vec(),
+        })
+        .await;
+        assert_eq!(rig.typed_into().await, vec![popup]);
+        assert_eq!(rig.mirror_states(), vec![(false, 1)]);
+        assert_eq!(rig.clients.lock().await[&CLIENT].mirror, None);
+
+        rig.message(set_mirror(true, 2)).await;
+        assert_eq!(rig.mirror_states(), vec![(false, 2)]);
+        assert_eq!(rig.clients.lock().await[&CLIENT].mirror, None);
+        rig.finish().await;
     }
 
     fn canonical(p: &std::path::Path) -> std::path::PathBuf {

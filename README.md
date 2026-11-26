@@ -77,6 +77,7 @@ Tmux style borders (the Zellij style is what every other screenshot shows):
 - **Configurable which-key position** — `anchored` (bordered box centered horizontally, anchored bottom), `centered` (bordered box, both axes), or `full_width` (a bordered ivy/emacs-style panel spanning the terminal width above the status bar).
 - **Instant Alt shortcuts** — a set of `Alt-…` shortcuts act immediately in Normal mode without pressing the leader first.
 - **Command palette** — `Ctrl-a :` opens a searchable list of every command.
+- **Mirror mode** — `Alt-i` or `Ctrl-a m` makes everything you type or paste reach **every pane of the current tab** at once, or every cell of the View on screen (cells on remotes included); the bar reads `[MIRROR N]`, in red, N being the number of panes your keys reach. Built for giving several agents one instruction. `Esc` or the same key turns it off, and so does switching tab, View or session, or opening the popup. Remux's own bindings still act as commands, a `SendKey` binding such as the send-prefix key is mirrored, and a paste in Visual mode, the palette or a prompt goes to the focused pane only. A sidebar or agents jump to another pane of the same tab keeps it on. Panes hidden by zoom or Monocle receive too, a pane added to the tab while it is on (`remux split` included) receives the keys typed after, and a paste is wrapped in bracketed-paste markers separately for each pane that asked for them, by that pane's own server (cells on remotes included). For a pane that asked for bracketed paste, markers inside the pasted text (`ESC[200~`, `ESC[201~` and their 8-bit forms) are removed before wrapping, for every paste, mirrored or not, so a pasted end marker cannot end the paste early. Arrow keys are encoded for the focused pane's cursor-key mode, and every pane receives that form.
 
 The which-key popup after the leader, then `which_key_position = "centered"` and `"full_width"`:
 
@@ -482,6 +483,7 @@ Wherever `h` / `j` / `k` / `l` pick a direction to focus, move, stack, unstack o
 | `{` | Previous tab *(→ Normal)* |
 | `:` | Open the command palette |
 | `r` | Redraw the screen, e.g. after the terminal's own clear wiped it |
+| `m` | Toggle mirror mode: type into every pane of the tab, or every cell of the View |
 | `a` | Send the literal prefix key (`Ctrl-a`) to the app *(→ Normal)* |
 
 #### Pane (`p`)
@@ -610,6 +612,7 @@ There are deliberately no default keys for focusing a *specific* sidebar: `Alt-h
 | `Alt-p` | Toggle the popup terminal |
 | `Alt-Space` | Cycle layout |
 | `Alt-m` | Make the focused pane the master (Master layout) |
+| `Alt-i` | Toggle mirror mode (`"Alt-i" = ""` gives `ESC i` back to your programs) |
 | `Cmd-k` | Clear the focused pane and drop its scrollback (`PaneClearScrollback`) |
 | `Cmd-l` | Send `Ctrl-l` to the focused pane and keep its scrollback (`PaneClear`) |
 
@@ -758,6 +761,7 @@ Every command below is a `RemuxCommand` recognised by the config parser and the 
 | `SidebarToggleRight` | — | Show/hide the right sidebar. |
 | `SidebarToggleBottom` | — | Show/hide the bottom sidebar. |
 | `SidebarCycle` | — | Cycle keyboard focus through every visible panel, then back to the panes. |
+| `MirrorToggle` | — | Turn mirror mode on or off: typed and pasted input in Normal mode reaches every pane of the tab, or every cell of the View on screen, and the bar reads `[MIRROR N]`. `Esc` also turns it off. |
 | `SidebarFocusLeft` | — | Focus the left sidebar, opening it if hidden (unbound by default). |
 | `SidebarFocusRight` | — | Focus the right sidebar, opening it if hidden (unbound by default). |
 | `SidebarFocusBottom` | — | Focus the bottom sidebar, opening it if hidden (unbound by default). |
@@ -882,6 +886,8 @@ Colors accept named strings, CSS hex, ANSI 256 indices, or RGB tuples:
 [appearance.theme]
 mode_normal_fg = "#1e1e2e"
 mode_normal_bg = "#a6e3a1"
+mode_mirror_fg = "#1e1e2e"
+mode_mirror_bg = "#f38ba8"          # the [MIRROR N] chip; red by default
 frame_active_fg = { ansi = 2 }
 frame_bg = "#1e1e2e"                # unset by default: borders keep the terminal bg
 pane_label_fg = "#cdd6f4"           # unset by default: the label takes the border color

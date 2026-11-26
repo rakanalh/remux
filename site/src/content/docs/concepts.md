@@ -55,7 +55,7 @@ Remux is modal. The mode you are in decides where a key goes:
 | Visual | Move through scrollback and select text | `Ctrl-a v` |
 | Search | Type a scrollback search | `/` in Visual mode, or `Ctrl-a s s` |
 
-The current mode is shown on the status bar. See [Keyboard](/remux/keyboard/) for the keys in each.
+The current mode is shown on the status bar. **Mirror mode** (`Alt-i` or `Ctrl-a m`) is not a mode of its own but a switch on Normal: what you type or paste reaches every pane of the tab, or every cell of the View on screen, and the bar reads `[MIRROR N]`, N being the number of panes reached. See [Keyboard](/remux/keyboard/#mirror-mode) for the keys in each.
 
 ## Remotes
 
