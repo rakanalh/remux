@@ -85,7 +85,7 @@ pub enum Step {
     /// that it is redialled once like a lost one.
     Abandon(String),
     /// The remote runs another protocol version, so this client cannot judge
-    /// its cells. They stay unverified and are labelled; no verdict is sent.
+    /// its cells. They stay unverified and no verdict is sent.
     Mismatch(String),
     /// The remote cannot be reached: its unverified cells are gone.
     Unreachable(String),
@@ -147,8 +147,7 @@ pub struct Verifier {
     dialled: HashSet<String>,
     /// Remotes redialled after a loss, also at most once.
     redialled: HashSet<String>,
-    /// Remotes already reported as a mismatch, so it is logged and labelled
-    /// once.
+    /// Remotes already reported as a mismatch, so that it is logged once.
     mismatched: HashSet<String>,
     /// Remotes asked for a tree that has not arrived yet.
     asked: HashMap<String, Ask>,

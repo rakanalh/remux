@@ -1212,8 +1212,9 @@ fn draw_cell_content(
 }
 
 /// The label a pending cell shows in place of content. An unverified cell
-/// shows the verifier's reason once it has one (`unavailable`, such as a build
-/// mismatch), and until then names the cell it is checking.
+/// shows the reason the subscribe pass found for it (`unavailable`, set by
+/// `pending_reason` in main.rs, such as a build mismatch), and otherwise names
+/// the cell it is checking.
 fn pending_label(cell: &ViewCell) -> Option<String> {
     Some(match cell.pending? {
         CellPending::Dormant => "session not restored".to_string(),
