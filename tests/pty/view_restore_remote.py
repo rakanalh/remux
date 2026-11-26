@@ -39,10 +39,14 @@ pending_input    keys typed into a View's focused unverified remote cell, after
                  the client is connected to the remote and before any verdict is
                  applied (the local server is stopped in that window), never
                  reach the remote pane.
-skew             the remote runs `$REMUX_OLD_BIN`, a build on another protocol:
-                 the handshake fails, the cells stay `Unverified` (in `ViewList`
-                 and on disk), no verdict is sent, and the cell reads `build
-                 mismatch: mini`. SKIP without `$REMUX_OLD_BIN`.
+skew             the remote runs `$REMUX_OLD_BIN`, a build on another protocol,
+                 behind a shim that writes an ssh warning to stderr first (a
+                 dial error then carries ssh's stderr tail): the handshake fails,
+                 the cells stay `Unverified` (in `ViewList` and on disk), no
+                 verdict is sent, and the cell reads `build mismatch: mini`. A
+                 View of remote cells only, hidden at the mismatch, gets a local
+                 cell afterwards and must read the same label. SKIP without
+                 `$REMUX_OLD_BIN`.
 dropped          the remote drops the connection right after the handshake, so
                  its tree never arrives: the client dials once more, and the
                  cell is kept.
@@ -174,7 +178,8 @@ class Pair:
         self.tuis = []
 
     def write_shim(self, kind):
-        """`ok`, `fail` (refuses the dial), `slow` (4s before the dial), `gate`
+        """`ok`, `noisy` (`ok` after an ssh warning on stderr), `fail` (refuses
+        the dial), `slow` (4s before the dial), `gate`
         (waits for `release()`), or `proxy:<mode>:<runs>`: the relay behind a
         frame proxy that forwards the handshake and then `hang`s or `drop`s,
         for the first `<runs>` dials only."""
@@ -195,6 +200,8 @@ class Pair:
                           ("XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_DATA_HOME",
                            "XDG_CONFIG_HOME", "HOME"))
                 + ("sleep 4\n" if kind == "slow" else "")
+                + ("echo \"Warning: Permanently added 'mini' (ED25519) to the list of known hosts.\" >&2\n"
+                   if kind == "noisy" else "")
                 + (f"touch {self.dir}/waiting.$$\n"
                    f"while [ ! -e {self.dir}/go ]; do sleep 0.1; done\n" if kind == "gate" else "")
                 + f"echo $$ >> {relay_pids()}\n"
@@ -646,12 +653,13 @@ def skew():
     if not old:
         print(f"SKIP  {label}: set REMUX_OLD_BIN to a build on another protocol version")
         return
-    p = Pair(label, auto=False, remote_bin=old)
+    p = Pair(label, auto=False, shim="noisy", remote_bin=old)
     try:
         rp = session(p.r, "rbox")[0][0]
         local = session(p.l, "main")
-        mixed, ctl = make_views(p.l, local, [("Mixed", [("L", local[0][0]), ("R", rp)]),
-                                            ("Ctl", [("L", local[0][0])])])
+        mixed, ctl, hidden = make_views(p.l, local, [("Mixed", [("L", local[0][0]), ("R", rp)]),
+                                                    ("Ctl", [("L", local[0][0])]),
+                                                    ("Later", [("R", rp)])])
         p.l.restart()
         pre_state(p, mixed, label, [rp])
         t = p.client()
@@ -666,6 +674,11 @@ def skew():
         check("ViewCellsVerified" not in p.l.log(), f"{label}: no verdict reached the server")
         check(enter_view(t, "Mixed") and screen_has(t, "build mismatch: mini"),
               f"{label}: the cell reads 'build mismatch: mini'")
+        t.prefix(b"wq", 0.8)
+        run(p.l, {"ViewAddCells": {"id": hidden, "cells": [["Local", local[0][0]]]}})
+        pump_all(p, 1.0)
+        check(enter_view(t, "Later") and screen_has(t, "build mismatch: mini"),
+              f"{label}: a View shown only after the mismatch reads it too")
         no_panic(p, label)
     finally:
         p.close()

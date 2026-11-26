@@ -117,10 +117,13 @@ pub struct DialError {
 }
 
 impl DialError {
-    fn of(e: &anyhow::Error) -> Self {
-        let skew = e
-            .chain()
-            .any(|c| c.is::<crate::client::terminal::ProtocolSkew>());
+    pub(crate) fn of(e: &anyhow::Error) -> Self {
+        use crate::client::terminal::{DialFailed, ProtocolSkew};
+        let skew = e.chain().any(|c| {
+            c.is::<ProtocolSkew>()
+                || c.downcast_ref::<DialFailed>()
+                    .is_some_and(|d| d.cause().chain().any(|c| c.is::<ProtocolSkew>()))
+        });
         DialError {
             msg: format!("{e:#}"),
             kind: if skew {

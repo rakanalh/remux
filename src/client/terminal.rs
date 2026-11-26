@@ -350,24 +350,62 @@ async fn dial_failed(
     };
     let _ = child.start_kill();
     let tail = stderr.tail(wait, DIAL_TAIL_MAX).await;
-    let cause = match exited {
+    let ssh_exit = match exited {
         Some(status) if !status.success() => {
             log::debug!(
                 "terminal: connect_ssh {label}: {}",
                 crate::client::cli_common::escape_bounded(&format!("{cause:#}"), 300)
             );
-            match status.code() {
-                Some(code) => anyhow::anyhow!("ssh exited {code}"),
-                None => anyhow::anyhow!("ssh exited: {status}"),
-            }
+            Some(match status.code() {
+                Some(code) => format!("ssh exited {code}"),
+                None => format!("ssh exited: {status}"),
+            })
         }
-        _ => cause,
+        _ => None,
     };
-    if tail.is_empty() {
+    dial_error(cause, ssh_exit, &tail)
+}
+
+/// The text of a failed dial: `ssh_exit` in place of `cause` when ssh itself
+/// failed, then ssh's stderr `tail`. Whenever the text is not `cause`'s own, the
+/// result is a [`DialFailed`] that keeps `cause`, so a caller can still find a
+/// [`ProtocolSkew`] in it.
+fn dial_error(cause: anyhow::Error, ssh_exit: Option<String>, tail: &str) -> anyhow::Error {
+    if ssh_exit.is_none() && tail.is_empty() {
         return cause;
     }
-    anyhow::anyhow!("{cause:#}; stderr: {tail}")
+    let shown = ssh_exit.unwrap_or_else(|| format!("{cause:#}"));
+    let message = if tail.is_empty() {
+        shown
+    } else {
+        format!("{shown}; stderr: {tail}")
+    };
+    DialFailed { message, cause }.into()
 }
+
+/// A dial error whose text was rebuilt from its cause. The cause is kept as a
+/// field rather than as `source()`, because `{:#}` prints a source after the
+/// message and the message already holds the cause's text.
+#[derive(Debug)]
+pub struct DialFailed {
+    message: String,
+    cause: anyhow::Error,
+}
+
+impl DialFailed {
+    /// The error the dial failed with, before its text was rebuilt.
+    pub fn cause(&self) -> &anyhow::Error {
+        &self.cause
+    }
+}
+
+impl std::fmt::Display for DialFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DialFailed {}
 
 /// Characters of ssh's last lines in a dial's error, so that the error's cause
 /// stays inside the 300 characters a failed remote's row keeps.
@@ -575,6 +613,60 @@ fn client_message_summary(msg: &ClientMessage) -> String {
             "MsgRead(pane={pane:?}, all={all}, peek={peek}, wait_ms={wait_ms:?}, pane_hint={pane_hint:?})"
         ),
         other => format!("{:?}", other),
+    }
+}
+
+#[cfg(test)]
+mod dial_error_tests {
+    use super::{dial_error, ProtocolSkew};
+    use crate::client::registry::{DialError, FailKind};
+
+    fn skew() -> anyhow::Error {
+        anyhow::Error::from(ProtocolSkew {
+            remote: 26,
+            remote_version: "0.1.0+abc".into(),
+        })
+        .context("handshake with remote server via ssh mini")
+    }
+
+    const TAIL: &str = "Warning: Permanently added 'mini' (ED25519) to the list of known hosts.";
+
+    #[test]
+    fn the_text_is_unchanged_by_keeping_the_cause() {
+        let plain = format!("{:#}", skew());
+        assert_eq!(format!("{:#}", dial_error(skew(), None, "")), plain);
+        assert_eq!(
+            format!("{:#}", dial_error(skew(), None, TAIL)),
+            format!("{plain}; stderr: {TAIL}")
+        );
+        assert_eq!(
+            format!(
+                "{:#}",
+                dial_error(skew(), Some("ssh exited 255".into()), TAIL)
+            ),
+            format!("ssh exited 255; stderr: {TAIL}")
+        );
+        assert_eq!(
+            format!(
+                "{:#}",
+                dial_error(skew(), Some("ssh exited 255".into()), "")
+            ),
+            "ssh exited 255"
+        );
+    }
+
+    #[test]
+    fn a_skew_with_an_ssh_stderr_tail_is_still_a_skew() {
+        for e in [
+            dial_error(skew(), None, ""),
+            dial_error(skew(), None, TAIL),
+            dial_error(skew(), Some("ssh exited 255".into()), TAIL),
+            dial_error(skew(), None, TAIL).context("connecting to mini"),
+        ] {
+            assert_eq!(DialError::of(&e).kind, FailKind::Skew, "{e:#}");
+        }
+        let eof = dial_error(anyhow::anyhow!("server closed connection"), None, TAIL);
+        assert_eq!(DialError::of(&eof).kind, FailKind::Unreachable);
     }
 }
 
