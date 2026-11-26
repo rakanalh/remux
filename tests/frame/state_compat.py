@@ -1,21 +1,31 @@
 #!/usr/bin/env python3
-"""`state.json` across builds: a file this build writes loads in the build
-before agent session restore, and a file that build writes loads here.
+"""`state.json` across builds: a file this build writes loads in an older
+build, and a file that build writes loads here.
 
 Builds nothing. `$REMUX_OLD_BIN` names the older binary, made once from a
 scratch worktree, never from a checkout someone is working in:
 
-    git worktree add --detach <scratch> 71b60fb
+    git worktree add --detach <scratch> <commit>
     cargo build --manifest-path <scratch>/Cargo.toml --target-dir <scratch>/target
-    REMUX_OLD_BIN=<scratch>/target/debug/remux python3 tests/frame/state_compat.py
+    REMUX_OLD_BIN=<scratch>/target/debug/remux python3 tests/frame/state_compat.py [case ...]
 
 Without it the harness prints SKIP and exits 0, which is visible and never a
-silent pass.
+silent pass. Each case needs a build from before the feature it covers, so the
+harness is run once per old binary, naming its cases:
 
-new_to_old  this build stores an agent session record and saves on stop; the
-            old server starts on the same dirs and restores the session.
-old_to_new  the old server creates a session and saves on stop; this build
-            starts on the same dirs, restores it, and holds no record.
+  71b60fb (before agent session restore): new_to_old, old_to_new
+  7e6c39e (before views were persisted):  views_new_to_old, views_old_to_new
+
+With no case named, the agent session cases run.
+
+new_to_old        this build stores an agent session record and saves on stop;
+                  the old server starts on the same dirs and restores the session.
+old_to_new        the old server creates a session and saves on stop; this build
+                  starts on the same dirs, restores it, and holds no record.
+views_new_to_old  this build saves a View and a `state_id`; the old server
+                  starts on the same dirs and still restores the session.
+views_old_to_new  the old server saves a session while a View exists; this build
+                  restores the session with an empty view registry.
 
 Both servers log "restored N sessions" only after `load_state` parsed the
 file; a file it cannot parse is logged as a failure and starts fresh, so the
@@ -166,14 +176,96 @@ def old_to_new():
         srv.kill()
 
 
+def make_view(srv, session_name):
+    """A View over the first pane of `session_name`, on a connection of its own."""
+    c = Client(srv.sock)
+    c.hello()
+    c.drain(0.4)
+    c.send("ListSessionTree")
+    pane = None
+    for m in c.drain(0.8):
+        if name_of(m) == "SessionTree":
+            for sess in m["SessionTree"]["unfiled"]:
+                if sess["name"] == session_name:
+                    pane = sess["tabs"][0]["panes"][0]["id"]
+    c.send({"ViewCreate": {"name": "Compat"}})
+    vid = next((m["ViewCreated"]["id"] for m in c.drain(0.8) if name_of(m) == "ViewCreated"), None)
+    c.send({"ViewAddCells": {"id": vid, "cells": [["Local", pane]]}})
+    c.drain(0.6)
+    c.close()
+    return vid
+
+
+def views_on_connect(srv):
+    c = Client(srv.sock)
+    msgs = [c.hello()] + c.drain(0.6)
+    c.close()
+    lists = [m["ViewList"]["views"] for m in msgs if name_of(m) == "ViewList"]
+    return lists[0] if lists else None
+
+
+def views_new_to_old():
+    srv = Server(f"{RUNDIR}-vn2o").start(config=CONFIG)
+    try:
+        create_session(srv, "compat")
+        vid = make_view(srv, "compat")
+        stop(srv)
+        with open(state_file(srv)) as f:
+            saved = json.load(f)["state"]
+        check([v["id"] for v in saved.get("views", [])] == [vid] and saved.get("state_id"),
+              f"views_new_to_old: the file this build wrote holds the View and a state_id "
+              f"(views {saved.get('views')}, state_id {saved.get('state_id')!r})")
+        between(srv)
+        offset = len(srv.log())
+        launch(srv, OLD)
+        n = restored_since(srv, offset)
+        check(n is not None and n >= 1, f"views_new_to_old: the old server restored the session (restored {n})")
+        check("panicked at" not in srv.log()[offset:], "views_new_to_old: no panic in the old server's log")
+    finally:
+        srv.kill()
+
+
+def views_old_to_new():
+    srv = Server(f"{RUNDIR}-vo2n").start(config=CONFIG)
+    srv.kill()
+    try:
+        launch(srv, OLD)
+        create_session(srv, "compat")
+        make_view(srv, "compat")
+        stop(srv)
+        with open(state_file(srv)) as f:
+            saved = json.load(f)["state"]
+        check("views" not in saved and "state_id" not in saved,
+              f"views_old_to_new: the old server's file has no views and no state_id ({sorted(saved)})")
+        between(srv)
+        offset = len(srv.log())
+        launch(srv, BIN)
+        n = restored_since(srv, offset)
+        check(n is not None and n >= 1, f"views_old_to_new: this build restored the session (restored {n})")
+        views = views_on_connect(srv)
+        check(views == [], f"views_old_to_new: with an empty view registry ({views})")
+        check("panicked at" not in srv.log()[offset:], "views_old_to_new: no panic in this build's log")
+    finally:
+        srv.kill()
+
+
+CASES = {
+    "new_to_old": new_to_old,
+    "old_to_new": old_to_new,
+    "views_new_to_old": views_new_to_old,
+    "views_old_to_new": views_old_to_new,
+}
+
+
 def main():
     if not OLD:
-        print("SKIP  state_compat: set REMUX_OLD_BIN to a build from before agent session restore")
+        print("SKIP  state_compat: set REMUX_OLD_BIN to an older build (see the docstring)")
         return
     if not os.access(OLD, os.X_OK):
         raise SystemExit(f"REMUX_OLD_BIN={OLD} is not an executable")
-    new_to_old()
-    old_to_new()
+    for name in sys.argv[1:] or ["new_to_old", "old_to_new"]:
+        print(f"--- {name}")
+        CASES[name]()
     if failures:
         print(f"\n{len(failures)} FAILED")
         sys.exit(1)

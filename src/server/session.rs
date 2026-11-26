@@ -15,7 +15,8 @@ use super::layout::{
 };
 use crate::config::{BorderStyle, ZoomMode};
 use crate::protocol::{
-    CellId, ConnDescriptor, FolderTreeEntry, PaneTreeEntry, SessionTreeEntry, TabTreeEntry, ViewId,
+    CellId, CellPending, ConnDescriptor, FolderTreeEntry, PaneTreeEntry, SessionTreeEntry,
+    TabTreeEntry, ViewId,
 };
 
 /// Unique identifier for a session (its name).
@@ -50,15 +51,23 @@ pub struct ServerState {
     pub sessions: HashMap<SessionId, Session>,
     next_pane_id: u64,
     next_tab_id: u64,
-    /// The server-owned shared-view registry. Runtime-only: views alias live
-    /// panes and are meaningless once a session is dormant/restored, so they are
-    /// never persisted (`#[serde(skip)]`) — a restarted server starts with none.
-    #[serde(skip)]
+    /// The server-owned shared-view registry, persisted with the sessions. A
+    /// restore keeps it verbatim; the daemon then prunes the cells whose pane
+    /// did not come back. `#[serde(default)]` because a file written before
+    /// views were persisted has no such key.
+    #[serde(default)]
     pub views: Vec<ServerView>,
-    /// Monotonic source for [`ViewId`]s. Runtime-only (see `views`); guarded to
-    /// stay 1-based even after a deserialize resets it to 0.
-    #[serde(skip)]
+    /// Monotonic source for [`ViewId`]s. Guarded to stay 1-based, because a
+    /// file without the key deserializes it as 0.
+    #[serde(default)]
     next_view_id: ViewId,
+    /// A random id for this server's saved state, sent in every
+    /// `SessionTree`. A client records it on each remote cell it adds to a
+    /// view, and a restored cell whose remote now reports another id is gone:
+    /// a remote that lost its state reissues pane ids from 1, so the same id
+    /// would name an unrelated pane. Generated at startup when none was loaded.
+    #[serde(default)]
+    pub state_id: Option<String>,
 }
 
 /// One cell of a [`ServerView`]: a reference to a real pane on a specific
@@ -71,6 +80,15 @@ pub struct ServerViewCell {
     pub id: CellId,
     pub conn: ConnDescriptor,
     pub pane_id: PaneId,
+    /// Why the cell cannot be streamed yet. Set by a restore and never saved,
+    /// so a clone through serde (`PersistedState::from_server`) drops it and
+    /// every restore sets it again.
+    #[serde(skip)]
+    pub pending: Option<CellPending>,
+    /// The `state_id` the adding client last saw from this cell's remote.
+    /// `None` for a Local cell, and for one added by a client that sent none.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 /// A shared, server-owned View: a virtual tab whose cells alias real panes on
@@ -165,6 +183,30 @@ impl ServerView {
         self.layout.build_tree(&ids, self.focused_id())
     }
 
+    /// Remove cell `cell_id`, pruning it from any custom tree. Focus stays on
+    /// the cell it was on, or is clamped if that cell went. A zoom names the
+    /// focused cell, so removing a lower cell without this would move the zoom
+    /// to another pane. Returns whether the cell existed.
+    fn remove_cell(&mut self, cell_id: CellId) -> bool {
+        let Some(idx) = self.index_of_id(cell_id) else {
+            return false;
+        };
+        if idx == self.focused {
+            self.release_float_zoom();
+        }
+        self.cells.remove(idx);
+        if let Some(tree) = self.custom_tree.as_mut() {
+            if tree.close_pane(cell_id).is_none() {
+                self.custom_tree = None;
+            }
+        }
+        if idx < self.focused {
+            self.focused -= 1;
+        }
+        self.clamp_focus();
+        true
+    }
+
     /// Clamp `focused` into range after the cell list changed.
     fn clamp_focus(&mut self) {
         if self.cells.is_empty() {
@@ -172,6 +214,64 @@ impl ServerView {
         } else if self.focused >= self.cells.len() {
             self.focused = self.cells.len() - 1;
         }
+    }
+}
+
+/// A fresh [`ServerState::state_id`]: 32 hex characters from `/dev/urandom`,
+/// or from the clock and the pid where that cannot be read.
+pub fn new_state_id() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
+    if read.is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let mixed = nanos ^ (u128::from(std::process::id()) << 64);
+        bytes = mixed.to_le_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What [`ServerState::prune_restored_views`] changed, for the log.
+#[derive(Debug, Default, PartialEq)]
+pub struct ViewPruneReport {
+    /// Views in the registry before the prune.
+    pub views: usize,
+    /// Cells in the registry before the prune.
+    pub cells: usize,
+    pub dropped_cells: usize,
+    /// Kept cells marked [`CellPending::Dormant`].
+    pub dormant_cells: usize,
+    /// Remote cells marked [`CellPending::Unverified`].
+    pub unverified_cells: usize,
+    /// `(view, cells kept, cells before)` for each view that lost a cell and
+    /// still has one.
+    pub pruned_views: Vec<(ViewId, usize, usize)>,
+    /// Views deleted because no cell was left.
+    pub dropped_views: Vec<ViewId>,
+}
+
+impl ViewPruneReport {
+    pub fn changed(&self) -> bool {
+        self.dropped_cells > 0 || !self.dropped_views.is_empty()
+    }
+}
+
+/// What [`ServerState::view_apply_verdict`] changed.
+#[derive(Debug, Default, PartialEq)]
+pub struct VerdictOutcome {
+    pub live: usize,
+    pub dormant: usize,
+    pub gone: usize,
+    /// The view lost its last cell and was deleted.
+    pub view_dropped: bool,
+}
+
+impl VerdictOutcome {
+    pub fn changed(&self) -> bool {
+        self.live + self.dormant + self.gone > 0
     }
 }
 
@@ -844,12 +944,13 @@ impl ServerState {
             next_tab_id: 1,
             views: Vec::new(),
             next_view_id: 1,
+            state_id: None,
         }
     }
 
     // -- Shared view registry ------------------------------------------------
     //
-    // Pure mutators over the runtime-only view registry. Each returns enough for
+    // Pure mutators over the view registry. Each returns enough for
     // the daemon to decide what to send; the daemon owns the `ViewList`
     // broadcast. `find_view_mut` centralises the fail-silent "unknown id" path
     // so every handler is index/id safe (no panics on a stale view/cell id).
@@ -878,16 +979,89 @@ impl ServerState {
         id
     }
 
-    /// Delete view `id`. Fail-silent if absent.
-    pub fn view_delete(&mut self, id: ViewId) {
-        self.views.retain(|v| v.id != id);
+    /// Clear the [`CellPending::Dormant`] marker of every Local cell on one of
+    /// `panes`, the panes of a session just resurrected. Returns whether any
+    /// cell changed.
+    pub fn view_wake_dormant_cells(&mut self, panes: &HashSet<PaneId>) -> bool {
+        let mut changed = false;
+        for c in self.views.iter_mut().flat_map(|v| v.cells.iter_mut()) {
+            if c.conn == ConnDescriptor::Local
+                && c.pending == Some(CellPending::Dormant)
+                && panes.contains(&c.pane_id)
+            {
+                c.pending = None;
+                changed = true;
+            }
+        }
+        changed
     }
 
-    /// Rename view `id`. Fail-silent if absent.
-    pub fn view_rename(&mut self, id: ViewId, name: String) {
-        if let Some(v) = self.find_view_mut(id) {
-            v.name = name;
+    /// Apply one client's verdict on the pending Remote cells of view `id`:
+    /// `live` clears the marker, `dormant` marks the cell
+    /// [`CellPending::Dormant`], and `gone` removes it, deleting the view when
+    /// no cell is left. Only a Remote cell that is still pending is touched, so
+    /// the first verdict for a cell wins and a repeat, a Local cell, an
+    /// unknown cell or an unknown view change nothing. Every connected client
+    /// verifies on its own, and this guard is what makes that safe.
+    pub fn view_apply_verdict(
+        &mut self,
+        id: ViewId,
+        live: &[CellId],
+        dormant: &[CellId],
+        gone: &[CellId],
+    ) -> VerdictOutcome {
+        let mut out = VerdictOutcome::default();
+        let Some(v) = self.find_view_mut(id) else {
+            return out;
+        };
+        let pending_remote = |v: &ServerView, cell_id: CellId| {
+            v.cells.iter().position(|c| {
+                c.id == cell_id && c.conn != ConnDescriptor::Local && c.pending.is_some()
+            })
+        };
+        for &cell_id in live {
+            if let Some(i) = pending_remote(v, cell_id) {
+                v.cells[i].pending = None;
+                out.live += 1;
+            }
         }
+        for &cell_id in dormant {
+            if let Some(i) = pending_remote(v, cell_id) {
+                if v.cells[i].pending != Some(CellPending::Dormant) {
+                    v.cells[i].pending = Some(CellPending::Dormant);
+                    out.dormant += 1;
+                }
+            }
+        }
+        for &cell_id in gone {
+            if pending_remote(v, cell_id).is_some() {
+                v.remove_cell(cell_id);
+                out.gone += 1;
+            }
+        }
+        if out.gone > 0 && v.cells.is_empty() {
+            self.views.retain(|v| v.id != id);
+            out.view_dropped = true;
+        }
+        out
+    }
+
+    /// Delete view `id`. Returns whether it existed.
+    pub fn view_delete(&mut self, id: ViewId) -> bool {
+        let before = self.views.len();
+        self.views.retain(|v| v.id != id);
+        self.views.len() != before
+    }
+
+    /// Rename view `id`. Returns whether the view exists. A rename to the same
+    /// name still counts, because clients use it to ask for a fresh
+    /// `ViewList`.
+    pub fn view_rename(&mut self, id: ViewId, name: String) -> bool {
+        let Some(v) = self.find_view_mut(id) else {
+            return false;
+        };
+        v.name = name;
+        true
     }
 
     /// Append cells aliasing the given `(conn, pane_id)` pairs to view `id`,
@@ -895,8 +1069,19 @@ impl ServerState {
     /// each new cell is spliced into it by splitting the focused (else last)
     /// leaf — mirroring `ClientView::add_cell` so the manual arrangement
     /// survives the add. Fail-silent if the view is absent.
-    pub fn view_add_cells(&mut self, id: ViewId, cells: Vec<(ConnDescriptor, PaneId)>) {
-        if let Some(v) = self.find_view_mut(id) {
+    pub fn view_add_cells(
+        &mut self,
+        id: ViewId,
+        cells: Vec<(ConnDescriptor, PaneId)>,
+        remote_state_ids: &HashMap<String, String>,
+    ) -> bool {
+        if cells.is_empty() {
+            return false;
+        }
+        let Some(v) = self.find_view_mut(id) else {
+            return false;
+        };
+        {
             v.release_float_zoom();
             for (conn, pane_id) in cells {
                 let cell_id = v.next_cell_id;
@@ -908,63 +1093,113 @@ impl ServerState {
                     .get(v.focused)
                     .or_else(|| v.cells.last())
                     .map(|c| c.id);
+                let origin = match &conn {
+                    ConnDescriptor::Remote(name) => remote_state_ids.get(name).cloned(),
+                    ConnDescriptor::Local => None,
+                };
                 v.cells.push(ServerViewCell {
                     id: cell_id,
                     conn,
                     pane_id,
+                    pending: None,
+                    origin,
                 });
                 if let (Some(tree), Some(target_id)) = (v.custom_tree.as_mut(), target) {
                     tree.split_vertical(target_id, cell_id);
                 }
             }
         }
+        true
     }
 
-    /// Remove cell `cell_id` from view `id`, pruning it from any custom tree.
-    /// Focus stays on the cell it was on, or is clamped if that cell went. A zoom
-    /// names the focused cell, so removing a lower cell without this would move
-    /// the zoom to another pane. Fail-silent on unknown view/cell.
-    pub fn view_remove_cell(&mut self, id: ViewId, cell_id: CellId) {
-        if let Some(v) = self.find_view_mut(id) {
-            if let Some(idx) = v.index_of_id(cell_id) {
-                if idx == v.focused {
-                    v.release_float_zoom();
+    /// Remove cell `cell_id` from view `id` through [`ServerView::remove_cell`].
+    /// A view left with no cells stays: an empty view is a normal state at run
+    /// time, which `ViewCreate` makes before `ViewAddCells`. Fail-silent on an
+    /// unknown view or cell.
+    pub fn view_remove_cell(&mut self, id: ViewId, cell_id: CellId) -> bool {
+        self.find_view_mut(id)
+            .is_some_and(|v| v.remove_cell(cell_id))
+    }
+
+    /// Drop every Local cell whose pane did not come back from a restore, and
+    /// every view left with no cells, including one that was saved empty. A
+    /// kept Local cell whose pane is only in a dormant session is marked
+    /// [`CellPending::Dormant`] until its session is resurrected. `live` and
+    /// `dormant` are the pane ids in the layout trees of the live and of the
+    /// dormant sessions. Popup panes are in neither, because a popup is not
+    /// restored. Every Remote cell is kept and marked
+    /// [`CellPending::Unverified`], because only a client can reach a remote;
+    /// a client's [`Self::view_apply_verdict`] resolves it. Runs once, at
+    /// startup.
+    pub fn prune_restored_views(
+        &mut self,
+        live: &HashSet<PaneId>,
+        dormant: &HashSet<PaneId>,
+    ) -> ViewPruneReport {
+        let mut report = ViewPruneReport::default();
+        for v in &mut self.views {
+            let total = v.cells.len();
+            let dead: Vec<CellId> = v
+                .cells
+                .iter()
+                .filter(|c| {
+                    c.conn == ConnDescriptor::Local
+                        && !live.contains(&c.pane_id)
+                        && !dormant.contains(&c.pane_id)
+                })
+                .map(|c| c.id)
+                .collect();
+            for cell_id in &dead {
+                v.remove_cell(*cell_id);
+            }
+            for c in &mut v.cells {
+                if c.conn != ConnDescriptor::Local {
+                    c.pending = Some(CellPending::Unverified);
+                    report.unverified_cells += 1;
+                } else if !live.contains(&c.pane_id) {
+                    c.pending = Some(CellPending::Dormant);
+                    report.dormant_cells += 1;
                 }
-                v.cells.remove(idx);
-                if let Some(tree) = v.custom_tree.as_mut() {
-                    if tree.close_pane(cell_id).is_none() {
-                        v.custom_tree = None;
-                    }
-                }
-                if idx < v.focused {
-                    v.focused -= 1;
-                }
-                v.clamp_focus();
+            }
+            report.cells += total;
+            report.dropped_cells += dead.len();
+            if v.cells.is_empty() {
+                report.dropped_views.push(v.id);
+            } else if !dead.is_empty() {
+                report.pruned_views.push((v.id, v.cells.len(), total));
             }
         }
+        self.views.retain(|v| !v.cells.is_empty());
+        report.views = self.views.len() + report.dropped_views.len();
+        report
     }
 
     /// Focus cell `cell_id` within view `id`. Moving to another cell ends a
     /// float, which would otherwise move to the cell focused, and a fullscreen
-    /// zoom follows focus. Fail-silent on unknown view/cell.
-    pub fn view_set_focus(&mut self, id: ViewId, cell_id: CellId) {
-        if let Some(v) = self.find_view_mut(id) {
-            if let Some(idx) = v.index_of_id(cell_id) {
-                if idx != v.focused {
-                    v.release_float_zoom();
-                }
+    /// zoom follows focus. Returns whether focus moved.
+    pub fn view_set_focus(&mut self, id: ViewId, cell_id: CellId) -> bool {
+        let Some(v) = self.find_view_mut(id) else {
+            return false;
+        };
+        match v.index_of_id(cell_id) {
+            Some(idx) if idx != v.focused => {
+                v.release_float_zoom();
                 v.focused = idx;
+                true
             }
+            _ => false,
         }
     }
 
     /// Cycle view `id` to the next automatic layout `enabled` allows, dropping
     /// any custom tree.
-    pub fn view_cycle_layout(&mut self, id: ViewId, enabled: &EnabledLayouts) {
-        if let Some(v) = self.find_view_mut(id) {
-            let next = v.layout.next_enabled(enabled);
-            v.set_layout(next);
-        }
+    pub fn view_cycle_layout(&mut self, id: ViewId, enabled: &EnabledLayouts) -> bool {
+        let Some(v) = self.find_view_mut(id) else {
+            return false;
+        };
+        let next = v.layout.next_enabled(enabled);
+        v.set_layout(next);
+        true
     }
 
     /// The layouts view `id` can be switched to, in the order
@@ -1030,15 +1265,15 @@ impl ServerState {
     /// promotion rebuilds the arrangement, so any manual tree is dropped (a view
     /// has no `saved_custom_layout` slot, exactly as `view_cycle_layout` drops
     /// it) and the zoom is released. An existing Master layout is mutated in
-    /// place so the user's `master_ratio` survives. Fail-silent on an unknown or
-    /// empty view.
-    pub fn view_set_master(&mut self, id: ViewId) {
+    /// place so the user's `master_ratio` survives. Returns false, changing
+    /// nothing, for an unknown or empty view.
+    pub fn view_set_master(&mut self, id: ViewId) -> bool {
         let v = match self.find_view_mut(id) {
             Some(v) => v,
-            None => return,
+            None => return false,
         };
         if v.cells.is_empty() {
-            return;
+            return false;
         }
         let focused = v.focused_id();
         v.custom_tree = None;
@@ -1049,26 +1284,28 @@ impl ServerState {
         if let LayoutMode::Master(ref mut master) = v.layout {
             master.master_pane = Some(focused);
         }
+        true
     }
 
     /// Resize cell `cell_id` in view `id` by `amount` percent toward `dir`.
     /// Mirrors the client's convention verbatim: Left/Right adjust a Vertical
     /// split, Up/Down a Horizontal one; a fresh custom tree is seeded on first
     /// resize and reverted if the resize changes nothing. Area-independent
-    /// (`LayoutNode::resize` walks ratios, no geometry). Fail-silent otherwise.
+    /// (`LayoutNode::resize` walks ratios, no geometry). Returns whether the
+    /// arrangement changed.
     pub fn view_resize_cell(
         &mut self,
         id: ViewId,
         cell_id: CellId,
         dir: FocusDirection,
         amount: u16,
-    ) {
+    ) -> bool {
         let v = match self.find_view_mut(id) {
             Some(v) => v,
-            None => return,
+            None => return false,
         };
         if v.cells.is_empty() || v.index_of_id(cell_id).is_none() {
-            return;
+            return false;
         }
         let (direction, delta) = match dir {
             FocusDirection::Left => (Direction::Vertical, -(amount as f32) / 100.0),
@@ -1088,6 +1325,7 @@ impl ServerState {
         if !changed && !had_tree {
             v.custom_tree = None;
         }
+        changed
     }
 
     /// Move cell `cell_id` in view `id` toward `dir`: swap with the spatial
@@ -1100,13 +1338,20 @@ impl ServerState {
     /// currently-connected clients, so the same `ViewMoveCell` can pick a
     /// different neighbor depending on who is connected. A shared view needs its
     /// own canonical area; wire that in when the client interaction is rebuilt.
-    pub fn view_move_cell(&mut self, id: ViewId, cell_id: CellId, dir: FocusDirection, area: Rect) {
+    /// Returns whether the cell moved.
+    pub fn view_move_cell(
+        &mut self,
+        id: ViewId,
+        cell_id: CellId,
+        dir: FocusDirection,
+        area: Rect,
+    ) -> bool {
         let v = match self.find_view_mut(id) {
             Some(v) => v,
-            None => return,
+            None => return false,
         };
         if v.cells.is_empty() || v.index_of_id(cell_id).is_none() {
-            return;
+            return false;
         }
         let had_tree = v.custom_tree.is_some();
         let mut tree = v.custom_tree.take().unwrap_or_else(|| v.auto_tree());
@@ -1121,7 +1366,7 @@ impl ServerState {
                         v.cells.swap(swap.i, swap.j);
                         v.layout = swap.mode;
                         v.focused = v.index_of_id(focused).unwrap_or(v.focused);
-                        return;
+                        return true;
                     }
                 }
                 swap_panes(&mut tree, cell_id, neighbor)
@@ -1137,6 +1382,7 @@ impl ServerState {
         if moved || had_tree {
             v.custom_tree = Some(tree);
         }
+        moved
     }
 
     /// Allocate the next pane ID (monotonically increasing).
@@ -1178,6 +1424,46 @@ impl ServerState {
         if self.next_tab_id <= max_tab {
             self.next_tab_id = max_tab + 1;
         }
+        self.ensure_view_counters();
+    }
+
+    /// Raise the view id counter above every view's id, and each view's cell
+    /// id counter above its cells' ids. A client keys its cache by [`ViewId`]
+    /// and a cell by [`CellId`], so a reused id would alias a deleted one.
+    fn ensure_view_counters(&mut self) {
+        let max_view = self.views.iter().map(|v| v.id).max().unwrap_or(0);
+        if self.next_view_id <= max_view {
+            self.next_view_id = max_view + 1;
+        }
+        for v in &mut self.views {
+            let max_cell = v.cells.iter().map(|c| c.id).max().unwrap_or(0);
+            if v.next_cell_id <= max_cell {
+                v.next_cell_id = max_cell + 1;
+            }
+        }
+    }
+
+    /// Move the view registry and the `state_id` of a loaded state into this
+    /// one, leaving `other` with neither. The dormant store must hold no views:
+    /// a resurrect merges a dormant session into live state, and a view still
+    /// in the store could come back after it was deleted.
+    pub fn adopt_views_from(&mut self, other: &mut ServerState) {
+        self.views = std::mem::take(&mut other.views);
+        self.next_view_id = self.next_view_id.max(other.next_view_id);
+        other.next_view_id = 1;
+        if self.state_id.is_none() {
+            self.state_id = other.state_id.take();
+        }
+        self.ensure_view_counters();
+    }
+
+    /// Every pane id in a tab's layout tree, in every session.
+    pub fn layout_pane_ids(&self) -> HashSet<PaneId> {
+        self.sessions
+            .values()
+            .flat_map(|s| s.tabs.iter())
+            .flat_map(|t| layout::all_pane_ids(&t.layout))
+            .collect()
     }
 
     /// Never issue a pane id at or below `id` from now on.
@@ -2124,9 +2410,20 @@ impl ServerState {
         }
         folders.sort_by(|a, b| a.name.cmp(&b.name));
 
+        // A session whose folder does not list it is in no folder entry. It is
+        // listed unfiled, so that no tree ever omits a live session: a client
+        // verifying a restored View cell reads a pane missing from the tree as
+        // gone and deletes the cell.
+        let filed: HashSet<&str> = self
+            .folders
+            .values()
+            .flat_map(|f| f.session_ids.iter())
+            .filter(|id| self.sessions.contains_key(*id))
+            .map(String::as_str)
+            .collect();
         let mut unfiled = Vec::new();
         for session in self.sessions.values() {
-            if session.folder.is_none() {
+            if session.folder.is_none() || !filed.contains(session.name.as_str()) {
                 unfiled.push(build_entry(session));
             }
         }
@@ -2218,6 +2515,413 @@ mod tests {
 
     // -- Shared view registry (Phase 2: logic moved here from the client) -----
 
+    fn reload(st: &ServerState) -> ServerState {
+        let mut loaded: ServerState =
+            serde_json::from_str(&serde_json::to_string(st).unwrap()).unwrap();
+        loaded.ensure_id_counters();
+        loaded
+    }
+
+    #[test]
+    fn views_survive_a_serde_round_trip() {
+        let mut st = ServerState::new();
+        let id = st.view_create("V".into(), &EnabledLayouts::default());
+        st.view_add_cells(
+            id,
+            vec![
+                (ConnDescriptor::Local, 4),
+                (ConnDescriptor::Remote("mini".into()), 9),
+            ],
+            &HashMap::new(),
+        );
+        st.view_set_focus(id, st.views[0].cells[1].id);
+        st.view_cycle_layout(id, &EnabledLayouts::default());
+        let loaded = reload(&st);
+        assert_eq!(loaded.views.len(), 1);
+        let (a, b) = (&st.views[0], &loaded.views[0]);
+        assert_eq!((a.id, &a.name, a.focused), (b.id, &b.name, b.focused));
+        assert_eq!(a.layout_name(), b.layout_name());
+        let cells = |v: &ServerView| {
+            v.cells
+                .iter()
+                .map(|c| (c.id, c.conn.clone(), c.pane_id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cells(a), cells(b));
+    }
+
+    #[test]
+    fn a_loaded_registry_never_reissues_a_view_or_cell_id() {
+        let mut st = ServerState::new();
+        let id = st.view_create("V".into(), &EnabledLayouts::default());
+        st.view_add_cells(
+            id,
+            vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
+        );
+        let mut json: serde_json::Value = serde_json::to_value(&st).unwrap();
+        json["next_view_id"] = 0.into();
+        json["views"][0]["next_cell_id"] = 0.into();
+        let mut loaded: ServerState = serde_json::from_value(json).unwrap();
+        loaded.ensure_id_counters();
+        let fresh = loaded.view_create("W".into(), &EnabledLayouts::default());
+        assert!(fresh > id);
+        loaded.view_add_cells(id, vec![(ConnDescriptor::Local, 3)], &HashMap::new());
+        let ids: Vec<CellId> = loaded.views[0].cells.iter().map(|c| c.id).collect();
+        assert!(ids[2] > ids[0].max(ids[1]), "{ids:?}");
+    }
+
+    #[test]
+    fn a_state_with_no_views_key_loads_an_empty_registry() {
+        let mut json: serde_json::Value = serde_json::to_value(ServerState::new()).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("views");
+        obj.remove("next_view_id");
+        let mut loaded: ServerState = serde_json::from_value(json).unwrap();
+        loaded.ensure_id_counters();
+        assert!(loaded.views.is_empty());
+        assert_eq!(
+            loaded.view_create("V".into(), &EnabledLayouts::default()),
+            1
+        );
+    }
+
+    fn view_of(panes: &[PaneId]) -> ServerState {
+        let mut st = ServerState::new();
+        let id = st.view_create("V".into(), &EnabledLayouts::default());
+        st.view_add_cells(
+            id,
+            panes.iter().map(|&p| (ConnDescriptor::Local, p)).collect(),
+            &HashMap::new(),
+        );
+        st
+    }
+
+    fn set(ids: &[PaneId]) -> HashSet<PaneId> {
+        ids.iter().copied().collect()
+    }
+
+    fn pane_ids_of(v: &ServerView) -> Vec<PaneId> {
+        v.cells.iter().map(|c| c.pane_id).collect()
+    }
+
+    #[test]
+    fn a_prune_keeps_focus_on_the_cell_it_was_on() {
+        for (focused, dead, want_focus_pane) in [(2, 1, 3), (0, 2, 1), (1, 3, 2)] {
+            let mut st = view_of(&[1, 2, 3]);
+            st.views[0].focused = focused;
+            st.prune_restored_views(&(&set(&[1, 2, 3]) - &set(&[dead])), &set(&[]));
+            let v = &st.views[0];
+            assert_eq!(v.cells.len(), 2);
+            assert!(v.focused < 2);
+            assert_eq!(v.cells[v.focused].pane_id, want_focus_pane, "dead {dead}");
+        }
+    }
+
+    #[test]
+    fn a_prune_that_drops_the_focused_cell_clamps_focus() {
+        let mut st = view_of(&[1, 2, 3]);
+        st.views[0].focused = 2;
+        st.prune_restored_views(&set(&[1, 2]), &set(&[]));
+        assert_eq!(st.views[0].focused, 1);
+    }
+
+    #[test]
+    fn a_prune_drops_the_cell_from_the_custom_tree() {
+        use super::super::layout::all_pane_ids;
+        let mut st = view_of(&[1, 2, 3]);
+        let tree = st.views[0].auto_tree();
+        st.views[0].custom_tree = Some(tree);
+        let keep: Vec<CellId> = vec![st.views[0].cells[0].id, st.views[0].cells[2].id];
+        st.prune_restored_views(&set(&[1, 3]), &set(&[]));
+        let mut ids = all_pane_ids(st.views[0].custom_tree.as_ref().unwrap());
+        ids.sort();
+        assert_eq!(ids, keep);
+    }
+
+    #[test]
+    fn a_prune_ends_a_float_only_on_the_dropped_focused_cell() {
+        for (mode, focused, dead, want) in [
+            (ZoomMode::Float, 1, 2, None),
+            (ZoomMode::Float, 0, 2, Some(ZoomMode::Float)),
+            (ZoomMode::Fullscreen, 1, 2, Some(ZoomMode::Fullscreen)),
+            (ZoomMode::Fullscreen, 0, 2, Some(ZoomMode::Fullscreen)),
+        ] {
+            let mut st = view_of(&[1, 2, 3]);
+            st.views[0].focused = focused;
+            st.views[0].zoom = Some(mode);
+            st.prune_restored_views(&(&set(&[1, 2, 3]) - &set(&[dead])), &set(&[]));
+            assert_eq!(st.views[0].zoom, want, "{mode:?} focused {focused}");
+        }
+    }
+
+    #[test]
+    fn a_prune_deletes_a_view_with_no_cell_left_and_one_saved_empty() {
+        let mut st = view_of(&[1, 2]);
+        st.view_create("empty".into(), &EnabledLayouts::default());
+        let keep = st.view_create("keep".into(), &EnabledLayouts::default());
+        st.view_add_cells(keep, vec![(ConnDescriptor::Local, 5)], &HashMap::new());
+        let report = st.prune_restored_views(&set(&[5]), &set(&[]));
+        assert_eq!(
+            st.views.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![keep]
+        );
+        assert_eq!(report.dropped_views, vec![1, 2]);
+        assert_eq!(report.dropped_cells, 2);
+        assert!(report.changed());
+    }
+
+    #[test]
+    fn a_prune_keeps_dormant_and_remote_cells() {
+        let mut st = view_of(&[1, 2]);
+        let id = st.views[0].id;
+        st.view_add_cells(
+            id,
+            vec![(ConnDescriptor::Remote("mini".into()), 2)],
+            &HashMap::new(),
+        );
+        let report = st.prune_restored_views(&set(&[1]), &set(&[2]));
+        assert_eq!(pane_ids_of(&st.views[0]), vec![1, 2, 2]);
+        assert!(!report.changed());
+        assert_eq!(report.unverified_cells, 1);
+        let report = st.prune_restored_views(&set(&[]), &set(&[]));
+        assert_eq!(st.views[0].cells.len(), 1);
+        assert_eq!(
+            st.views[0].cells[0].conn,
+            ConnDescriptor::Remote("mini".into())
+        );
+        assert_eq!(report.pruned_views, vec![(id, 1, 3)]);
+    }
+
+    #[test]
+    fn a_prune_marks_a_cell_on_a_dormant_pane_only() {
+        let mut st = view_of(&[1, 2]);
+        let id = st.views[0].id;
+        st.view_add_cells(
+            id,
+            vec![(ConnDescriptor::Remote("mini".into()), 2)],
+            &HashMap::new(),
+        );
+        let report = st.prune_restored_views(&set(&[1]), &set(&[2]));
+        let pending: Vec<_> = st.views[0].cells.iter().map(|c| c.pending).collect();
+        assert_eq!(
+            pending,
+            vec![
+                None,
+                Some(CellPending::Dormant),
+                Some(CellPending::Unverified)
+            ]
+        );
+        assert_eq!(report.dormant_cells, 1);
+        assert_eq!(report.unverified_cells, 1);
+    }
+
+    /// A view with Local cells on panes 1 and 2 and Remote cells on `mini`
+    /// panes 7, 8 and 9, as a restore leaves it: pane 2 dormant, every
+    /// remote cell unverified. Returns the view id and the cell ids.
+    fn restored_mixed_view() -> (ServerState, ViewId, Vec<CellId>) {
+        let mut st = view_of(&[1, 2]);
+        let id = st.views[0].id;
+        let mini = || ConnDescriptor::Remote("mini".into());
+        st.view_add_cells(
+            id,
+            vec![(mini(), 7), (mini(), 8), (mini(), 9)],
+            &HashMap::new(),
+        );
+        st.prune_restored_views(&set(&[1]), &set(&[2]));
+        let cells = st.views[0].cells.iter().map(|c| c.id).collect();
+        (st, id, cells)
+    }
+
+    fn pending_of(st: &ServerState) -> Vec<Option<CellPending>> {
+        st.views[0].cells.iter().map(|c| c.pending).collect()
+    }
+
+    #[test]
+    fn a_verdict_resolves_each_pending_remote_cell_once() {
+        let (mut st, id, c) = restored_mixed_view();
+        let out = st.view_apply_verdict(id, &[c[2]], &[c[3]], &[c[4]]);
+        assert_eq!(
+            out,
+            VerdictOutcome {
+                live: 1,
+                dormant: 1,
+                gone: 1,
+                view_dropped: false
+            }
+        );
+        assert_eq!(
+            pending_of(&st),
+            vec![
+                None,
+                Some(CellPending::Dormant),
+                None,
+                Some(CellPending::Dormant)
+            ]
+        );
+        assert!(!st
+            .view_apply_verdict(id, &[c[2]], &[c[3]], &[c[4]])
+            .changed());
+    }
+
+    #[test]
+    fn a_verdict_never_touches_a_local_cell_or_a_resolved_one() {
+        let (mut st, id, c) = restored_mixed_view();
+        st.view_apply_verdict(id, &[c[2]], &[], &[]);
+        let out = st.view_apply_verdict(id, &[c[0], c[1]], &[c[0]], &[c[0], c[1], c[2]]);
+        assert!(!out.changed(), "{out:?}");
+        assert_eq!(st.views[0].cells.len(), 5);
+        assert_eq!(st.views[0].cells[1].pending, Some(CellPending::Dormant));
+    }
+
+    #[test]
+    fn a_verdict_for_an_unknown_view_or_cell_changes_nothing() {
+        let (mut st, id, _) = restored_mixed_view();
+        assert!(!st.view_apply_verdict(id + 9, &[1], &[2], &[3]).changed());
+        assert!(!st.view_apply_verdict(id, &[99], &[98], &[97]).changed());
+        assert_eq!(st.views[0].cells.len(), 5);
+    }
+
+    #[test]
+    fn a_dormant_remote_cell_can_still_go_live_or_gone() {
+        let (mut st, id, c) = restored_mixed_view();
+        st.view_apply_verdict(id, &[], &[c[2], c[3]], &[]);
+        assert!(!st.view_apply_verdict(id, &[], &[c[2]], &[]).changed());
+        assert_eq!(st.view_apply_verdict(id, &[c[2]], &[], &[c[3]]).gone, 1);
+        assert_eq!(st.views[0].cells.len(), 4);
+        assert_eq!(st.views[0].cells[2].pending, None);
+    }
+
+    #[test]
+    fn a_gone_verdict_deletes_the_view_it_empties() {
+        let mut st = ServerState::new();
+        let id = st.view_create("R".into(), &EnabledLayouts::default());
+        st.view_add_cells(
+            id,
+            vec![(ConnDescriptor::Remote("mini".into()), 3)],
+            &HashMap::new(),
+        );
+        st.prune_restored_views(&set(&[]), &set(&[]));
+        let cell = st.views[0].cells[0].id;
+        let out = st.view_apply_verdict(id, &[], &[], &[cell]);
+        assert!(out.view_dropped);
+        assert!(st.views.is_empty());
+    }
+
+    #[test]
+    fn waking_clears_only_the_resurrected_panes() {
+        let mut st = view_of(&[1, 2, 3]);
+        st.prune_restored_views(&set(&[]), &set(&[1, 2, 3]));
+        assert!(st.view_wake_dormant_cells(&set(&[1, 3])));
+        let pending: Vec<_> = st.views[0].cells.iter().map(|c| c.pending).collect();
+        assert_eq!(pending, vec![None, Some(CellPending::Dormant), None]);
+        assert!(!st.view_wake_dormant_cells(&set(&[1, 3])));
+    }
+
+    #[test]
+    fn a_state_id_is_32_hex_characters_and_never_repeats() {
+        let (a, b) = (new_state_id(), new_state_id());
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_remote_cell_keeps_its_origin_and_a_local_cell_has_none() {
+        let mut st = ServerState::new();
+        let id = st.view_create("V".into(), &EnabledLayouts::default());
+        let ids: HashMap<String, String> = [("mini".to_string(), "abc".to_string())].into();
+        st.view_add_cells(
+            id,
+            vec![
+                (ConnDescriptor::Local, 1),
+                (ConnDescriptor::Remote("mini".into()), 2),
+                (ConnDescriptor::Remote("other".into()), 3),
+            ],
+            &ids,
+        );
+        st.state_id = Some("self".into());
+        let loaded = reload(&st);
+        let origins: Vec<_> = loaded.views[0]
+            .cells
+            .iter()
+            .map(|c| c.origin.clone())
+            .collect();
+        assert_eq!(origins, vec![None, Some("abc".to_string()), None]);
+        assert_eq!(loaded.state_id.as_deref(), Some("self"));
+    }
+
+    #[test]
+    fn adopting_views_moves_the_state_id_too() {
+        let mut dormant = ServerState::new();
+        dormant.state_id = Some("kept".into());
+        let mut live = ServerState::new();
+        live.adopt_views_from(&mut dormant);
+        assert_eq!(live.state_id.as_deref(), Some("kept"));
+        assert_eq!(dormant.state_id, None);
+    }
+
+    #[test]
+    fn a_pending_marker_is_never_saved() {
+        let mut st = view_of(&[1]);
+        st.prune_restored_views(&set(&[]), &set(&[1]));
+        assert_eq!(st.views[0].cells[0].pending, Some(CellPending::Dormant));
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(!json.contains("pending"), "{json}");
+        assert_eq!(reload(&st).views[0].cells[0].pending, None);
+    }
+
+    #[test]
+    fn a_view_mutator_reports_whether_it_changed_anything() {
+        let mut st = view_of(&[1, 2]);
+        let id = st.views[0].id;
+        let (c0, c1) = (st.views[0].cells[0].id, st.views[0].cells[1].id);
+        let none = HashMap::new();
+        let unknown = id + 9;
+        assert!(!st.view_delete(unknown));
+        assert!(!st.view_rename(unknown, "x".into()));
+        assert!(st.view_rename(id, "W".into()));
+        assert!(!st.view_add_cells(unknown, vec![(ConnDescriptor::Local, 3)], &none));
+        assert!(!st.view_add_cells(id, vec![], &none));
+        assert!(!st.view_remove_cell(id, 99));
+        assert!(!st.view_set_focus(id, c0));
+        assert!(st.view_set_focus(id, c1));
+        assert!(!st.view_set_focus(unknown, c0));
+        assert!(!st.view_cycle_layout(unknown, &EnabledLayouts::default()));
+        assert!(!st.view_set_master(unknown));
+        assert!(!st.view_resize_cell(unknown, c0, FocusDirection::Left, 5));
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 24,
+        };
+        assert!(!st.view_move_cell(unknown, c0, FocusDirection::Left, area));
+        assert!(st.view_remove_cell(id, c0));
+        assert!(st.view_delete(id));
+    }
+
+    #[test]
+    fn removing_the_last_cell_at_run_time_keeps_the_view() {
+        let mut st = view_of(&[1]);
+        let (id, cell) = (st.views[0].id, st.views[0].cells[0].id);
+        st.view_remove_cell(id, cell);
+        assert_eq!(st.views.len(), 1);
+        assert!(st.views[0].cells.is_empty());
+    }
+
+    #[test]
+    fn adopting_views_empties_the_source() {
+        let mut dormant = ServerState::new();
+        let id = dormant.view_create("V".into(), &EnabledLayouts::default());
+        dormant.view_add_cells(id, vec![(ConnDescriptor::Local, 7)], &HashMap::new());
+        let mut live = ServerState::new();
+        live.adopt_views_from(&mut dormant);
+        assert!(dormant.views.is_empty());
+        assert_eq!(live.views.len(), 1);
+        assert!(live.view_create("W".into(), &EnabledLayouts::default()) > id);
+    }
+
     #[test]
     fn view_add_cells_assigns_ids_and_splices_custom_tree() {
         use super::super::layout::all_pane_ids;
@@ -2229,13 +2933,14 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         {
             let v = st.find_view_mut(id).unwrap();
             v.custom_tree = Some(v.auto_tree());
         }
         let before = all_pane_ids(st.views[0].custom_tree.as_ref().unwrap()).len();
-        st.view_add_cells(id, vec![(ConnDescriptor::Local, 3)]);
+        st.view_add_cells(id, vec![(ConnDescriptor::Local, 3)], &HashMap::new());
         let v = &st.views[0];
         assert_eq!(v.cells.len(), 3);
         let new_id = v.cells[2].id;
@@ -2255,6 +2960,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         let (c0, c1) = (st.views[0].cells[0].id, st.views[0].cells[1].id);
         {
@@ -2277,7 +2983,11 @@ mod tests {
     fn four_cell_grid_view() -> (ServerState, ViewId, Vec<CellId>) {
         let mut st = ServerState::new();
         let id = st.view_create("V".into(), &EnabledLayouts::default());
-        st.view_add_cells(id, (1..=4).map(|p| (ConnDescriptor::Local, p)).collect());
+        st.view_add_cells(
+            id,
+            (1..=4).map(|p| (ConnDescriptor::Local, p)).collect(),
+            &HashMap::new(),
+        );
         st.view_set_layout(id, "grid", &EnabledLayouts::default())
             .expect("grid");
         let ids = st.views[0].cells.iter().map(|c| c.id).collect();
@@ -2422,6 +3132,7 @@ mod tests {
             st.view_add_cells(
                 id,
                 vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+                &HashMap::new(),
             );
             let (choices, current) = st.view_layout_choices(id, &enabled).expect("view");
             assert_eq!(current, st.views[0].layout_name());
@@ -2437,6 +3148,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         {
             let v = st.find_view_mut(id).unwrap();
@@ -2461,6 +3173,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         st.view_toggle_zoom(id, ZoomMode::Fullscreen).unwrap();
         assert_eq!(st.view_set_layout(id, "grid", &enabled), Ok(false));
@@ -2509,6 +3222,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         assert_eq!(st.views[0].layout_name(), "grid");
         {
@@ -2537,6 +3251,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         st.view_set_layout(id, "monocle", &enabled).unwrap();
         assert!(st.view_toggle_zoom(id, ZoomMode::Fullscreen).is_err());
@@ -2558,6 +3273,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         let (first, second) = (st.views[0].cells[0].id, st.views[0].cells[1].id);
         st.view_toggle_zoom(id, ZoomMode::Float).unwrap();
@@ -2606,6 +3322,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         let c1 = st.views[0].cells[1].id;
         st.view_set_focus(id, c1);
@@ -2663,6 +3380,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         let c1 = st.views[0].cells[1].id;
         st.view_set_focus(id, c1);
@@ -3395,6 +4113,48 @@ mod tests {
         assert!(deserialized.sessions.contains_key("s1"));
         assert!(deserialized.sessions.contains_key("s2"));
         assert!(deserialized.folders.contains_key("work"));
+    }
+
+    #[test]
+    fn every_session_and_pane_is_in_the_tree_even_with_a_broken_folder() {
+        let mut st = ServerState::new();
+        let mode = LayoutMode::Grid(GridLayout);
+        st.create_session("plain", None, BorderStyle::ZellijStyle, mode.clone())
+            .unwrap();
+        st.create_session(
+            "filed",
+            Some("work"),
+            BorderStyle::ZellijStyle,
+            mode.clone(),
+        )
+        .unwrap();
+        st.create_session("lost", Some("work"), BorderStyle::ZellijStyle, mode.clone())
+            .unwrap();
+        st.create_session("orphan", Some("gone"), BorderStyle::ZellijStyle, mode)
+            .unwrap();
+        st.folders
+            .get_mut("work")
+            .unwrap()
+            .session_ids
+            .retain(|s| s != "lost");
+        st.folders.remove("gone");
+        let (folders, unfiled) =
+            st.build_session_tree(None, &HashMap::new(), &HashMap::new(), &HashMap::new());
+        let listed: Vec<&SessionTreeEntry> = folders
+            .iter()
+            .flat_map(|f| f.sessions.iter())
+            .chain(unfiled.iter())
+            .collect();
+        let mut names: Vec<&str> = listed.iter().map(|s| s.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["filed", "lost", "orphan", "plain"]);
+        let panes: HashSet<PaneId> = listed
+            .iter()
+            .flat_map(|s| s.tabs.iter())
+            .flat_map(|t| t.panes.iter())
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(panes, st.layout_pane_ids());
     }
 
     #[test]

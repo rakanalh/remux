@@ -178,6 +178,25 @@ class Tui:
         self.pump(1.2)
         return self
 
+    def attach(self, env):
+        """Start a client on dirs a server already runs on, keeping them.
+        `start()` wipes the run dir, which a restart test cannot afford. `env`
+        must name that server's private socket dir; `kill()` stops it."""
+        assert env.get("XDG_RUNTIME_DIR", "").startswith(self.rundir), \
+            f"attach env must point inside {self.rundir}"
+        if not self._cleanup_registered:
+            atexit.register(self.kill)
+            self._cleanup_registered = True
+        self.env = env
+        self.screen = pyte.Screen(self.cols, self.rows)
+        self.stream = pyte.ByteStream(self.screen)
+        self.raw = bytearray()
+        self.child = pexpect.spawn(
+            BIN, [], env=env, dimensions=(self.rows, self.cols), encoding=None,
+        )
+        self.pump(1.2)
+        return self
+
     def pump(self, t=0.5):
         end = time.time() + t
         while time.time() < end:

@@ -235,7 +235,13 @@ pub enum ConnDescriptor {
 /// 25 -> 26: [`RemuxCommand::PaneClear`], [`RemuxCommand::PaneClearScrollback`]
 /// and [`ClientMessage::ClearPaneScrollback`]. A 25 server cannot decode any of
 /// them and drops the connection.
-pub const PROTOCOL_VERSION: u32 = 26;
+///
+/// 26 -> 27: Views survive a restart. Adds [`ClientMessage::ViewCellsVerified`],
+/// a client's verdict on the remote cells a restore could not check. A 26
+/// server cannot decode it and drops the connection. The fields added with it
+/// ([`CellInfo`]'s `pending`, and the others the restore needs) are all
+/// `#[serde(default)]`.
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// Full build version string ("0.1.0+<githash>") used in Hello/Welcome so
 /// version skew between rebuilt binaries is detectable. Falls back to
@@ -727,6 +733,12 @@ pub enum ClientMessage {
     ViewAddCells {
         id: ViewId,
         cells: Vec<(ConnDescriptor, PaneId)>,
+        /// Remote name to the `state_id` this client last saw in that remote's
+        /// `SessionTree`. Stored on each remote cell as its `origin`, so a
+        /// restore can tell a remote that lost its state, and reissued the
+        /// cell's pane id to another pane, from the one the cell was added on.
+        #[serde(default)]
+        remote_state_ids: std::collections::HashMap<String, String>,
     },
     /// Remove the cell `cell_id` from view `id`.
     ViewRemoveCell { id: ViewId, cell_id: CellId },
@@ -752,6 +764,21 @@ pub enum ClientMessage {
         id: ViewId,
         #[serde(default)]
         mode: Option<crate::config::ZoomMode>,
+    },
+    /// A client's verdict on the pending Remote cells of view `id`, after it
+    /// checked them against the remote: `live` cells stream, `dormant` cells
+    /// wait for their session's resurrect, `gone` cells are removed, and a view
+    /// left with no cell is deleted. Only a Remote cell still pending is
+    /// touched, so the first verdict wins; anything else is ignored and
+    /// broadcasts nothing.
+    ViewCellsVerified {
+        id: ViewId,
+        #[serde(default)]
+        live: Vec<CellId>,
+        #[serde(default)]
+        dormant: Vec<CellId>,
+        #[serde(default)]
+        gone: Vec<CellId>,
     },
     /// End view `id`'s float zoom, if it has one, leaving a fullscreen zoom
     /// alone. Unlike a toggle it cannot take a zoom, so a press that crosses
@@ -1423,6 +1450,16 @@ pub enum ServerMessage {
         /// optional on the wire for back-compat with older peers.
         #[serde(default)]
         dormant: Vec<String>,
+        /// Every pane id in the dormant sessions' layout trees. A client
+        /// verifying a restored View cell on this server tells a dormant pane
+        /// from a gone one with it. Empty from a server built before views
+        /// were restored, so a cell on one of its dormant panes reads as gone.
+        #[serde(default)]
+        dormant_panes: Vec<u64>,
+        /// This server's `state_id`. `None` from a server built before views
+        /// were restored, and then a restored cell is checked by pane id alone.
+        #[serde(default)]
+        state_id: Option<String>,
     },
     /// A full snapshot of one pane's rendered screen, pushed to every client
     /// subscribed to `pane_id`. Independent of the client's foreground
@@ -1499,6 +1536,27 @@ pub struct CellInfo {
     pub conn: ConnDescriptor,
     /// The aliased pane's id on that connection.
     pub pane_id: PaneId,
+    /// Why the cell cannot be streamed yet. A client never subscribes a
+    /// pending cell and never sends it input. `None` from a server built before
+    /// views were restored, which never has one.
+    #[serde(default)]
+    pub pending: Option<CellPending>,
+    /// The remote's `state_id` when the cell was added, `None` for a Local
+    /// cell or one added without it. A verifying client drops the cell when
+    /// the remote now reports a different id.
+    #[serde(default)]
+    pub origin: Option<String>,
+}
+
+/// Why a restored view cell is not streamed yet. Set only by a restore, and
+/// never persisted, so every restore sets it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CellPending {
+    /// A remote cell that no client has checked against the remote yet.
+    Unverified,
+    /// The cell's pane is in a dormant session. A `SubscribePane` for it would
+    /// answer `PaneExited`, and the client treats that as final.
+    Dormant,
 }
 
 /// A snapshot of one shared view's state, as carried in [`ServerMessage::ViewList`].
@@ -4412,6 +4470,8 @@ mod tests {
                 is_current: false,
             }],
             dormant: vec!["saved-a".to_string()],
+            dormant_panes: vec![4, 5],
+            state_id: Some("ab".into()),
         };
         let encoded = encode_message(&msg).unwrap();
         let len = decode_message_length(encoded[..4].try_into().unwrap());
@@ -4421,7 +4481,11 @@ mod tests {
                 folders,
                 unfiled,
                 dormant,
+                dormant_panes,
+                state_id,
             } => {
+                assert_eq!(dormant_panes, vec![4, 5]);
+                assert_eq!(state_id.as_deref(), Some("ab"));
                 assert_eq!(folders.len(), 1);
                 assert_eq!(folders[0].name, "work");
                 assert_eq!(folders[0].sessions[0].name, "proj");
@@ -4556,6 +4620,7 @@ mod tests {
                     (ConnDescriptor::Local, 3),
                     (ConnDescriptor::Remote("box".into()), 9),
                 ],
+                remote_state_ids: [("box".to_string(), "ab".to_string())].into(),
             },
             ClientMessage::ViewRemoveCell { id: 7, cell_id: 2 },
             ClientMessage::ViewSetFocus { id: 7, cell_id: 2 },
@@ -4570,6 +4635,12 @@ mod tests {
                 mode: Some(crate::config::ZoomMode::Float),
             },
             ClientMessage::ViewReleaseFloat { id: 7 },
+            ClientMessage::ViewCellsVerified {
+                id: 7,
+                live: vec![1],
+                dormant: vec![2],
+                gone: vec![3, 4],
+            },
             ClientMessage::ViewSetMaster { id: 7 },
             ClientMessage::ViewResizeCell {
                 id: 7,
@@ -4602,6 +4673,8 @@ mod tests {
                     id: 4,
                     conn: ConnDescriptor::Local,
                     pane_id: 12,
+                    pending: Some(CellPending::Dormant),
+                    origin: Some("ab".into()),
                 }],
                 layout: crate::server::layout::LayoutMode::Grid(crate::server::layout::GridLayout),
                 custom_tree: None,
@@ -4622,6 +4695,7 @@ mod tests {
                 assert_eq!(views[0].cells[0].id, 4);
                 assert_eq!(views[0].cells[0].pane_id, 12);
                 assert_eq!(views[0].cells[0].conn, ConnDescriptor::Local);
+                assert_eq!(views[0].cells[0].pending, Some(CellPending::Dormant));
                 assert_eq!(views[0].layout.name(), "grid");
             }
             other => panic!("unexpected variant: {other:?}"),
@@ -4784,11 +4858,12 @@ mod tests {
     }
 
     /// A peer on 23 drops the `mode` of a `ViewToggleZoom` without an error,
-    /// a peer on 24 cannot decode `TabMoveToSession`, and a peer on 25 cannot
-    /// decode the pane clears, so the handshake has to refuse each pairing.
+    /// a peer on 24 cannot decode `TabMoveToSession`, a peer on 25 cannot
+    /// decode the pane clears, and a peer on 26 cannot decode
+    /// `ViewCellsVerified`, so the handshake has to refuse each pairing.
     #[test]
-    fn protocol_version_is_26_for_the_pane_clears() {
-        assert_eq!(PROTOCOL_VERSION, 26);
+    fn protocol_version_is_27_for_view_restore() {
+        assert_eq!(PROTOCOL_VERSION, 27);
     }
 
     #[test]
