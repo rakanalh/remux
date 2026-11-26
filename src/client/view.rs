@@ -1211,6 +1211,19 @@ fn draw_cell_content(
     }
 }
 
+/// The label a pending cell shows in place of content. An unverified cell
+/// shows the verifier's reason once it has one (`unavailable`, such as a build
+/// mismatch), and until then names the cell it is checking.
+fn pending_label(cell: &ViewCell) -> Option<String> {
+    Some(match cell.pending? {
+        CellPending::Dormant => "session not restored".to_string(),
+        CellPending::Unverified => cell
+            .unavailable
+            .clone()
+            .unwrap_or_else(|| format!("checking {}…", cell_title(cell))),
+    })
+}
+
 /// The cell's border/label title: its `session / tab` (host-prefixed for
 /// remotes) once known, else the cell's identity — `<host>: pane <id>` for a
 /// remote source, `pane <id>` for a local one.
@@ -1220,15 +1233,6 @@ fn draw_cell_content(
 /// it is not itself a status word: a "waiting…" fallback composed into the
 /// no-snapshot placeholder produced the nonsense `waiting for waiting……`.
 /// Never empty — the Monocle strip's tab widths derive from these titles.
-/// The label a pending cell shows in place of content.
-pub fn pending_label(cell: &ViewCell) -> Option<String> {
-    match (cell.pending?, &cell.conn) {
-        (CellPending::Unverified, ConnId::Remote(name)) => Some(format!("checking {name}…")),
-        (CellPending::Unverified, ConnId::Local) => Some("checking…".to_string()),
-        (CellPending::Dormant, _) => Some("session not restored".to_string()),
-    }
-}
-
 fn cell_title(cell: &ViewCell) -> String {
     cell.title.clone().unwrap_or_else(|| match &cell.conn {
         ConnId::Remote(host) => format!("{host}: pane {}", cell.pane_id),
@@ -2953,9 +2957,6 @@ mod tests {
         assert!(focused_cursor(&view, area(80, 24), &zj()).is_none());
     }
 
-    /// A `ViewList` resync must carry `exited` forward. Without it the cell would
-    /// reset on every broadcast, be re-subscribed, and flicker between
-    /// `waiting…` and `pane closed` as the server re-reported the death.
     #[test]
     fn a_pending_cell_shows_its_reason_and_maps_no_content() {
         let mut cell = cell_with(3, Some(snap_filled(10, 4, 'S')));
@@ -2966,7 +2967,15 @@ mod tests {
         );
         cell.conn = ConnId::Remote("mini".into());
         cell.pending = Some(CellPending::Unverified);
-        assert_eq!(pending_label(&cell).as_deref(), Some("checking mini…"));
+        assert_eq!(
+            pending_label(&cell).as_deref(),
+            Some("checking mini: pane 3…")
+        );
+        cell.unavailable = Some("build mismatch: mini".into());
+        assert_eq!(
+            pending_label(&cell).as_deref(),
+            Some("build mismatch: mini")
+        );
         let view = view_of(vec![cell], gridv(), 0);
         let area = Rect {
             x: 0,
@@ -3005,6 +3014,9 @@ mod tests {
         );
     }
 
+    /// A `ViewList` resync must carry `exited` forward. Without it the cell would
+    /// reset on every broadcast, be re-subscribed, and flicker between
+    /// `waiting…` and `pane closed` as the server re-reported the death.
     #[test]
     fn from_info_carries_exited_forward() {
         let mut prev_cell = cell_with(9, None);

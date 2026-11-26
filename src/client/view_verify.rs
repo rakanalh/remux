@@ -11,9 +11,10 @@
 //! [`Verifier::verdict`] turns one remote's session tree into verdicts, and the
 //! event loop performs both.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-use crate::client::registry::RemoteState;
+use crate::client::registry::{FailKind, RemoteState};
 use crate::protocol::{
     CellId, CellPending, ConnDescriptor, FolderTreeEntry, PaneId, SessionTreeEntry, ViewId,
     ViewInfo,
@@ -65,13 +66,27 @@ pub fn is_shown(info: &ViewInfo) -> bool {
             .all(|c| c.pending == Some(CellPending::Unverified))
 }
 
+/// How long a connected remote has to answer a tree request. It is asked a
+/// second time, and if it still has not answered after another wait it is
+/// handled like a connection that was lost.
+pub const TREE_WAIT: Duration = Duration::from_secs(15);
+
 /// What to do about one remote with unverified cells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// Start the background dial. Done once per client run.
     Dial(String),
+    /// Dial again a remote that was connected in this client run and then
+    /// lost, before its tree arrived. Done once per client run.
+    Redial(String),
     /// Ask the connected remote for its session tree.
     AskTree(String),
+    /// The remote did not answer two tree requests: drop the connection, so
+    /// that it is redialled once like a lost one.
+    Abandon(String),
+    /// The remote runs another protocol version, so this client cannot judge
+    /// its cells. They stay unverified and are labelled; no verdict is sent.
+    Mismatch(String),
     /// The remote cannot be reached: its unverified cells are gone.
     Unreachable(String),
 }
@@ -130,8 +145,20 @@ pub struct Verifier {
     /// Remotes dialled for verification in this client run. Each is dialled
     /// at most once, so a remote that keeps failing is not dialled in a loop.
     dialled: HashSet<String>,
+    /// Remotes redialled after a loss, also at most once.
+    redialled: HashSet<String>,
+    /// Remotes already reported as a mismatch, so it is logged and labelled
+    /// once.
+    mismatched: HashSet<String>,
     /// Remotes asked for a tree that has not arrived yet.
-    asked: HashSet<String>,
+    asked: HashMap<String, Ask>,
+}
+
+/// An outstanding tree request.
+#[derive(Debug, Clone, Copy)]
+struct Ask {
+    at: Instant,
+    repeated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,52 +169,88 @@ enum Kind {
 }
 
 impl Verifier {
-    /// The steps for every remote that has an unverified cell, by name.
-    /// `state` is the remote's state in this client and `configured` whether
-    /// this client can dial it. A `Dormant` cell never causes a step: it is
-    /// re-judged on the remote's next tree, and an unreachable remote does not
-    /// make it gone.
+    /// The steps for every remote that has an unverified cell, by name, at
+    /// time `now`. `state` is the remote's state in this client, `failure` why
+    /// it is `Failed`, and `configured` whether this client can dial it. A
+    /// `Dormant` cell never causes a step: it is re-judged on the remote's
+    /// next tree, and an unreachable remote does not make it gone.
     pub fn plan(
         &mut self,
         cells: &[PendingCell],
         state: impl Fn(&str) -> RemoteState,
+        failure: impl Fn(&str) -> Option<FailKind>,
         configured: impl Fn(&str) -> bool,
+        now: Instant,
     ) -> Vec<Step> {
         let remotes: BTreeSet<&str> = cells
             .iter()
             .filter(|c| c.pending == CellPending::Unverified)
             .map(|c| c.remote.as_str())
             .collect();
+        self.asked.retain(|r, _| remotes.contains(r.as_str()));
         let mut steps = Vec::new();
         for remote in remotes {
+            let name = || remote.to_string();
             let step = match state(remote) {
-                RemoteState::Connected if !self.asked.contains(remote) => {
-                    Some(Step::AskTree(remote.to_string()))
-                }
-                RemoteState::Connected | RemoteState::Connecting | RemoteState::Disconnected => {
-                    None
-                }
+                RemoteState::Connected => match self.asked.get(remote).copied() {
+                    None => {
+                        self.asked.insert(
+                            name(),
+                            Ask {
+                                at: now,
+                                repeated: false,
+                            },
+                        );
+                        Some(Step::AskTree(name()))
+                    }
+                    Some(ask) if now.saturating_duration_since(ask.at) < TREE_WAIT => None,
+                    Some(ask) if !ask.repeated => {
+                        self.asked.insert(
+                            name(),
+                            Ask {
+                                at: now,
+                                repeated: true,
+                            },
+                        );
+                        Some(Step::AskTree(name()))
+                    }
+                    Some(_) => {
+                        self.asked.remove(remote);
+                        Some(Step::Abandon(name()))
+                    }
+                },
+                RemoteState::Connecting | RemoteState::Disconnected => None,
                 RemoteState::NotConnected
                     if configured(remote) && !self.dialled.contains(remote) =>
                 {
-                    Some(Step::Dial(remote.to_string()))
+                    self.dialled.insert(name());
+                    Some(Step::Dial(name()))
                 }
-                RemoteState::NotConnected | RemoteState::Failed(_) => {
-                    Some(Step::Unreachable(remote.to_string()))
-                }
+                RemoteState::Failed(_) => match failure(remote) {
+                    Some(FailKind::Skew) => self
+                        .mismatched
+                        .insert(name())
+                        .then(|| Step::Mismatch(name())),
+                    Some(FailKind::Lost)
+                        if configured(remote) && !self.redialled.contains(remote) =>
+                    {
+                        self.redialled.insert(name());
+                        Some(Step::Redial(name()))
+                    }
+                    _ => Some(Step::Unreachable(name())),
+                },
+                RemoteState::NotConnected => Some(Step::Unreachable(name())),
             };
-            match &step {
-                Some(Step::AskTree(r)) => {
-                    self.asked.insert(r.clone());
-                }
-                Some(Step::Dial(r)) => {
-                    self.dialled.insert(r.clone());
-                }
-                _ => {}
-            }
             steps.extend(step);
         }
         steps
+    }
+
+    /// When the next unanswered tree request runs out of time, for the event
+    /// loop's timer. Read from the stored request time, so a loop that wakes
+    /// for other reasons never pushes it back.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.asked.values().map(|a| a.at + TREE_WAIT).min()
     }
 
     /// Forget an outstanding tree request, so that the next plan asks again.
@@ -302,12 +365,98 @@ mod tests {
         assert_eq!(kind(&mut v, with(Some("a")), t(None)), (1, 0));
     }
 
-    fn plan_one(v: &mut Verifier, state: RemoteState, configured: bool) -> Vec<Step> {
+    fn plan_at(
+        v: &mut Verifier,
+        state: RemoteState,
+        failure: Option<FailKind>,
+        now: Instant,
+    ) -> Vec<Step> {
         v.plan(
             &[unverified(1, 1, "mini", 7)],
             |_| state.clone(),
-            |_| configured,
+            |_| failure,
+            |_| true,
+            now,
         )
+    }
+
+    fn plan_one(v: &mut Verifier, state: RemoteState, configured: bool) -> Vec<Step> {
+        let failure = matches!(state, RemoteState::Failed(_)).then_some(FailKind::Unreachable);
+        v.plan(
+            &[unverified(1, 1, "mini", 7)],
+            |_| state.clone(),
+            |_| failure,
+            |_| configured,
+            Instant::now(),
+        )
+    }
+
+    #[test]
+    fn a_remote_on_another_protocol_is_a_mismatch_never_gone() {
+        let mut v = Verifier::default();
+        let failed = RemoteState::Failed("incompatible remux".into());
+        assert_eq!(
+            plan_at(&mut v, failed.clone(), Some(FailKind::Skew), Instant::now()),
+            vec![Step::Mismatch("mini".into())]
+        );
+        for _ in 0..3 {
+            assert!(
+                plan_at(&mut v, failed.clone(), Some(FailKind::Skew), Instant::now()).is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn a_lost_remote_is_redialled_once_then_unreachable() {
+        let mut v = Verifier::default();
+        let lost = RemoteState::Failed("connection lost".into());
+        assert_eq!(
+            plan_at(&mut v, lost.clone(), Some(FailKind::Lost), Instant::now()),
+            vec![Step::Redial("mini".into())]
+        );
+        assert_eq!(
+            plan_at(&mut v, lost, Some(FailKind::Lost), Instant::now()),
+            vec![Step::Unreachable("mini".into())]
+        );
+    }
+
+    #[test]
+    fn a_silent_remote_is_asked_again_then_abandoned() {
+        let mut v = Verifier::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let c = RemoteState::Connected;
+        assert_eq!(
+            plan_at(&mut v, c.clone(), None, t0),
+            vec![Step::AskTree("mini".into())]
+        );
+        assert_eq!(v.next_deadline(), Some(t0 + TREE_WAIT));
+        assert!(plan_at(&mut v, c.clone(), None, at(14)).is_empty());
+        assert_eq!(
+            plan_at(&mut v, c.clone(), None, at(15)),
+            vec![Step::AskTree("mini".into())]
+        );
+        assert!(plan_at(&mut v, c.clone(), None, at(29)).is_empty());
+        assert_eq!(
+            plan_at(&mut v, c, None, at(30)),
+            vec![Step::Abandon("mini".into())]
+        );
+        assert_eq!(v.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_request_for_a_remote_with_nothing_left_to_check_is_forgotten() {
+        let mut v = Verifier::default();
+        plan_at(&mut v, RemoteState::Connected, None, Instant::now());
+        assert!(v.next_deadline().is_some());
+        v.plan(
+            &[],
+            |_| RemoteState::Connected,
+            |_| None,
+            |_| true,
+            Instant::now(),
+        );
+        assert_eq!(v.next_deadline(), None);
     }
 
     #[test]
@@ -379,7 +528,15 @@ mod tests {
             RemoteState::Failed("x".into()),
             RemoteState::Connected,
         ] {
-            assert!(v.plan(&cells, |_| state.clone(), |_| true).is_empty());
+            assert!(v
+                .plan(
+                    &cells,
+                    |_| state.clone(),
+                    |_| None,
+                    |_| true,
+                    Instant::now()
+                )
+                .is_empty());
         }
         assert!(v.unreachable("mini", &cells).is_empty());
     }
@@ -397,7 +554,9 @@ mod tests {
                     RemoteState::Failed("x".into())
                 }
             },
+            |_| None,
             |_| true,
+            Instant::now(),
         );
         assert_eq!(
             steps,

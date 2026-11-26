@@ -1046,16 +1046,22 @@ impl ServerState {
         out
     }
 
-    /// Delete view `id`. Fail-silent if absent.
-    pub fn view_delete(&mut self, id: ViewId) {
+    /// Delete view `id`. Returns whether it existed.
+    pub fn view_delete(&mut self, id: ViewId) -> bool {
+        let before = self.views.len();
         self.views.retain(|v| v.id != id);
+        self.views.len() != before
     }
 
-    /// Rename view `id`. Fail-silent if absent.
-    pub fn view_rename(&mut self, id: ViewId, name: String) {
-        if let Some(v) = self.find_view_mut(id) {
-            v.name = name;
-        }
+    /// Rename view `id`. Returns whether the view exists. A rename to the same
+    /// name still counts, because clients use it to ask for a fresh
+    /// `ViewList`.
+    pub fn view_rename(&mut self, id: ViewId, name: String) -> bool {
+        let Some(v) = self.find_view_mut(id) else {
+            return false;
+        };
+        v.name = name;
+        true
     }
 
     /// Append cells aliasing the given `(conn, pane_id)` pairs to view `id`,
@@ -1068,8 +1074,14 @@ impl ServerState {
         id: ViewId,
         cells: Vec<(ConnDescriptor, PaneId)>,
         remote_state_ids: &HashMap<String, String>,
-    ) {
-        if let Some(v) = self.find_view_mut(id) {
+    ) -> bool {
+        if cells.is_empty() {
+            return false;
+        }
+        let Some(v) = self.find_view_mut(id) else {
+            return false;
+        };
+        {
             v.release_float_zoom();
             for (conn, pane_id) in cells {
                 let cell_id = v.next_cell_id;
@@ -1097,16 +1109,16 @@ impl ServerState {
                 }
             }
         }
+        true
     }
 
     /// Remove cell `cell_id` from view `id` through [`ServerView::remove_cell`].
     /// A view left with no cells stays: an empty view is a normal state at run
     /// time, which `ViewCreate` makes before `ViewAddCells`. Fail-silent on an
     /// unknown view or cell.
-    pub fn view_remove_cell(&mut self, id: ViewId, cell_id: CellId) {
-        if let Some(v) = self.find_view_mut(id) {
-            v.remove_cell(cell_id);
-        }
+    pub fn view_remove_cell(&mut self, id: ViewId, cell_id: CellId) -> bool {
+        self.find_view_mut(id)
+            .is_some_and(|v| v.remove_cell(cell_id))
     }
 
     /// Drop every Local cell whose pane did not come back from a restore, and
@@ -1164,25 +1176,30 @@ impl ServerState {
 
     /// Focus cell `cell_id` within view `id`. Moving to another cell ends a
     /// float, which would otherwise move to the cell focused, and a fullscreen
-    /// zoom follows focus. Fail-silent on unknown view/cell.
-    pub fn view_set_focus(&mut self, id: ViewId, cell_id: CellId) {
-        if let Some(v) = self.find_view_mut(id) {
-            if let Some(idx) = v.index_of_id(cell_id) {
-                if idx != v.focused {
-                    v.release_float_zoom();
-                }
+    /// zoom follows focus. Returns whether focus moved.
+    pub fn view_set_focus(&mut self, id: ViewId, cell_id: CellId) -> bool {
+        let Some(v) = self.find_view_mut(id) else {
+            return false;
+        };
+        match v.index_of_id(cell_id) {
+            Some(idx) if idx != v.focused => {
+                v.release_float_zoom();
                 v.focused = idx;
+                true
             }
+            _ => false,
         }
     }
 
     /// Cycle view `id` to the next automatic layout `enabled` allows, dropping
     /// any custom tree.
-    pub fn view_cycle_layout(&mut self, id: ViewId, enabled: &EnabledLayouts) {
-        if let Some(v) = self.find_view_mut(id) {
-            let next = v.layout.next_enabled(enabled);
-            v.set_layout(next);
-        }
+    pub fn view_cycle_layout(&mut self, id: ViewId, enabled: &EnabledLayouts) -> bool {
+        let Some(v) = self.find_view_mut(id) else {
+            return false;
+        };
+        let next = v.layout.next_enabled(enabled);
+        v.set_layout(next);
+        true
     }
 
     /// The layouts view `id` can be switched to, in the order
@@ -1248,15 +1265,15 @@ impl ServerState {
     /// promotion rebuilds the arrangement, so any manual tree is dropped (a view
     /// has no `saved_custom_layout` slot, exactly as `view_cycle_layout` drops
     /// it) and the zoom is released. An existing Master layout is mutated in
-    /// place so the user's `master_ratio` survives. Fail-silent on an unknown or
-    /// empty view.
-    pub fn view_set_master(&mut self, id: ViewId) {
+    /// place so the user's `master_ratio` survives. Returns false, changing
+    /// nothing, for an unknown or empty view.
+    pub fn view_set_master(&mut self, id: ViewId) -> bool {
         let v = match self.find_view_mut(id) {
             Some(v) => v,
-            None => return,
+            None => return false,
         };
         if v.cells.is_empty() {
-            return;
+            return false;
         }
         let focused = v.focused_id();
         v.custom_tree = None;
@@ -1267,26 +1284,28 @@ impl ServerState {
         if let LayoutMode::Master(ref mut master) = v.layout {
             master.master_pane = Some(focused);
         }
+        true
     }
 
     /// Resize cell `cell_id` in view `id` by `amount` percent toward `dir`.
     /// Mirrors the client's convention verbatim: Left/Right adjust a Vertical
     /// split, Up/Down a Horizontal one; a fresh custom tree is seeded on first
     /// resize and reverted if the resize changes nothing. Area-independent
-    /// (`LayoutNode::resize` walks ratios, no geometry). Fail-silent otherwise.
+    /// (`LayoutNode::resize` walks ratios, no geometry). Returns whether the
+    /// arrangement changed.
     pub fn view_resize_cell(
         &mut self,
         id: ViewId,
         cell_id: CellId,
         dir: FocusDirection,
         amount: u16,
-    ) {
+    ) -> bool {
         let v = match self.find_view_mut(id) {
             Some(v) => v,
-            None => return,
+            None => return false,
         };
         if v.cells.is_empty() || v.index_of_id(cell_id).is_none() {
-            return;
+            return false;
         }
         let (direction, delta) = match dir {
             FocusDirection::Left => (Direction::Vertical, -(amount as f32) / 100.0),
@@ -1306,6 +1325,7 @@ impl ServerState {
         if !changed && !had_tree {
             v.custom_tree = None;
         }
+        changed
     }
 
     /// Move cell `cell_id` in view `id` toward `dir`: swap with the spatial
@@ -1318,13 +1338,20 @@ impl ServerState {
     /// currently-connected clients, so the same `ViewMoveCell` can pick a
     /// different neighbor depending on who is connected. A shared view needs its
     /// own canonical area; wire that in when the client interaction is rebuilt.
-    pub fn view_move_cell(&mut self, id: ViewId, cell_id: CellId, dir: FocusDirection, area: Rect) {
+    /// Returns whether the cell moved.
+    pub fn view_move_cell(
+        &mut self,
+        id: ViewId,
+        cell_id: CellId,
+        dir: FocusDirection,
+        area: Rect,
+    ) -> bool {
         let v = match self.find_view_mut(id) {
             Some(v) => v,
-            None => return,
+            None => return false,
         };
         if v.cells.is_empty() || v.index_of_id(cell_id).is_none() {
-            return;
+            return false;
         }
         let had_tree = v.custom_tree.is_some();
         let mut tree = v.custom_tree.take().unwrap_or_else(|| v.auto_tree());
@@ -1339,7 +1366,7 @@ impl ServerState {
                         v.cells.swap(swap.i, swap.j);
                         v.layout = swap.mode;
                         v.focused = v.index_of_id(focused).unwrap_or(v.focused);
-                        return;
+                        return true;
                     }
                 }
                 swap_panes(&mut tree, cell_id, neighbor)
@@ -1355,6 +1382,7 @@ impl ServerState {
         if moved || had_tree {
             v.custom_tree = Some(tree);
         }
+        moved
     }
 
     /// Allocate the next pane ID (monotonically increasing).
@@ -2841,6 +2869,36 @@ mod tests {
         let json = serde_json::to_string(&st).unwrap();
         assert!(!json.contains("pending"), "{json}");
         assert_eq!(reload(&st).views[0].cells[0].pending, None);
+    }
+
+    #[test]
+    fn a_view_mutator_reports_whether_it_changed_anything() {
+        let mut st = view_of(&[1, 2]);
+        let id = st.views[0].id;
+        let (c0, c1) = (st.views[0].cells[0].id, st.views[0].cells[1].id);
+        let none = HashMap::new();
+        let unknown = id + 9;
+        assert!(!st.view_delete(unknown));
+        assert!(!st.view_rename(unknown, "x".into()));
+        assert!(st.view_rename(id, "W".into()));
+        assert!(!st.view_add_cells(unknown, vec![(ConnDescriptor::Local, 3)], &none));
+        assert!(!st.view_add_cells(id, vec![], &none));
+        assert!(!st.view_remove_cell(id, 99));
+        assert!(!st.view_set_focus(id, c0));
+        assert!(st.view_set_focus(id, c1));
+        assert!(!st.view_set_focus(unknown, c0));
+        assert!(!st.view_cycle_layout(unknown, &EnabledLayouts::default()));
+        assert!(!st.view_set_master(unknown));
+        assert!(!st.view_resize_cell(unknown, c0, FocusDirection::Left, 5));
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 24,
+        };
+        assert!(!st.view_move_cell(unknown, c0, FocusDirection::Left, area));
+        assert!(st.view_remove_cell(id, c0));
+        assert!(st.view_delete(id));
     }
 
     #[test]

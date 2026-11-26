@@ -3490,28 +3490,59 @@ async fn subscribe_view_cells(
 
 /// One verification pass over the restored remote cells of `infos`, the raw
 /// `ViewList` (never the filtered cache, which hides views of unverified
-/// cells). See [`crate::client::view_verify`].
+/// cells). `views` is the cache, where a mismatched remote's cells get their
+/// label. See [`crate::client::view_verify`].
 async fn verify_view_cells(
     mgr: &mut ConnectionManager,
     verifier: &mut crate::client::view_verify::Verifier,
     infos: &[crate::protocol::ViewInfo],
+    views: &mut [crate::client::view::ClientView],
 ) -> Result<()> {
     use crate::client::view_verify::{pending_remote_cells, Step};
     let cells = pending_remote_cells(infos);
-    if cells.is_empty() {
-        return Ok(());
-    }
-    let steps = verifier.plan(&cells, |r| mgr.remote_state(r), |r| mgr.has_remote(r));
+    let steps = verifier.plan(
+        &cells,
+        |r| mgr.remote_state(r),
+        |r| mgr.failure(r),
+        |r| mgr.has_remote(r),
+        Instant::now(),
+    );
     for step in steps {
         match step {
             Step::Dial(remote) => {
                 log::info!("view verify: dialling remote '{remote}' to check restored view cells");
                 mgr.begin_connect_remote(&remote);
             }
+            Step::Redial(remote) => {
+                log::info!(
+                    "view verify: remote '{remote}' was lost before it answered; dialling it again"
+                );
+                if !mgr.begin_redial_remote(&remote) {
+                    send_view_verdicts(mgr, verifier.unreachable(&remote, &cells)).await?;
+                }
+            }
             Step::AskTree(remote) => {
                 let conn = ConnId::Remote(remote);
                 if let Err(e) = mgr.send(&conn, ClientMessage::ListSessionTree).await {
                     log::warn!("view verify: ListSessionTree to {conn:?} failed: {e}");
+                }
+            }
+            Step::Abandon(remote) => {
+                log::info!("view verify: remote '{remote}' never sent its session tree");
+                mgr.abandon_remote(&remote);
+            }
+            Step::Mismatch(remote) => {
+                log::info!(
+                    "view verify: remote '{remote}' runs another protocol; its cells stay unverified"
+                );
+                let label = format!("build mismatch: {remote}");
+                let conn = ConnId::Remote(remote);
+                for cell in views.iter_mut().flat_map(|v| v.cells.iter_mut()) {
+                    if cell.conn == conn
+                        && cell.pending == Some(crate::protocol::CellPending::Unverified)
+                    {
+                        cell.unavailable = Some(label.clone());
+                    }
                 }
             }
             Step::Unreachable(remote) => {
@@ -3566,6 +3597,13 @@ async fn send_view_verdicts(
     verdicts: Vec<crate::client::view_verify::Verdict>,
 ) -> Result<()> {
     for v in verdicts {
+        log::info!(
+            "view verify: sending a verdict on view {}: {} live, {} dormant, {} gone",
+            v.view,
+            v.live.len(),
+            v.dormant.len(),
+            v.gone.len()
+        );
         mgr.send(
             &ConnId::Local,
             ClientMessage::ViewCellsVerified {
@@ -3674,7 +3712,11 @@ fn mark_dropped(mgr: &mut ConnectionManager, name: &str) {
         log::debug!("srv: connection closed for user-disconnected '{name}'; state left as is");
         return;
     }
-    mgr.fail_remote(name, "connection lost".to_string());
+    mgr.fail_remote_as(
+        name,
+        "connection lost".to_string(),
+        crate::client::registry::FailKind::Lost,
+    );
 }
 
 /// The client state [`handle_connection_drop`] and [`disconnect_remote_now`]
@@ -4828,7 +4870,7 @@ async fn run_client_loop(
     // The startup `ViewList` was captured during the handshake and never
     // reaches the loop's `ViewList` arm, so the panels are fed from the seed.
     broadcast_views(&mut chrome, &views, active_view_id);
-    verify_view_cells(mgr, &mut verifier, &raw_view_infos).await?;
+    verify_view_cells(mgr, &mut verifier, &raw_view_infos, &mut views).await?;
     // A view this terminal created (via `w n` / `w a`→new) and should enter as
     // soon as the resulting `ViewList` carries it. Set from the `ViewCreated`
     // ack (creator-only), consumed by the `ViewList` sync.
@@ -5132,7 +5174,15 @@ async fn run_client_loop(
             let (tc, tr) = renderer.size();
             chrome.next_poll(tc, tr)
         };
+        let verify_wait = verifier
+            .next_deadline()
+            .map(|due| due.saturating_duration_since(Instant::now()));
         tokio::select! {
+            // A remote that has not answered a tree request in time. The pass
+            // asks it again, or drops it so that it is redialled.
+            _ = tokio::time::sleep(verify_wait.unwrap_or_default()), if verify_wait.is_some() => {
+                verify_view_cells(mgr, &mut verifier, &raw_view_infos, &mut views).await?;
+            }
             // A sidebar panel's timer. Nothing to do here: the work is
             // `chrome.pump` at the top of the loop, which this wake-up exists to
             // reach. Requests it produces are dispatched there, and their
@@ -8775,7 +8825,7 @@ async fn run_client_loop(
                     Incoming::RemoteDialed(name, result) => {
                         let connected = mgr.finish_remote_dial(&name, result);
                         log::debug!("srv: RemoteDialed '{name}' connected={connected}");
-                        verify_view_cells(mgr, &mut verifier, &raw_view_infos).await?;
+                        verify_view_cells(mgr, &mut verifier, &raw_view_infos, &mut views).await?;
                         if let Some(av) = active_view {
                             subscribe_view_cells(mgr, &chrome, &renderer, &mut views[av], &view_border_style).await?;
                             paint_view(
@@ -8827,7 +8877,7 @@ async fn run_client_loop(
                             AfterDrop::Continue => {
                                 if let ConnId::Remote(remote) = &src {
                                     verifier.connection_closed(remote);
-                                    verify_view_cells(mgr, &mut verifier, &raw_view_infos).await?;
+                                    verify_view_cells(mgr, &mut verifier, &raw_view_infos, &mut views).await?;
                                 }
                                 continue;
                             }
@@ -10105,7 +10155,7 @@ async fn run_client_loop(
                         if matches!(src, ConnId::Local) {
                             log::debug!("srv: ViewList {} view(s)", view_infos.len());
                             raw_view_infos = view_infos.clone();
-                            verify_view_cells(mgr, &mut verifier, &raw_view_infos).await?;
+                            verify_view_cells(mgr, &mut verifier, &raw_view_infos, &mut views).await?;
                             // The displayed view's pane set BEFORE the rebuild, for
                             // the subscribe/unsubscribe diff. Keyed by (conn, pane):
                             // a pane still aliased by any surviving cell must keep its

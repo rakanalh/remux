@@ -5999,6 +5999,7 @@ impl RemuxServer {
         //   save_sessions, automatic_restore -> bring persisted sessions live.
         //   save_sessions, !automatic_restore -> load persisted sessions as
         //                                        dormant/resurrectable instead.
+        let mut load_failed = false;
         if server.config.general.save_sessions {
             match crate::server::persistence::load_state() {
                 Ok(Some(persisted)) => {
@@ -6030,13 +6031,14 @@ impl RemuxServer {
                 }
                 Err(e) => {
                     log::warn!("failed to load persisted state: {e}, starting fresh");
+                    load_failed = true;
                 }
             }
             settle_restored_views(&server).await;
         } else {
             log::info!("save_sessions disabled: persistence is off");
         }
-        ensure_state_id(&server).await;
+        ensure_state_id(&server, !load_failed).await;
 
         // After the restore above has SPAWNED the restored panes: the load
         // prunes against the live pane map, and loading any earlier would
@@ -7919,8 +7921,10 @@ entries={} error={:?} truncated={}",
         // -- Shared View intents --------------------------------------------
         // Each mutates the server-owned registry (behind the `state` lock) then
         // broadcasts the full `ViewList` to every connected client and saves,
-        // through `view_registry_changed`. A request that changes nothing does
-        // neither. `ViewCreate` additionally acks the creator directly.
+        // through `view_registry_changed`, or `view_registry_changed_soon` for
+        // focus, resize and move, which come in bursts. A request that changes
+        // nothing, or names an unknown view or cell, broadcasts nothing and
+        // saves nothing. `ViewCreate` additionally acks the creator directly.
         ClientMessage::ViewCreate { name } => {
             let id = {
                 let mut st = state.lock().await;
@@ -7936,19 +7940,23 @@ entries={} error={:?} truncated={}",
             Ok(())
         }
         ClientMessage::ViewDelete { id } => {
-            {
+            let changed = {
                 let mut st = state.lock().await;
-                st.view_delete(id);
+                st.view_delete(id)
+            };
+            if changed {
+                view_registry_changed(state, panes, clients, config, dormant).await;
             }
-            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewRename { id, name } => {
-            {
+            let changed = {
                 let mut st = state.lock().await;
-                st.view_rename(id, name);
+                st.view_rename(id, name)
+            };
+            if changed {
+                view_registry_changed(state, panes, clients, config, dormant).await;
             }
-            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewAddCells {
@@ -7956,35 +7964,43 @@ entries={} error={:?} truncated={}",
             cells,
             ref remote_state_ids,
         } => {
-            {
+            let changed = {
                 let mut st = state.lock().await;
-                st.view_add_cells(id, cells, remote_state_ids);
+                st.view_add_cells(id, cells, remote_state_ids)
+            };
+            if changed {
+                view_registry_changed(state, panes, clients, config, dormant).await;
             }
-            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewRemoveCell { id, cell_id } => {
-            {
+            let changed = {
                 let mut st = state.lock().await;
-                st.view_remove_cell(id, cell_id);
+                st.view_remove_cell(id, cell_id)
+            };
+            if changed {
+                view_registry_changed(state, panes, clients, config, dormant).await;
             }
-            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewSetFocus { id, cell_id } => {
-            {
+            let changed = {
                 let mut st = state.lock().await;
-                st.view_set_focus(id, cell_id);
+                st.view_set_focus(id, cell_id)
+            };
+            if changed {
+                view_registry_changed_soon(state, panes, clients, config, dormant).await;
             }
-            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewCycleLayout { id } => {
-            {
+            let changed = {
                 let mut st = state.lock().await;
-                st.view_cycle_layout(id, &config.layouts);
+                st.view_cycle_layout(id, &config.layouts)
+            };
+            if changed {
+                view_registry_changed(state, panes, clients, config, dormant).await;
             }
-            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ListViewLayouts { request, id } => {
@@ -8069,11 +8085,13 @@ entries={} error={:?} truncated={}",
             Ok(())
         }
         ClientMessage::ViewSetMaster { id } => {
-            {
+            let changed = {
                 let mut st = state.lock().await;
-                st.view_set_master(id);
+                st.view_set_master(id)
+            };
+            if changed {
+                view_registry_changed(state, panes, clients, config, dormant).await;
             }
-            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewResizeCell {
@@ -8082,20 +8100,24 @@ entries={} error={:?} truncated={}",
             dir,
             amount,
         } => {
-            {
+            let changed = {
                 let mut st = state.lock().await;
-                st.view_resize_cell(id, cell_id, dir, amount);
+                st.view_resize_cell(id, cell_id, dir, amount)
+            };
+            if changed {
+                view_registry_changed_soon(state, panes, clients, config, dormant).await;
             }
-            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
         ClientMessage::ViewMoveCell { id, cell_id, dir } => {
             let area = view_reference_area(clients).await;
-            {
+            let changed = {
                 let mut st = state.lock().await;
-                st.view_move_cell(id, cell_id, dir, area);
+                st.view_move_cell(id, cell_id, dir, area)
+            };
+            if changed {
+                view_registry_changed_soon(state, panes, clients, config, dormant).await;
             }
-            view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
     }
@@ -15808,6 +15830,40 @@ async fn view_registry_changed(
     save_if_enabled(state, panes, config, dormant).await;
 }
 
+/// [`view_registry_changed`] for a change that comes in bursts: focus clicks,
+/// and a held resize or move key, whose every repeat is a change. The
+/// broadcast is immediate; the save waits [`VIEW_SAVE_DELAY`], and every change
+/// in that time shares it. A graceful stop saves anyway, so a crash in the
+/// window loses only those last steps.
+async fn view_registry_changed_soon(
+    state: &Arc<Mutex<ServerState>>,
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+    config: &Arc<Config>,
+    dormant: &DormantStore,
+) {
+    broadcast_view_list(state, clients, config).await;
+    if VIEW_SAVE_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let (state, panes, config, dormant) = (
+        Arc::clone(state),
+        Arc::clone(panes),
+        Arc::clone(config),
+        Arc::clone(dormant),
+    );
+    tokio::spawn(async move {
+        tokio::time::sleep(VIEW_SAVE_DELAY).await;
+        VIEW_SAVE_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        save_if_enabled(&state, &panes, &config, &dormant).await;
+    });
+}
+
+const VIEW_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether a delayed view save is scheduled. One server runs per process.
+static VIEW_SAVE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A reference area for view geometry (the `find_neighbor` search in
 /// `ViewMoveCell`): the componentwise min terminal size across all connected
 /// clients (fallback 80x24), minus one row for the view's status bar — matching
@@ -18578,9 +18634,11 @@ async fn restore_state(
 }
 
 /// Give this server a `state_id` when the restore brought none, and save it
-/// at once, so that a server stopped before its first structural change keeps
-/// the same id.
-async fn ensure_state_id(server: &RemuxServer) {
+/// at once when `save` is set, so that a server stopped before its first
+/// structural change keeps the same id. `save` is false after a failed load:
+/// the file that failed to parse is left for someone to look at, until the
+/// first change of the run writes over it.
+async fn ensure_state_id(server: &RemuxServer, save: bool) {
     if server.state.lock().await.state_id.is_some() {
         return;
     }
@@ -18593,6 +18651,9 @@ async fn ensure_state_id(server: &RemuxServer) {
     };
     server.state.lock().await.state_id = Some(id);
     log::info!("state id: generated a new one");
+    if !save {
+        return;
+    }
     save_if_enabled(
         &server.state,
         &server.panes,
@@ -18745,7 +18806,9 @@ async fn handle_resurrect_session(
     };
     log_duplicates(&agent_sessions, &winners);
     log::info!("resurrecting dormant session '{name}'");
-    materialize_session(
+    // The session is live from here even when spawning failed part way, so
+    // its cells are woken before the error is returned.
+    let materialized = materialize_session(
         name,
         &cwds,
         &winners,
@@ -18757,7 +18820,7 @@ async fn handle_resurrect_session(
         prev_frames,
         dormant,
     )
-    .await?;
+    .await;
     let woke = {
         let mut st = state.lock().await;
         let resurrected: std::collections::HashSet<PaneId> = st
@@ -18773,7 +18836,7 @@ async fn handle_resurrect_session(
         log::info!("view restore: cells on resurrected session '{name}' are live");
         broadcast_view_list(state, clients, config).await;
     }
-    Ok(())
+    materialized
 }
 
 #[cfg(test)]

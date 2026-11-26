@@ -28,11 +28,30 @@ all_gone         a View of remote cells only, all gone: no View in `ViewList` or
                  `state.json`, and the switcher never listed it. The dial is
                  slowed so the switcher is read before any verdict, in the same
                  screen read that shows the control View's name.
-two_clients      two real clients at once end on one consistent `ViewList`; each
-                 View gets exactly one applied verdict; both are alive.
+two_clients      two real clients judge the same cells at once: their dials are
+                 held at a gate and the LOCAL server is stopped while both
+                 receive their trees, so both send a verdict (client.log) and the
+                 server applies exactly one per View (server.log). Both alive.
 remote_dormant   the remote runs `automatic_restore = false`: the cell becomes
                  `Dormant`, then live after the remote resurrects its session and
                  the client next reads the remote's tree.
+pending_input    keys typed into a View's focused unverified remote cell, after
+                 the client is connected to the remote and before any verdict is
+                 applied (the local server is stopped in that window), never
+                 reach the remote pane.
+skew             the remote runs `$REMUX_OLD_BIN`, a build on another protocol:
+                 the handshake fails, the cells stay `Unverified` (in `ViewList`
+                 and on disk), no verdict is sent, and the cell reads `build
+                 mismatch: mini`. SKIP without `$REMUX_OLD_BIN`.
+dropped          the remote drops the connection right after the handshake, so
+                 its tree never arrives: the client dials once more, and the
+                 cell is kept.
+dropped_twice    it drops on the redial too: the cells are gone.
+hung             the remote completes the handshake and then sends nothing: the
+                 tree is asked for again after `TREE_WAIT`, the connection is
+                 dropped after a second wait, the redial answers, and the cell
+                 is kept.
+hung_twice       the redial hangs too: the cells are gone.
 remote_reset     the real client composes the View over a remote pane, so it
                  records the remote's `state_id` as the cell's origin. The
                  remote's data dir is then wiped and the remote restarted, so
@@ -45,6 +64,7 @@ Run from the repo root:  python3 tests/pty/view_restore_remote.py [case ...]
 import json
 import os
 import shutil
+import signal
 import sys
 import time
 
@@ -70,6 +90,62 @@ TYPED_MARK = "printf 'RMT:%s\\n' beta\n"
 
 fails = []
 
+# The frame proxy behind the `proxy:` shim. It forwards everything from the
+# client to the relay, and from the relay everything up to and including the
+# `Welcome`, so the handshake completes. After that `hang` swallows every
+# frame and `drop` exits at the next one. From dial number `runs` on (counted
+# in a file) it passes everything.
+PROXY = r"""
+import os, struct, subprocess, sys, threading
+mode, count_path, runs = sys.argv[1], sys.argv[2], int(sys.argv[3])
+with open(count_path, "a+") as f:
+    f.seek(0)
+    n = len(f.read().split())
+    f.write("dial\n")
+if n >= runs:
+    mode = "pass"
+relay = subprocess.Popen(sys.argv[4:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def up():
+    while True:
+        b = os.read(0, 65536)
+        if not b:
+            break
+        relay.stdin.write(b)
+        relay.stdin.flush()
+    relay.stdin.close()
+threading.Thread(target=up, daemon=True).start()
+def exact(k):
+    buf = b""
+    while len(buf) < k:
+        c = relay.stdout.read(k - len(buf))
+        if not c:
+            os._exit(0)
+        buf += c
+    return buf
+welcomed = False
+while True:
+    hdr = exact(4)
+    body = exact(struct.unpack(">I", hdr)[0])
+    if mode == "pass" or not welcomed:
+        os.write(1, hdr + body)
+        welcomed = welcomed or b"protocol_version" in body
+    elif mode == "drop":
+        os._exit(0)
+"""
+
+
+def launch(srv, binary):
+    """Start `binary` as the server on `srv`'s dirs, keeping what is there."""
+    import subprocess
+    srv.proc = subprocess.Popen([binary, "server"], env=srv.env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(200):
+        if os.path.exists(srv.sock):
+            time.sleep(0.3)
+            return
+        time.sleep(0.05)
+    raise SystemExit(f"no socket from {binary}")
+
 
 def check(cond, label):
     print(("PASS  " if cond else "FAIL  ") + label)
@@ -82,10 +158,14 @@ def check(cond, label):
 class Pair:
     """A local server L, a fake remote R and the `ssh` shim that reaches R."""
 
-    def __init__(self, case, auto=True, shim="ok", remote_restore=True):
+    def __init__(self, case, auto=True, shim="ok", remote_restore=True, remote_bin=None):
         self.dir = f"{RUN}/{case}"
+        self.relay_bin = remote_bin or BIN
         self.r = Server(f"{self.dir}/r").start(
             config=GENERAL.format(restore="true" if remote_restore else "false"))
+        if remote_bin:
+            self.r.kill()
+            launch(self.r, remote_bin)
         self.l = Server(f"{self.dir}/l").start(
             config=GENERAL.format(restore="true") + REMOTE.format(auto="true" if auto else "false"))
         self.bindir = f"{self.dir}/bin"
@@ -94,23 +174,52 @@ class Pair:
         self.tuis = []
 
     def write_shim(self, kind):
+        """`ok`, `fail` (refuses the dial), `slow` (4s before the dial), `gate`
+        (waits for `release()`), or `proxy:<mode>:<runs>`: the relay behind a
+        frame proxy that forwards the handshake and then `hang`s or `drop`s,
+        for the first `<runs>` dials only."""
         env = self.r.env
         if kind == "fail":
             body = "#!/bin/sh\necho 'ssh: connect to host mini: No route to host' >&2\nexit 255\n"
         else:
+            relay = f"exec {self.relay_bin} relay\n"
+            if kind.startswith("proxy:"):
+                _, mode, runs = kind.split(":")
+                with open(f"{self.bindir}/proxy.py", "w") as f:
+                    f.write(PROXY)
+                relay = (f"exec python3 -I {self.bindir}/proxy.py {mode} "
+                         f"{self.dir}/dials {runs} {self.relay_bin} relay\n")
             body = (
                 "#!/bin/sh\n"
                 + "".join(f"export {k}={env[k]}\n" for k in
                           ("XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_DATA_HOME",
                            "XDG_CONFIG_HOME", "HOME"))
                 + ("sleep 4\n" if kind == "slow" else "")
+                + (f"touch {self.dir}/waiting.$$\n"
+                   f"while [ ! -e {self.dir}/go ]; do sleep 0.1; done\n" if kind == "gate" else "")
                 + f"echo $$ >> {relay_pids()}\n"
-                + f"exec {BIN} relay\n"
+                + relay
             )
         path = f"{self.bindir}/ssh"
         with open(path, "w") as f:
             f.write(body)
         os.chmod(path, 0o755)
+
+    def waiting(self):
+        return len([n for n in os.listdir(self.dir) if n.startswith("waiting.")])
+
+    def release(self):
+        open(f"{self.dir}/go", "w").close()
+
+    def stop_local(self):
+        """SIGSTOP the local server, which this harness started."""
+        self.l.proc.send_signal(signal.SIGSTOP)
+        self.local_stopped = True
+
+    def cont_local(self):
+        if getattr(self, "local_stopped", False):
+            self.l.proc.send_signal(signal.SIGCONT)
+            self.local_stopped = False
 
     def client(self):
         env = {**self.l.env, "PATH": f"{self.bindir}:" + os.environ.get("PATH", ""),
@@ -130,6 +239,7 @@ class Pair:
         return out
 
     def close(self):
+        self.cont_local()
         for t in self.tuis:
             try:
                 t.child.terminate(force=True)
@@ -449,9 +559,13 @@ def all_gone():
         p.close()
 
 
+def r_tree_requests(p):
+    return p.r.log().count("msg=ListSessionTree")
+
+
 def two_clients():
     label = "two_clients"
-    p = Pair(label)
+    p = Pair(label, auto=False, shim="gate")
     try:
         rp = session(p.r, "rbox", splits=1)[0]
         dead, alive = rp
@@ -466,6 +580,14 @@ def two_clients():
         pre_state(p, mixed, label, rp)
         a = p.client()
         b = p.client()
+        check(wait_until(lambda: p.waiting() == 2), f"{label}: both clients' dials are held at the gate")
+        asked = r_tree_requests(p)
+        p.stop_local()
+        p.release()
+        both = wait_until(lambda: (pump_all(p, 0.3), r_tree_requests(p) >= asked + 2)[1], 15.0)
+        check(both, f"{label}: both clients asked the remote for its tree while the local server was stopped")
+        pump_all(p, 2.0)
+        p.cont_local()
         ok, views = wait_resolved(p)
         time.sleep(1.0)
         pump_all(p, 1.0)
@@ -473,15 +595,123 @@ def two_clients():
         check(ok and cells_of(views, mixed) == [("Local", local[0][0], None), (R, alive, None)],
               f"{label}: one consistent result for Mixed ({cells_of(views, mixed)})")
         check(cells_of(views, rem) == [(R, alive, None)], f"{label}: and RemoteOnly ({cells_of(views, rem)})")
-        log = open(f"{p.l.rundir}/state/remux/server.log", errors="replace").read()
+        client_log = open(f"{p.l.rundir}/state/remux/client.log", errors="replace").read()
+        log = p.l.log()
         for vid in (mixed, rem):
-            n = log.count(f"view restore: verdict on view {vid}:")
-            check(n == 1, f"{label}: view {vid} got exactly one applied verdict ({n})")
+            sent = client_log.count(f"view verify: sending a verdict on view {vid}:")
+            applied = log.count(f"view restore: verdict on view {vid}:")
+            check(sent == 2, f"{label}: both clients sent a verdict on view {vid} ({sent})")
+            check(applied == 1, f"{label}: view {vid} got exactly one applied verdict ({applied})")
         check(find(views, ctl) is not None, f"{label}: the control View survived")
         check(a.alive() and b.alive(), f"{label}: both clients are alive")
         no_panic(p, label)
     finally:
         p.close()
+
+
+def pending_input():
+    label = "pending_input"
+    p = Pair(label, auto=False, shim="gate")
+    try:
+        rp = session(p.r, "rbox")[0][0]
+        local = session(p.l, "main")
+        mixed, ctl = make_views(p.l, local, [("Mixed", [("R", rp), ("L", local[0][0])]),
+                                            ("Ctl", [("L", local[0][0])])])
+        p.l.restart()
+        pre_state(p, mixed, label, [rp])
+        t = p.client()
+        check(enter_view(t, "Mixed"), f"{label}: entered the View while its remote cell is unverified")
+        check(screen_has(t, "checking mini"), f"{label}: the focused cell says it is being checked")
+        asked = r_tree_requests(p)
+        p.stop_local()
+        p.release()
+        connected = wait_until(lambda: (t.pump(0.3), r_tree_requests(p) > asked)[1], 15.0)
+        check(connected, f"{label}: the client reached the remote before any verdict applied")
+        t.pump(1.0)
+        t.send("printf 'LEAK:%s\\n' delta\r", 1.5)
+        p.cont_local()
+        ok, views = wait_resolved(p)
+        check(ok and (R, rp, None) in (cells_of(views, mixed) or []),
+              f"{label}: the cell was then verified live ({cells_of(views, mixed)})")
+        check("LEAK:delta" not in pane_text(p.r, rp),
+              f"{label}: the keys typed while it was unverified never reached the remote pane")
+        no_panic(p, label)
+    finally:
+        p.close()
+
+
+def skew():
+    label = "skew"
+    old = os.environ.get("REMUX_OLD_BIN")
+    if not old:
+        print(f"SKIP  {label}: set REMUX_OLD_BIN to a build on another protocol version")
+        return
+    p = Pair(label, auto=False, remote_bin=old)
+    try:
+        rp = session(p.r, "rbox")[0][0]
+        local = session(p.l, "main")
+        mixed, ctl = make_views(p.l, local, [("Mixed", [("L", local[0][0]), ("R", rp)]),
+                                            ("Ctl", [("L", local[0][0])])])
+        p.l.restart()
+        pre_state(p, mixed, label, [rp])
+        t = p.client()
+        failed = wait_until(lambda: (t.pump(0.3), "runs another protocol" in p.logs())[1], 15.0)
+        check(failed, f"{label}: the client saw the protocol mismatch")
+        pump_all(p, 3.0)
+        views = view_list(p.l)
+        check(cells_of(views, mixed) == [("Local", local[0][0], None), (R, rp, "Unverified")],
+              f"{label}: the remote cell is still Unverified ({cells_of(views, mixed)})")
+        check((saved_views(p.l) or {}).get(mixed) == [("Local", local[0][0]), (R, rp)],
+              f"{label}: and still on disk ({saved_views(p.l)})")
+        check("ViewCellsVerified" not in p.l.log(), f"{label}: no verdict reached the server")
+        check(enter_view(t, "Mixed") and screen_has(t, "build mismatch: mini"),
+              f"{label}: the cell reads 'build mismatch: mini'")
+        no_panic(p, label)
+    finally:
+        p.close()
+
+
+def lost(label, mode, runs, keep, secs):
+    p = Pair(label, auto=False, shim=f"proxy:{mode}:{runs}")
+    try:
+        rp = session(p.r, "rbox")[0][0]
+        local = session(p.l, "main")
+        mixed, ctl = make_views(p.l, local, [("Mixed", [("L", local[0][0]), ("R", rp)]),
+                                            ("Ctl", [("L", local[0][0])])])
+        p.l.restart()
+        pre_state(p, mixed, label, [rp])
+        p.client()
+        ok, views = wait_resolved(p, secs=secs)
+        want = [("Local", local[0][0], None)] + ([(R, rp, None)] if keep else [])
+        check(ok and cells_of(views, mixed) == want,
+              f"{label}: the remote cell is {'kept' if keep else 'gone'} ({cells_of(views, mixed)})")
+        logs = p.logs()
+        if mode == "hang":
+            check("never sent its session tree" in logs, f"{label}: the silent connection was dropped")
+        check("was lost before it answered; dialling it again" in logs, f"{label}: the client redialled once")
+        with open(f"{p.dir}/dials") as f:
+            dials = len(f.read().split())
+        check(dials == 2, f"{label}: exactly two dials ({dials})")
+        check(find(views, ctl) is not None, f"{label}: the control View survived")
+        no_panic(p, label)
+    finally:
+        p.close()
+
+
+def dropped():
+    lost("dropped", "drop", 1, keep=True, secs=15.0)
+
+
+def dropped_twice():
+    lost("dropped_twice", "drop", 2, keep=False, secs=15.0)
+
+
+def hung():
+    lost("hung", "hang", 1, keep=True, secs=50.0)
+
+
+def hung_twice():
+    lost("hung_twice", "hang", 2, keep=False, secs=90.0)
 
 
 def remote_dormant():
@@ -661,6 +891,12 @@ CASES = {
     "two_clients": two_clients,
     "remote_dormant": remote_dormant,
     "remote_reset": remote_reset,
+    "pending_input": pending_input,
+    "skew": skew,
+    "dropped": dropped,
+    "dropped_twice": dropped_twice,
+    "hung": hung,
+    "hung_twice": hung_twice,
 }
 
 

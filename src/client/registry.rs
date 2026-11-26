@@ -92,7 +92,53 @@ pub enum Incoming {
     /// error message. Delivered through the same channel as everything else so
     /// the SSH dial never blocks the client's event loop; the loop hands it to
     /// [`ConnectionManager::finish_remote_dial`].
-    RemoteDialed(String, Result<Box<RemuxClient>, String>),
+    RemoteDialed(String, Result<Box<RemuxClient>, DialError>),
+}
+
+/// Why a remote is [`RemoteState::Failed`]. The message is for people; this is
+/// for code that must decide what a failure means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailKind {
+    /// The dial or the transport failed: ssh, the dial timeout, a relay with
+    /// nothing to reach.
+    Unreachable,
+    /// The remote answered the handshake with another protocol version. A
+    /// server is running there, so its panes may well exist.
+    Skew,
+    /// The connection was up in this client run and then closed.
+    Lost,
+}
+
+/// A failed background dial, as [`Incoming::RemoteDialed`] carries it.
+#[derive(Debug)]
+pub struct DialError {
+    pub msg: String,
+    pub kind: FailKind,
+}
+
+impl DialError {
+    fn of(e: &anyhow::Error) -> Self {
+        let skew = e
+            .chain()
+            .any(|c| c.is::<crate::client::terminal::ProtocolSkew>());
+        DialError {
+            msg: format!("{e:#}"),
+            kind: if skew {
+                FailKind::Skew
+            } else {
+                FailKind::Unreachable
+            },
+        }
+    }
+}
+
+impl From<String> for DialError {
+    fn from(msg: String) -> Self {
+        DialError {
+            msg,
+            kind: FailKind::Unreachable,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -119,6 +165,8 @@ struct RemoteEntry {
     /// generation it reads for, so an [`Incoming::Closed`] from a superseded
     /// transport is recognised and ignored instead of tearing down the live one.
     generation: u64,
+    /// Why the entry is `Failed`, while it is.
+    failure: FailKind,
 }
 
 // ---------------------------------------------------------------------------
@@ -208,6 +256,7 @@ impl ConnectionManager {
                 _child: None,
                 from_config: false,
                 generation: 1,
+                failure: FailKind::Unreachable,
             },
         );
         let (reader, writer, child) = client.into_split();
@@ -235,6 +284,7 @@ impl ConnectionManager {
                         _child: None,
                         from_config: true,
                         generation: 0,
+                        failure: FailKind::Unreachable,
                     },
                 )
             })
@@ -312,6 +362,7 @@ impl ConnectionManager {
             _child: None,
             from_config: false,
             generation: 0,
+            failure: FailKind::Unreachable,
         });
     }
 
@@ -353,6 +404,7 @@ impl ConnectionManager {
                             _child: None,
                             from_config: true,
                             generation: 0,
+                            failure: FailKind::Unreachable,
                         },
                     );
                 }
@@ -412,9 +464,10 @@ impl ConnectionManager {
                 Ok(())
             }
             Err(e) => {
-                let msg = remote_error(&format!("{e:#}"));
+                let failure = DialError::of(&e);
+                let msg = remote_error(&failure.msg);
                 log::warn!("registry: remote '{name}' failed: {msg}");
-                self.fail_remote(name, msg.clone());
+                self.fail_remote_as(name, msg, failure.kind);
                 Err(e)
             }
         }
@@ -486,7 +539,7 @@ impl ConnectionManager {
                     }
                     Ok(Box::new(client))
                 }
-                Err(e) => Err(format!("{e:#}")),
+                Err(e) => Err(DialError::of(&e)),
             };
             let _ = tx.send(Incoming::RemoteDialed(name, result));
         });
@@ -503,7 +556,7 @@ impl ConnectionManager {
     pub fn finish_remote_dial(
         &mut self,
         name: &str,
-        result: Result<Box<RemuxClient>, String>,
+        result: Result<Box<RemuxClient>, DialError>,
     ) -> bool {
         if self.remote_state(name) == RemoteState::Connected {
             log::debug!("registry: dropping late dial for already-connected '{name}'");
@@ -521,10 +574,10 @@ impl ConnectionManager {
                 self.install_remote(name, *client);
                 true
             }
-            Err(msg) => {
-                let msg = remote_error(&msg);
+            Err(e) => {
+                let msg = remote_error(&e.msg);
                 log::warn!("registry: background connect to remote '{name}' failed: {msg}");
-                self.fail_remote(name, msg);
+                self.fail_remote_as(name, msg, e.kind);
                 false
             }
         }
@@ -606,11 +659,53 @@ impl ConnectionManager {
     /// Mark a remote `Failed` and tear down its transport (writer + child) so
     /// `kill_on_drop` fires on the ssh process.
     pub fn fail_remote(&mut self, name: &str, msg: String) {
+        self.fail_remote_as(name, msg, FailKind::Unreachable);
+    }
+
+    /// [`Self::fail_remote`] with the reason recorded. The generation moves on,
+    /// so the `Closed` that the killed transport's reader reports afterwards is
+    /// read as superseded: handled, it would fail the remote a second time,
+    /// over a redial already in flight.
+    pub fn fail_remote_as(&mut self, name: &str, msg: String, kind: FailKind) {
         self.drop_writer(&ConnId::Remote(name.to_string()));
         if let Some(entry) = self.remotes.get_mut(name) {
             entry.state = RemoteState::Failed(msg);
+            entry.failure = kind;
             entry._child = None;
+            entry.generation += 1;
         }
+    }
+
+    /// Why `name` is `Failed`, or `None` when it is not.
+    pub fn failure(&self, name: &str) -> Option<FailKind> {
+        self.remotes
+            .get(name)
+            .filter(|e| matches!(e.state, RemoteState::Failed(_)))
+            .map(|e| e.failure)
+    }
+
+    /// Dial a `Failed` remote again in the background. Returns whether a dial
+    /// started.
+    pub fn begin_redial_remote(&mut self, name: &str) -> bool {
+        if self.failure(name).is_none() {
+            return false;
+        }
+        self.set_state(name, RemoteState::NotConnected);
+        self.begin_connect_remote(name)
+    }
+
+    /// Give up on a connected remote that stopped answering: its writes are
+    /// dropped from now on and its drop is reported as an [`Incoming::Closed`],
+    /// the same path a failed write takes, so the ordinary drop handling runs.
+    pub fn abandon_remote(&mut self, name: &str) {
+        let id = ConnId::Remote(name.to_string());
+        if !self.writers.contains_key(&id) || self.broken.contains(&id) {
+            return;
+        }
+        log::warn!("registry: remote '{name}' stopped answering; dropping it");
+        self.broken.insert(id.clone());
+        let generation = self.current_generation(&id);
+        let _ = self.tx.send(Incoming::Closed(id, generation));
     }
 
     // -----------------------------------------------------------------------
@@ -1349,8 +1444,53 @@ mod tests {
         // The late dial's FAILURE must not overwrite the user's choice with
         // `Failed` either -- the state is the record of what they asked for, and
         // an error about a connection they cancelled is noise.
-        assert!(!mgr.finish_remote_dial("alpha", Err("connection timed out".to_string())));
+        assert!(!mgr.finish_remote_dial("alpha", Err("connection timed out".to_string().into())));
         assert_eq!(mgr.remote_state("alpha"), RemoteState::Disconnected);
+    }
+
+    #[test]
+    fn a_failure_keeps_its_kind_and_supersedes_its_transport() {
+        let mut mgr = ConnectionManager::empty(&sample_remotes(), ConnId::Local);
+        let alpha = ConnId::Remote("alpha".into());
+        mgr.set_state("alpha", RemoteState::Connected);
+        let before = mgr.current_generation(&alpha);
+        mgr.fail_remote_as("alpha", "connection lost".into(), FailKind::Lost);
+        assert_eq!(mgr.failure("alpha"), Some(FailKind::Lost));
+        assert!(!mgr.is_current_generation(&alpha, before));
+        mgr.set_state("alpha", RemoteState::Connecting);
+        assert_eq!(mgr.failure("alpha"), None);
+        assert!(!mgr.finish_remote_dial(
+            "alpha",
+            Err(DialError {
+                msg: "incompatible remux".into(),
+                kind: FailKind::Skew
+            })
+        ));
+        assert_eq!(mgr.failure("alpha"), Some(FailKind::Skew));
+    }
+
+    #[test]
+    fn a_handshake_skew_is_told_apart_from_an_unreachable_remote() {
+        let skew: anyhow::Error = crate::client::terminal::ProtocolSkew {
+            remote: 1,
+            remote_version: "x".into(),
+        }
+        .into();
+        let wrapped = skew.context("handshake with remote server via ssh");
+        assert_eq!(DialError::of(&wrapped).kind, FailKind::Skew);
+        let other = anyhow::anyhow!("connection timed out");
+        assert_eq!(DialError::of(&other).kind, FailKind::Unreachable);
+    }
+
+    #[tokio::test]
+    async fn only_a_failed_remote_is_redialled() {
+        let mut mgr = ConnectionManager::empty(&sample_remotes(), ConnId::Local);
+        mgr.set_state("alpha", RemoteState::Connected);
+        assert!(!mgr.begin_redial_remote("alpha"));
+        mgr.fail_remote_as("alpha", "connection lost".into(), FailKind::Lost);
+        assert!(mgr.begin_redial_remote("alpha"));
+        assert_eq!(mgr.remote_state("alpha"), RemoteState::Connecting);
+        assert!(!mgr.begin_redial_remote("ghost"));
     }
 
     #[test]
@@ -1358,7 +1498,7 @@ mod tests {
         let mut mgr = ConnectionManager::empty(&sample_remotes(), ConnId::Local);
         mgr.set_state("alpha", RemoteState::Connecting);
         let far = format!("remote remux x\n\u{1b}[31m{}", "z".repeat(1000));
-        assert!(!mgr.finish_remote_dial("alpha", Err(far)));
+        assert!(!mgr.finish_remote_dial("alpha", Err(far.into())));
         let RemoteState::Failed(msg) = mgr.remote_state("alpha") else {
             panic!("a failed dial is Failed");
         };

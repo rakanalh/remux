@@ -28,6 +28,14 @@ state_id         a server's `SessionTree.state_id` is 32 hex characters, is on d
                  before any structural change, is the same after a restart, and
                  is new after `state.json` is deleted, or on every start with
                  `save_sessions = false`.
+quiet            a request that changes nothing (an unknown View or cell, focus
+                 on the focused cell, an empty add)
+                 reaches a second client as no `ViewList` and leaves `state.json`
+                 untouched; a real change still broadcasts.
+burst_saved      a burst of `ViewResizeCell`, as a held key sends, broadcasts
+                 each step and is on disk within a second of the last one.
+bad_file_kept    a `state.json` that does not parse is still byte for byte the same
+                 after the server started on it and generated its `state_id`.
 
 The `verdict_*` cases share one rig and run in the order listed, with `automatic_restore = false` so that
 the View's Local cell is itself pending (`Dormant`) and only the Local check
@@ -422,6 +430,96 @@ def state_id():
         srv.kill()
 
 
+def mtime(srv):
+    try:
+        return os.stat(f"{srv.rundir}/data/remux/state.json").st_mtime_ns
+    except OSError:
+        return None
+
+
+def quiet():
+    srv = server("quiet")
+    try:
+        a, _ = connect(srv)
+        b, _ = connect(srv)
+        panes = session_panes(a)
+        vid = make_view(a, "Q", [["Local", p] for p in panes])
+        _, views = connect(srv)
+        cells = [x["id"] for x in find(views, vid)["cells"]]
+        time.sleep(1.0)
+        b.drain(0.3)
+        before = mtime(srv)
+        for msg in ({"ViewDelete": {"id": vid + 9}},
+                    {"ViewRename": {"id": vid + 9, "name": "x"}},
+                    {"ViewAddCells": {"id": vid + 9, "cells": [["Local", panes[0]]]}},
+                    {"ViewAddCells": {"id": vid, "cells": []}},
+                    {"ViewRemoveCell": {"id": vid, "cell_id": 999}},
+                    {"ViewSetFocus": {"id": vid, "cell_id": cells[0]}},
+                    {"ViewSetFocus": {"id": vid + 9, "cell_id": cells[0]}},
+                    {"ViewCycleLayout": {"id": vid + 9}},
+                    {"ViewSetMaster": {"id": vid + 9}},
+                    {"ViewResizeCell": {"id": vid + 9, "cell_id": cells[0], "dir": "Left", "amount": 5}},
+                    {"ViewMoveCell": {"id": vid + 9, "cell_id": cells[0], "dir": "Left"}}):
+            a.send(msg)
+            got = view_lists(b.drain(0.4))
+            check(got == [], f"quiet: {next(iter(msg))} that changes nothing broadcasts nothing ({len(got)})")
+        time.sleep(1.0)
+        check(mtime(srv) == before, "quiet: and state.json was not written")
+        a.send({"ViewSetFocus": {"id": vid, "cell_id": cells[1]}})
+        check(len(view_lists(b.drain(0.6))) == 1, "quiet: a real focus change still broadcasts")
+        no_panic(srv, "quiet")
+    finally:
+        srv.kill()
+
+
+def burst_saved():
+    srv = server("burst")
+    try:
+        a, _ = connect(srv)
+        b, _ = connect(srv)
+        panes = session_panes(a, splits=1)
+        vid = make_view(a, "B", [["Local", p] for p in panes])
+        _, views = connect(srv)
+        cell = find(views, vid)["cells"][0]["id"]
+        b.drain(0.3)
+        for _ in range(8):
+            a.send({"ViewResizeCell": {"id": vid, "cell_id": cell, "dir": "Right", "amount": 2}})
+            time.sleep(0.05)
+        got = view_lists(b.drain(0.6))
+        check(len(got) == 8, f"burst_saved: every step broadcasts ({len(got)})")
+        want = find(got[-1], vid)["custom_tree"] if got else None
+
+        def saved_tree():
+            st = state_json(srv) or {}
+            v = next((v for v in st.get("state", {}).get("views", []) if v["id"] == vid), None)
+            return v and v["custom_tree"]
+        check(want is not None and poll(lambda: saved_tree() == want, 1.5),
+              "burst_saved: the last step is on disk within a second or so")
+        no_panic(srv, "burst_saved")
+    finally:
+        srv.kill()
+
+
+def bad_file_kept():
+    srv = server("badfile")
+    try:
+        srv.stop()
+        path = f"{srv.rundir}/data/remux/state.json"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        garbage = b'{"state": {"sessions": [not json'
+        with open(path, "wb") as f:
+            f.write(garbage)
+        srv.start_again()
+        check(tree_state_id(srv) is not None, "bad_file_kept: the server started with a state_id")
+        check("failed to load persisted state" in srv.log(), "bad_file_kept: and logged the failed load")
+        time.sleep(1.0)
+        with open(path, "rb") as f:
+            check(f.read() == garbage, "bad_file_kept: the unparseable file is untouched")
+        no_panic(srv, "bad_file_kept")
+    finally:
+        srv.kill()
+
+
 class VerdictRig:
     """One restarted server holding View `mixed` (one Local cell, four Remote
     cells on `mini` panes 7, 8, 9, 10) and View `remote` (two Remote cells)."""
@@ -551,6 +649,9 @@ CASES = {
     "saved_empty": saved_empty,
     "dormant": dormant,
     "state_id": state_id,
+    "quiet": quiet,
+    "burst_saved": burst_saved,
+    "bad_file_kept": bad_file_kept,
     "verdict_pending": verdict_pending,
     "verdict_apply": verdict_apply,
     "verdict_noop": verdict_noop,

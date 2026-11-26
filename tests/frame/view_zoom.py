@@ -122,7 +122,11 @@ def run(mode):
         cells = [c["id"] for c in view["cells"]]
         assert view["focused"] == 0, view
         r.toggle("float")
-        assert zoom_of(r.focus(cells[0])) == "float", "focusing the focused cell released"
+        # Focusing the focused cell changes nothing, so it broadcasts nothing;
+        # a same-name rename then reads the View back.
+        r.silent({"ViewSetFocus": {"id": vid, "cell_id": cells[0]}})
+        assert zoom_of(r.act({"ViewRename": {"id": vid, "name": "V1"}})) == "float", \
+            "focusing the focused cell released"
         view = r.focus(cells[1])
         assert zoom_of(view) is None and view["focused"] == 1, view
         r.toggle("fullscreen")
