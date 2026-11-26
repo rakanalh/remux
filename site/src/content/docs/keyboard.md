@@ -48,6 +48,7 @@ These work directly in Normal mode, with no prefix. On a Mac they use the Option
 | Toggle the popup terminal | `Alt-p` |
 | Cycle the layout | `Alt-Space` |
 | Make the focused pane the master (Master layout) | `Alt-m` |
+| Mirror mode: type into every pane of the tab, or every cell of the View | `Alt-i` |
 
 ### Cmd shortcuts (macOS)
 
@@ -79,6 +80,7 @@ Keys below follow `Ctrl-a`. For the action name behind each key, which is what y
 | Toggle border style (Zellij / tmux) | `g` |
 | Command palette | `:` |
 | Redraw the screen, after the terminal cleared it | `r` |
+| Mirror mode on / off | `m` |
 | Send a literal `Ctrl-a` | `a` |
 
 ### Panes: `p`
@@ -161,6 +163,17 @@ See [Views](/remux/views/).
 | Cycle focus through the visible panels, then back to the panes | `b b` |
 
 `Alt-h/j/k/l` move into and out of a sidebar the same way they move between panes, and focusing a collapsed sidebar expands it. See [Sidebars](/remux/sidebars/).
+
+## Mirror mode
+
+`Alt-i` or `Ctrl-a m` turns mirror mode on: what you type or paste in Normal mode reaches **every pane of the current tab**, or every cell of the View on screen, cells on remotes included. The status bar reads `[MIRROR N]` in red, N being the number of panes your keys reach; it follows panes and cells as they are added or closed. `Esc` or the same key turns it off.
+
+- **What is mirrored:** keys and pastes in Normal mode, and the send-prefix key (`Ctrl-a a`) and any other `SendKey` binding (on a tab, one inside a sticky group too). Remux's own bindings (`Ctrl-a …`, the `Alt` shortcuts) still act as commands and reach no pane.
+- **What is not:** a paste in Visual mode, in the palette, into a rename prompt or in a switcher goes to the focused pane only, as with mirror off. Mouse clicks and scrolling reach the pane you act on only, and `Cmd-l` clears only the focused pane.
+- **Who receives:** every pane of the tab, including panes hidden by zoom or Monocle, and a pane added while it is on (`Ctrl-a p v` or `remux split`) receives the keys typed after. Two View cells showing one pane give that pane each key once. A View cell whose pane another terminal is showing full size still receives.
+- **Pastes** are wrapped in bracketed-paste markers separately for each pane, by that pane's own server, only for a pane whose program asked for them. Before wrapping, any bracketed-paste markers inside the pasted text itself (`ESC[200~`, `ESC[201~` and their 8-bit forms) are removed, so a pasted end marker cannot end the paste early; this applies to every wrapped paste, mirrored or not. A paste to a pane that did not ask for bracketed paste is sent as it is.
+- **What ends it:** switching tab, View or session (including another terminal switching your session's tab), the pane's tab or session going away, opening the popup, or the connection to the tab's server dropping (in a View, a cell on a dropped remote just stops receiving). Moving focus, splitting, renaming, changing the layout or zooming does not, and neither does a sidebar or agents jump to another pane of the same tab. Turning it on with the popup open is refused.
+- **Keys are encoded for the focused pane:** arrow and Home/End keys use the focused pane's cursor-key mode, so a receiving program in the other mode can read them differently. Text and Enter are unaffected.
 
 ## Visual mode
 

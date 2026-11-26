@@ -241,7 +241,66 @@ pub enum ConnDescriptor {
 /// server cannot decode it and drops the connection. The fields added with it
 /// ([`CellInfo`]'s `pending`, and the others the restore needs) are all
 /// `#[serde(default)]`.
-pub const PROTOCOL_VERSION: u32 = 27;
+///
+/// 27 -> 28: mirror mode. Adds [`ClientMessage::SetMirror`],
+/// [`ClientMessage::Paste`], [`ClientMessage::PasteToPane`] and
+/// [`ServerMessage::MirrorState`]. Under a mirror pin a plain
+/// [`ClientMessage::Input`] reaches every pane of the pinned tab, and a 27
+/// server has no pin: it would deliver the input to one pane while the user
+/// believes every pane received it. The bump makes the new client refuse that
+/// server at the handshake.
+pub const PROTOCOL_VERSION: u32 = 28;
+
+/// `text` as a paste to a pane whose bracketed-paste (2004) flag is `wrap`.
+///
+/// For a pane that asked for the markers, both markers are first removed from
+/// the text itself. A paste carrying `ESC[201~` would otherwise end the paste
+/// early in the receiving program, which then reads the rest as typed input,
+/// Enter included; under mirror mode that reaches every pane at once. The
+/// removal repeats until none is left, because removing one marker can join
+/// the bytes around it into another. A pane that did not ask gets the text as
+/// it is, because it reads every byte as typed input anyway.
+///
+/// Linear in the length of `text`: the server runs this for every receiving
+/// pane under its `panes` lock, so a pasted run of markers must not cost more
+/// than the paste itself.
+pub fn bracketed_paste(text: &[u8], wrap: bool) -> Vec<u8> {
+    const OPEN: &[u8] = b"\x1b[200~";
+    const CLOSE: &[u8] = b"\x1b[201~";
+    // The 7-bit markers, the 8-bit C1 CSI forms a terminal may honour too,
+    // and those C1 forms as UTF-8, which is how a pasted string carries them.
+    // A UTF-8 form ends with its 8-bit form, so it is tried first, or one
+    // stray byte of it would be left behind.
+    const MARKERS: [&[u8]; 6] = [
+        OPEN,
+        CLOSE,
+        b"\xc2\x9b200~",
+        b"\xc2\x9b201~",
+        b"\x9b200~",
+        b"\x9b201~",
+    ];
+    if !wrap {
+        return text.to_vec();
+    }
+    let mut out = Vec::with_capacity(text.len() + OPEN.len() + CLOSE.len());
+    out.extend_from_slice(OPEN);
+    for &byte in text {
+        out.push(byte);
+        // A match must lie wholly after the leading OPEN, so it can never eat
+        // it. One truncation per byte suffices: what precedes a marker was
+        // not a marker's end when it was pushed.
+        if byte == b'~' {
+            if let Some(m) = MARKERS
+                .iter()
+                .find(|m| out.len() >= OPEN.len() + m.len() && out.ends_with(m))
+            {
+                out.truncate(out.len() - m.len());
+            }
+        }
+    }
+    out.extend_from_slice(CLOSE);
+    out
+}
 
 /// Full build version string ("0.1.0+<githash>") used in Hello/Welcome so
 /// version skew between rebuilt binaries is detectable. Falls back to
@@ -598,6 +657,34 @@ pub enum ClientMessage {
     /// [`RemuxCommand::PaneClearScrollback`] for a pane named by identity,
     /// which is how a View cell clears the pane it aliases.
     ClearPaneScrollback { pane_id: PaneId },
+    /// Pin (`on`) or unpin mirror mode for this client. While the pin names
+    /// the active tab of the client's session and that tab shows no popup,
+    /// every [`ClientMessage::Input`] from this client goes to every pane of
+    /// that tab. The server answers every request with
+    /// [`ServerMessage::MirrorState`] carrying the same `seq`, which is a
+    /// per-connection counter the client increments on each request.
+    ///
+    /// `expect_tab` is the active tab the client believes it is arming, from
+    /// its latest session tree. The server refuses an arm whose tab is no
+    /// longer the active one, so a tab switch the client has not seen yet
+    /// cannot pin a tab the user never looked at. `None` arms whatever tab is
+    /// active.
+    SetMirror {
+        on: bool,
+        seq: u64,
+        #[serde(default)]
+        expect_tab: Option<u64>,
+    },
+    /// Pasted text, UNWRAPPED. Sent instead of [`ClientMessage::Input`] while
+    /// mirror mode is armed on a tab, because bracketed paste is per pane: the
+    /// server wraps it in the 2004 markers separately for each receiver that
+    /// asked for them. With no live pin it goes to the input target alone,
+    /// wrapped for that pane.
+    Paste { data: Vec<u8> },
+    /// [`ClientMessage::Paste`] for one pane named by identity, which is how a
+    /// mirrored View pastes into each cell's pane. The server that owns the
+    /// pane wraps it by that pane's live 2004 flag, as it does for `Paste`.
+    PasteToPane { pane_id: PaneId, data: Vec<u8> },
     /// List the contents of `path` **on this server's filesystem**.
     ///
     /// The `files` sidebar panel's one question. It goes over the wire rather
@@ -1520,6 +1607,11 @@ pub enum ServerMessage {
         #[serde(default)]
         views: Vec<ViewInfo>,
     },
+    /// Whether this client's mirror pin is set. Answers every
+    /// [`ClientMessage::SetMirror`] with that request's `seq`, and is also
+    /// pushed unasked when the server ends a pin itself, stamped with the
+    /// `seq` of the last `SetMirror` it handled from this client.
+    MirrorState { on: bool, seq: u64 },
 }
 
 // ---------------------------------------------------------------------------
@@ -2036,6 +2128,7 @@ impl ServerMessage {
             ServerMessage::ViewList { .. } => "ViewList",
             ServerMessage::ContextMenu { .. } => "ContextMenu",
             ServerMessage::LayoutList { .. } => "LayoutList",
+            ServerMessage::MirrorState { .. } => "MirrorState",
         }
     }
 
@@ -2060,6 +2153,7 @@ impl ServerMessage {
             | ServerMessage::AgentList { .. }
             | ServerMessage::PaneContent { .. }
             | ServerMessage::ViewList { .. }
+            | ServerMessage::MirrorState { .. }
             | ServerMessage::MsgInbound { .. } => true,
             ServerMessage::SessionList { .. }
             | ServerMessage::Error { .. }
@@ -2951,6 +3045,10 @@ pub enum ClientAction {
     /// terminal can clear its screen without telling the client (Cmd+K on
     /// macOS), and the diff renderer then repaints only the cells that change.
     Redraw,
+    /// Turn mirror mode on or off: typed and pasted input goes to every pane
+    /// of the current tab. A client action because only the client knows the
+    /// scope to arm.
+    MirrorToggle,
 }
 
 /// What an action string resolves to: either a command the server executes or
@@ -3147,6 +3245,7 @@ pub fn action_specs() -> &'static [ActionSpec] {
             ActionSpec::client("SidebarCycle", ClientAction::SidebarCycle)
                 .label("cycle sidebar focus"),
             ActionSpec::client("Redraw", ClientAction::Redraw).label("redraw screen"),
+            ActionSpec::client("MirrorToggle", ClientAction::MirrorToggle).label("mirror input"),
         ]
     })
 }
@@ -4859,11 +4958,129 @@ mod tests {
 
     /// A peer on 23 drops the `mode` of a `ViewToggleZoom` without an error,
     /// a peer on 24 cannot decode `TabMoveToSession`, a peer on 25 cannot
-    /// decode the pane clears, and a peer on 26 cannot decode
-    /// `ViewCellsVerified`, so the handshake has to refuse each pairing.
+    /// decode the pane clears, a peer on 26 cannot decode
+    /// `ViewCellsVerified`, and a peer on 27 has no mirror pin, so it would
+    /// deliver mirrored `Input` to one pane. The handshake has to refuse each
+    /// pairing.
     #[test]
-    fn protocol_version_is_27_for_view_restore() {
-        assert_eq!(PROTOCOL_VERSION, 27);
+    fn protocol_version_is_28_for_mirror() {
+        assert_eq!(PROTOCOL_VERSION, 28);
+    }
+
+    #[test]
+    fn bracketed_paste_wraps_and_strips_the_markers_from_the_text() {
+        assert_eq!(
+            bracketed_paste(b"a\x1b[201~b\x1b[200~c", true),
+            b"\x1b[200~abc\x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn bracketed_paste_strips_a_marker_that_stripping_reassembles() {
+        assert_eq!(
+            bracketed_paste(b"x\x1b[20\x1b[201~1~y", true),
+            b"\x1b[200~xy\x1b[201~".to_vec()
+        );
+    }
+
+    #[test]
+    fn bracketed_paste_strips_a_large_adversarial_paste_in_linear_time() {
+        let mut text = Vec::new();
+        for _ in 0..(1 << 20) / 12 {
+            text.extend_from_slice(b"\x1b[200~\x1b[201~");
+        }
+        text.extend_from_slice(b"ok");
+        let start = std::time::Instant::now();
+        let out = bracketed_paste(&text, true);
+        let took = start.elapsed();
+        assert_eq!(out, b"\x1b[200~ok\x1b[201~".to_vec());
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+    }
+
+    #[test]
+    fn bracketed_paste_strips_a_large_reassembling_paste_in_linear_time() {
+        // Each unit hides one marker inside another: removing the inner one
+        // reassembles the outer.
+        let mut text = Vec::new();
+        for _ in 0..(1 << 20) / 14 {
+            text.extend_from_slice(b"\x1b[20\x1b[201~1~");
+        }
+        text.extend_from_slice(b"ok");
+        let start = std::time::Instant::now();
+        let out = bracketed_paste(&text, true);
+        let took = start.elapsed();
+        let body = &out[6..out.len() - 6];
+        assert_eq!(body, b"ok");
+        assert!(
+            !body
+                .windows(6)
+                .any(|w| w == b"\x1b[200~" || w == b"\x1b[201~"),
+            "a marker survived"
+        );
+        // Generous, so a loaded parallel debug run cannot flake it; the
+        // quadratic strip it guards against took over a minute here.
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+    }
+
+    #[test]
+    fn bracketed_paste_leaves_an_unwrapped_paste_as_it_is() {
+        assert_eq!(
+            bracketed_paste(b"a\x1b[201~b", false),
+            b"a\x1b[201~b".to_vec()
+        );
+    }
+
+    #[test]
+    fn bracketed_paste_strips_the_c1_markers_too() {
+        assert_eq!(
+            bracketed_paste(b"a\x9b201~b\xc2\x9b200~c\x9b200~d", true),
+            b"\x1b[200~abcd\x1b[201~".to_vec()
+        );
+        assert_eq!(
+            bracketed_paste(b"a\x9b201~b", false),
+            b"a\x9b201~b".to_vec()
+        );
+    }
+
+    #[test]
+    fn set_mirror_round_trips_with_its_seq_and_tab() {
+        let msg = decode_client(&ClientMessage::SetMirror {
+            on: true,
+            seq: 7,
+            expect_tab: Some(3),
+        });
+        assert!(matches!(
+            msg,
+            ClientMessage::SetMirror {
+                on: true,
+                seq: 7,
+                expect_tab: Some(3)
+            }
+        ));
+        let wire: ClientMessage =
+            serde_json::from_str(r#"{"SetMirror":{"on":false,"seq":3}}"#).unwrap();
+        assert!(matches!(
+            wire,
+            ClientMessage::SetMirror {
+                on: false,
+                seq: 3,
+                expect_tab: None
+            }
+        ));
+    }
+
+    #[test]
+    fn mirror_state_round_trips_with_its_seq() {
+        let msg = ServerMessage::MirrorState { on: false, seq: 9 };
+        let encoded = encode_message(&msg).unwrap();
+        let len = decode_message_length(encoded[..4].try_into().unwrap());
+        let decoded: ServerMessage = serde_json::from_slice(&encoded[4..4 + len]).unwrap();
+        assert!(matches!(
+            decoded,
+            ServerMessage::MirrorState { on: false, seq: 9 }
+        ));
+        assert_eq!(decoded.variant_name(), "MirrorState");
+        assert!(decoded.is_push());
     }
 
     #[test]

@@ -374,6 +374,41 @@ def run_agent_session(srv):
         time.sleep(0.2)
 
 
+MIRROR_TYPED_SECRET = "tr0ub4dor-MIRRORED-KEYS"
+MIRROR_PASTE_SECRET = "s3cret-token-MIRRORED-PASTE"
+PANE_PASTE_SECRET = "pa55word-PASTE-TO-PANE"
+
+
+def run_mirror(srv):
+    """13. Mirror mode: a secret sent as mirrored `Input`, and one sent as
+    `Paste`, to a session of 3 panes. Its own session, so the keys land in
+    shells nothing else reads."""
+    c = Client(srv.sock)
+    c.hello()
+    c.send({"CreateSession": {"name": "mir", "folder": None}})
+    c.send({"Attach": {"session_name": "mir"}})
+    c.send({"Resize": {"cols": 100, "rows": 30}})
+    c.drain(0.6)
+    c.send({"Command": "PaneSplitVertical"})
+    c.send({"Command": "PaneSplitVertical"})
+    c.drain(1.0)
+    c.send({"SetMirror": {"on": True, "seq": 1}})
+    c.drain(0.4)
+    c.send({"Input": {"data": list(MIRROR_TYPED_SECRET.encode())}})
+    c.send({"Paste": {"data": list(MIRROR_PASTE_SECRET.encode())}})
+    c.drain(0.6)
+    c.send("ListSessionTree")
+    pane = None
+    for m in c.drain(0.8):
+        if name_of(m) == "SessionTree":
+            pane = m["SessionTree"]["unfiled"][0]["tabs"][0]["panes"][0]["id"]
+    c.send({"PasteToPane": {"pane_id": pane, "data": list(PANE_PASTE_SECRET.encode())}})
+    c.drain(0.6)
+    c.send({"SetMirror": {"on": False, "seq": 2}})
+    c.drain(0.4)
+    c.close()
+
+
 def leak_forms(secret):
     """Every form a body has leaked into a log in: as text, as hex, and as
     the Debug print of a byte list (`[99, 111, 114, ...]`, how InputToPane
@@ -532,6 +567,7 @@ def main():
             run_cli_submit(srv, result)
             run_hook(srv, result)
             run_agent_session(srv)
+            run_mirror(srv)
         except Exception as e:  # noqa: BLE001 -- the log is the point; reach it
             check(False, f"the run completed without an exception ({e!r})")
     finally:
@@ -722,6 +758,23 @@ def main():
         check(summary in client_log, f"12 client.log names the {agent} report by kind and byte count")
         leaked = [form for form in leak_forms(secret) if form in log or form in client_log]
         check(not leaked, f"12 the {agent} session {kind} is in neither log (found {leaked})")
+
+    # 13. Mirror mode: the absence half for each form, then the presence half,
+    #     because a server that logged nothing passes the first.
+    for label, secret in (("mirrored Input", MIRROR_TYPED_SECRET),
+                          ("Paste", MIRROR_PASTE_SECRET),
+                          ("PasteToPane", PANE_PASTE_SECRET)):
+        leaked = [form for form in leak_forms(secret) if form in log]
+        check(not leaked, f"13 a secret sent as {label} is not in server.log (found {leaked})")
+    check(f"msg=Paste({len(MIRROR_PASTE_SECRET)} bytes)" in log,
+          "13 the Paste IS logged, by name and byte count")
+    check(f"bytes)" in log and f"msg=PasteToPane(pane_id=" in log
+          and f", {len(PANE_PASTE_SECRET)} bytes)" in log,
+          "13 the PasteToPane IS logged, by name, pane and byte count")
+    check(f"input {len(MIRROR_TYPED_SECRET)} bytes -> 3 panes of tab" in log,
+          "13 the mirrored Input IS logged as one fan-out line with its byte count")
+    check(f"paste {len(MIRROR_PASTE_SECRET)} bytes -> 3 panes of tab" in log,
+          "13 the Paste IS logged as one fan-out line with its byte count")
 
     # 5. ListDirectory: logged on CHANGE, not on every 2s poll.
     lists = [ln for ln in log.splitlines() if "msg=ListDirectory" in ln]

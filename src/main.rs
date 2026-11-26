@@ -29,6 +29,10 @@ use crate::client::input::{
     AgentSwitchOverlay, FolderSelectOverlay, InputAction, InputHandler, LayoutTarget, Mode,
     RenameTarget, SessionSwitchOverlay, SidebarIntent, TabPickerOverlay, TabPickerTree,
 };
+use crate::client::mirror::{
+    apply_mirror_state, mirror_scope_valid, mirrors_view, view_mirror_targets, MirrorScope,
+    MirrorSeqs,
+};
 use crate::client::popup::{HeldLayer, PopupBox, PopupState};
 use crate::client::registry::{ConnId, ConnectionManager, Incoming, RemoteState};
 use crate::client::renderer::Renderer;
@@ -3267,7 +3271,14 @@ fn paint_view(
     };
     // Draw the client-side status bar on the reserved bottom row, mirroring the
     // normal (server) bar's left/right layout with the same theme colors.
+    // A View's bar is drawn here rather than by a server, so the mirror label
+    // follows the client's flag, which for a View is the whole of the state.
+    let mirror_label;
     let mode = match input.mode {
+        Mode::Normal if input.mirror => {
+            mirror_label = format!("MIRROR {}", view_mirror_targets(view).len());
+            mirror_label.as_str()
+        }
         Mode::Normal => "NORMAL",
         Mode::Command => "COMMAND",
         Mode::Visual => "VISUAL",
@@ -4096,6 +4107,133 @@ async fn enter_view(
     Ok(())
 }
 
+/// Arm mirror mode over `scope`. For a tab the server holds the pin, so the
+/// request goes to the scope's connection; the flag is set as it is sent,
+/// because the server handles this client's messages in order and the next
+/// `Input` is therefore mirrored without waiting for the answer. A failed send
+/// leaves mirror mode off rather than ending the client. A View scope is held
+/// by this client alone, so arming it sends nothing.
+async fn arm_mirror(
+    scope: MirrorScope,
+    expect_tab: Option<u64>,
+    input: &mut InputHandler,
+    mirror_scope: &mut Option<MirrorScope>,
+    seqs: &mut MirrorSeqs,
+    mgr: &mut ConnectionManager,
+) {
+    if let MirrorScope::Tab { conn } = &scope {
+        let seq = seqs.next(conn);
+        if let Err(e) = mgr
+            .send(
+                conn,
+                ClientMessage::SetMirror {
+                    on: true,
+                    seq,
+                    expect_tab,
+                },
+            )
+            .await
+        {
+            log::warn!("mirror: could not arm {scope:?}: {e}");
+            return;
+        }
+        log::info!("mirror: armed {scope:?} seq={seq}");
+    } else {
+        log::info!("mirror: armed {scope:?}");
+    }
+    *mirror_scope = Some(scope);
+    input.mirror = true;
+}
+
+/// End mirror mode, for the reason `why`. A tab scope always tells its
+/// connection, which is harmless when the server has already cleared the pin,
+/// so a pin cannot outlive the client's flag. A failed send is logged and
+/// ignored, because the connection it would reach is gone and its pin with it.
+async fn end_mirror(
+    why: &str,
+    input: &mut InputHandler,
+    mirror_scope: &mut Option<MirrorScope>,
+    seqs: &mut MirrorSeqs,
+    mgr: &mut ConnectionManager,
+) {
+    input.mirror = false;
+    let Some(scope) = mirror_scope.take() else {
+        return;
+    };
+    log::info!("mirror: ended {scope:?} ({why})");
+    let MirrorScope::Tab { conn } = scope else {
+        return;
+    };
+    let seq = seqs.next(&conn);
+    if let Err(e) = mgr
+        .send(
+            &conn,
+            ClientMessage::SetMirror {
+                on: false,
+                seq,
+                expect_tab: None,
+            },
+        )
+        .await
+    {
+        log::warn!("mirror: could not tell {conn:?} that mirror ended: {e}");
+    }
+}
+
+/// Send `data` to every pane the cells of `view` alias, each on its own
+/// connection: the fan-out of a View under mirror mode. With `paste`, each
+/// pane gets a `PasteToPane`, which its own server wraps by the pane's live
+/// 2004 flag; a snapshot's copy of that flag can be stale.
+///
+/// Crash-safe like [`send_to_focused_cell`]: a failed send marks the cells of
+/// that pane disconnected and the loop goes on to the next pane. Returns
+/// `true` when a cell changed, meaning the caller must repaint.
+async fn send_to_view_cells(
+    mgr: &mut ConnectionManager,
+    view: &mut crate::client::view::ClientView,
+    data: &[u8],
+    paste: bool,
+    label: &str,
+) -> bool {
+    let targets = view_mirror_targets(view);
+    let mut changed = false;
+    for target in &targets {
+        let msg = if paste {
+            ClientMessage::PasteToPane {
+                pane_id: target.pane_id,
+                data: data.to_vec(),
+            }
+        } else {
+            ClientMessage::InputToPane {
+                pane_id: target.pane_id,
+                data: data.to_vec(),
+            }
+        };
+        if let Err(e) = mgr.send(&target.conn, msg).await {
+            log::warn!(
+                "view: mirrored {label} to {:?} pane {} failed: {e}; marking its cells disconnected",
+                target.conn,
+                target.pane_id
+            );
+            for cell in view
+                .cells
+                .iter_mut()
+                .filter(|c| c.conn == target.conn && c.pane_id == target.pane_id)
+            {
+                cell.disconnected = true;
+            }
+            changed = true;
+        }
+    }
+    log::debug!(
+        "view: mirrored {label} {} bytes -> {} panes of view {}",
+        data.len(),
+        targets.len(),
+        view.id
+    );
+    changed
+}
+
 /// Route raw bytes to the focused cell of `view`, addressed by pane identity
 /// (never to the foreground: a client showing a view is detached, so anything
 /// sent to the foreground is dropped by the server).
@@ -4212,6 +4350,7 @@ async fn handle_view_command(
     renderer: &mut Renderer,
     chrome: &mut crate::client::chrome::Chrome,
     input: &InputHandler,
+    mirror_scope: Option<&MirrorScope>,
     whichkey: &mut WhichKeyPopup,
     theme: &crate::config::theme::Theme,
     compositor_theme: &crate::config::theme::CompositorTheme,
@@ -4549,7 +4688,12 @@ async fn handle_view_command(
             // content, so raw input is suppressed (the pane is driven by its real
             // session); view-management shortcuts still act on the view because
             // they are separate commands handled above, not `SendKey`.
-            if send_to_focused_cell(mgr, &mut views[av], bytes.clone(), "SendKey").await {
+            let changed = if mirrors_view(mirror_scope, Some(views[av].id)) {
+                send_to_view_cells(mgr, &mut views[av], bytes, false, "SendKey").await
+            } else {
+                send_to_focused_cell(mgr, &mut views[av], bytes.clone(), "SendKey").await
+            };
+            if changed {
                 repaint!();
             }
             Ok(true)
@@ -4853,6 +4997,14 @@ async fn run_client_loop(
     let mut views: Vec<crate::client::view::ClientView> = Vec::new();
     let mut active_view: Option<usize> = None;
     let mut active_view_id: Option<ViewId> = None;
+    // `input.mirror` is true exactly when this is `Some`. Only `arm_mirror`
+    // and `end_mirror` write either, outside tests.
+    let mut mirror_scope: Option<MirrorScope> = None;
+    let mut mirror_seqs = MirrorSeqs::default();
+    // The active tab of the current session on each connection, from its
+    // latest pushed tree, sent as `SetMirror::expect_tab`. Only a connection
+    // whose tree this client subscribes to has a value fresh enough to send.
+    let mut tree_active_tab: HashMap<ConnId, u64> = HashMap::new();
     // Seed the cache from the startup `ViewList` the server pushed on connect
     // (captured during the handshake). Nothing is displayed yet, so this only
     // populates the cache — enough for the switcher to list pre-existing shared
@@ -5159,6 +5311,19 @@ async fn run_client_loop(
                 .map(|c| (c.conn.clone(), c.pane_id)),
             None => tree_focus.clone(),
         });
+        if mirror_scope
+            .as_ref()
+            .is_some_and(|scope| !mirror_scope_valid(scope, active_view_id, mgr.foreground()))
+        {
+            end_mirror(
+                "scope left",
+                &mut input,
+                &mut mirror_scope,
+                &mut mirror_seqs,
+                mgr,
+            )
+            .await;
+        }
         for n in notifier.tick(std::time::Instant::now()) {
             crate::client::notify::deliver(&n, notifier.config());
         }
@@ -5403,9 +5568,12 @@ async fn run_client_loop(
                                     // server's foreground focus) -- see
                                     // `send_to_focused_cell` for which cells accept
                                     // input and why a failed send is swallowed.
-                                    if send_to_focused_cell(mgr, &mut views[av], data, "key")
-                                        .await
-                                    {
+                                    let changed = if mirrors_view(mirror_scope.as_ref(), active_view_id) {
+                                        send_to_view_cells(mgr, &mut views[av], &data, false, "key").await
+                                    } else {
+                                        send_to_focused_cell(mgr, &mut views[av], data, "key").await
+                                    };
+                                    if changed {
                                         paint_view(
                                             &mut renderer,
                                             &chrome,
@@ -5467,6 +5635,7 @@ async fn run_client_loop(
                                         &mut renderer,
                                         &mut chrome,
                                         &input,
+                                        mirror_scope.as_ref(),
                                         &mut whichkey,
                                         &theme,
                                         &compositor_theme,
@@ -5620,6 +5789,7 @@ async fn run_client_loop(
                                             &mut renderer,
                                             &mut chrome,
                                             &input,
+                                            mirror_scope.as_ref(),
                                             &mut whichkey,
                                             &theme,
                                             &compositor_theme,
@@ -6016,6 +6186,7 @@ async fn run_client_loop(
                                         &mut renderer,
                                         &mut chrome,
                                         &input,
+                                        mirror_scope.as_ref(),
                                         &mut whichkey,
                                         &theme,
                                         &compositor_theme,
@@ -7641,6 +7812,7 @@ async fn run_client_loop(
                                         &mut renderer,
                                         &mut chrome,
                                         &input,
+                                        mirror_scope.as_ref(),
                                         &mut whichkey,
                                         &theme,
                                         &compositor_theme,
@@ -7651,6 +7823,69 @@ async fn run_client_loop(
                                         focused_pane_rect.as_ref(),
                                     )
                                     .await?;
+                                }
+                            }
+                            InputAction::MirrorExit => {
+                                end_mirror("esc", &mut input, &mut mirror_scope, &mut mirror_seqs, mgr).await;
+                                if let Some(av) = active_view {
+                                    paint_view(
+                                        &mut renderer,
+                                        &chrome,
+                                        &views[av],
+                                        &input,
+                                        &whichkey,
+                                        &theme,
+                                        &compositor_theme,
+                                        &view_border_style,
+                                        &which_key_position,
+                                        viewport_top,
+                                        focused_pane_rect.as_ref(),
+                                    )?;
+                                }
+                            }
+                            InputAction::MirrorToggle => {
+                                if whichkey.visible {
+                                    whichkey.hide();
+                                    renderer.clear_overlay()?;
+                                }
+                                if mirror_scope.is_some() {
+                                    end_mirror("toggle", &mut input, &mut mirror_scope, &mut mirror_seqs, mgr).await;
+                                } else if let Some(id) = active_view_id {
+                                    arm_mirror(MirrorScope::View { id }, None, &mut input, &mut mirror_scope, &mut mirror_seqs, mgr).await;
+                                } else {
+                                    let conn = mgr.foreground().clone();
+                                    let expect_tab = tree_subscribed
+                                        .contains(&conn)
+                                        .then(|| tree_active_tab.get(&conn).copied())
+                                        .flatten();
+                                    arm_mirror(MirrorScope::Tab { conn }, expect_tab, &mut input, &mut mirror_scope, &mut mirror_seqs, mgr).await;
+                                }
+                                // A toggle must never end the client: a failed
+                                // repaint or send is logged and the loop goes on.
+                                if let Some(av) = active_view {
+                                    if let Err(e) = paint_view(
+                                        &mut renderer,
+                                        &chrome,
+                                        &views[av],
+                                        &input,
+                                        &whichkey,
+                                        &theme,
+                                        &compositor_theme,
+                                        &view_border_style,
+                                        &which_key_position,
+                                        viewport_top,
+                                        focused_pane_rect.as_ref(),
+                                    ) {
+                                        log::warn!("mirror: repainting the View failed: {e}");
+                                    }
+                                }
+                                if let Err(e) = mgr
+                                    .send_foreground(ClientMessage::ModeChanged {
+                                        mode: "NORMAL".to_string(),
+                                    })
+                                    .await
+                                {
+                                    log::warn!("mirror: telling the server the mode failed: {e}");
                                 }
                             }
                             InputAction::Redraw => {
@@ -8744,6 +8979,43 @@ async fn run_client_loop(
                             );
                             continue;
                         }
+                        // Mirrored on a tab, the text goes out unwrapped: each
+                        // receiving pane has its own 2004 flag, so the server
+                        // wraps it once per pane.
+                        // Only in Normal mode with no overlay up: otherwise a
+                        // paste belongs to that mode or the focused pane, as
+                        // with mirror off.
+                        let mirror_paste = input.mirror_reaches_panes();
+                        if active_view.is_none() && mirror_paste {
+                            if let Some(MirrorScope::Tab { conn }) = &mirror_scope {
+                                // Logged and dropped like `end_mirror`'s send: a
+                                // paste must never end the client.
+                                if let Err(e) = mgr.send(conn, ClientMessage::Paste { data: text.into_bytes() }).await {
+                                    log::warn!("mirror: paste to {conn:?} failed: {e}");
+                                }
+                                continue;
+                            }
+                        }
+                        // Mirrored in a View, every cell's pane gets the text as
+                        // a `PasteToPane`, wrapped by the server that owns it.
+                        if let Some(av) = active_view.filter(|_| mirror_paste && mirrors_view(mirror_scope.as_ref(), active_view_id)) {
+                            if send_to_view_cells(mgr, &mut views[av], text.as_bytes(), true, "paste").await {
+                                paint_view(
+                                    &mut renderer,
+                                    &chrome,
+                                    &views[av],
+                                    &input,
+                                    &whichkey,
+                                    &theme,
+                                    &compositor_theme,
+                                    &view_border_style,
+                                    &which_key_position,
+                                    viewport_top,
+                                    focused_pane_rect.as_ref(),
+                                )?;
+                            }
+                            continue;
+                        }
                         // Bracketed paste is a HANDSHAKE: the markers go out only
                         // to a pane that asked for them with `CSI ? 2004 h`. remux
                         // used to wrap unconditionally, so a raw-mode reader that
@@ -8768,14 +9040,7 @@ async fn run_client_loop(
                                 .unwrap_or(true),
                             None => input.bracketed_paste,
                         };
-                        let mut data = Vec::new();
-                        if wrap {
-                            data.extend_from_slice(b"\x1b[200~");
-                        }
-                        data.extend_from_slice(text.as_bytes());
-                        if wrap {
-                            data.extend_from_slice(b"\x1b[201~");
-                        }
+                        let data = crate::protocol::bracketed_paste(text.as_bytes(), wrap);
                         if let Some(av) = active_view {
                             // A client showing a view is DETACHED, so a paste sent
                             // to the foreground would be dropped by the server.
@@ -8854,6 +9119,11 @@ async fn run_client_loop(
                         // generation on. A superseded transport's `Closed` says
                         // nothing about the remote's current connection.
                         let current = mgr.is_current_generation(&src, generation);
+                        if current
+                            && matches!(&mirror_scope, Some(MirrorScope::Tab { conn }) if *conn == src)
+                        {
+                            end_mirror("connection closed", &mut input, &mut mirror_scope, &mut mirror_seqs, mgr).await;
+                        }
                         match handle_connection_drop(
                             &src,
                             generation,
@@ -9558,12 +9828,16 @@ async fn run_client_loop(
                                 .map(|s| s.name.clone())
                                 .collect(),
                         );
-                        let current = folders
+                        let current_entry = folders
                             .iter()
                             .flat_map(|f| f.sessions.iter())
                             .chain(unfiled.iter())
-                            .find(|s| s.is_current)
-                            .map(|s| s.name.as_str());
+                            .find(|s| s.is_current);
+                        match current_entry.and_then(|s| s.tabs.iter().find(|t| t.is_active)) {
+                            Some(tab) => tree_active_tab.insert(src.clone(), tab.id),
+                            None => tree_active_tab.remove(&src),
+                        };
+                        let current = current_entry.map(|s| s.name.as_str());
                         if let Some((conn, session)) =
                             move_follow.settle(&src, mgr.foreground(), current)
                         {
@@ -9995,6 +10269,13 @@ async fn run_client_loop(
                         // if it ever DOES arrive here, the log says so instead of
                         // the message vanishing into a catch-all.
                         log::debug!("srv: CliSpawned pane_id={pane_id} (unexpected here)");
+                    }
+                    Some(ServerMessage::MirrorState { on, seq }) => {
+                        log::debug!("srv: MirrorState on={on} seq={seq} from {src:?}");
+                        let ours = matches!(&mirror_scope, Some(MirrorScope::Tab { conn }) if *conn == src);
+                        if ours && apply_mirror_state(mirror_seqs.last(&src), seq, on) == Some(false) {
+                            end_mirror("server", &mut input, &mut mirror_scope, &mut mirror_seqs, mgr).await;
+                        }
                     }
                     Some(ServerMessage::LayoutList { request, layouts, current, popup_open }) => {
                         log::debug!(
@@ -10665,6 +10946,61 @@ async fn run_client_loop(
 
 #[cfg(test)]
 mod tests {
+    /// Under a live mirror pin every `Input` this client sends reaches every
+    /// pane of the tab, so each producer of one has to be a deliberate choice.
+    /// The four are a typed key, `SendKey` from a single action, `SendKey`
+    /// inside a chain, and an un-mirrored paste, all in `main.rs`. A fifth must
+    /// be added to that list in the spec (section 3.7) and here.
+    ///
+    /// A tripwire, not a guarantee: it matches source text, so a producer
+    /// written another way (a helper that builds the message, a macro) slips
+    /// past it. Every client source file is read, not a fixed list, so a
+    /// producer added in a new file is caught too. The server is skipped because it only
+    /// receives `Input`, and a test module is skipped because it only builds
+    /// messages to inspect them. An occurrence BEFORE a `=>` on its line is a
+    /// match pattern; one after it is an arm whose body produces, and counts.
+    #[test]
+    fn input_producers_are_the_four_known() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read src") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    if !path.ends_with("server") {
+                        walk(&path, out);
+                    }
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let needle = concat!("ClientMessage::", "Input {");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        let mut found = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).expect("read");
+            let code = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+            for (n, line) in code.lines().enumerate() {
+                let produces = line
+                    .find(needle)
+                    .is_some_and(|i| line.find("=>").is_none_or(|j| i > j));
+                if produces {
+                    found.push(format!("{}:{}", file.display(), n + 1));
+                }
+            }
+        }
+        assert_eq!(
+            found.len(),
+            4,
+            "the producers of `Input` changed: {found:#?}"
+        );
+        assert!(
+            found.iter().all(|f| f.contains("src/main.rs:")),
+            "{found:#?}"
+        );
+    }
+
     use super::session_to_open_file_in;
     use crate::client::registry::ConnId;
 

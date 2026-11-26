@@ -276,6 +276,11 @@ pub struct ThemeConfig {
     pub mode_search_fg: ThemeColor,
     pub mode_search_bg: ThemeColor,
 
+    /// The `[MIRROR]` chip. Red by default, unlike every other mode, because
+    /// this is the one mode where a keystroke reaches several panes.
+    pub mode_mirror_fg: ThemeColor,
+    pub mode_mirror_bg: ThemeColor,
+
     // Status bar right-hand segments
     /// The `(n/m)` search-match counter on the status bar. Distinct from
     /// `mode_search_fg`/`_bg` (the `[SEARCH]` mode chip), which use the
@@ -365,6 +370,8 @@ impl Default for ThemeConfig {
             // Search mode indicator
             mode_search_fg: ThemeColor::Rgb(30, 30, 46), // base
             mode_search_bg: ThemeColor::Rgb(249, 226, 175), // yellow
+            mode_mirror_fg: ThemeColor::Rgb(30, 30, 46), // base
+            mode_mirror_bg: ThemeColor::Rgb(243, 139, 168), // red
 
             // Status bar right-hand segments (the historical literals)
             search_count_fg: ThemeColor::Indexed(0),  // black
@@ -438,6 +445,8 @@ pub struct Theme {
     // Search mode indicator
     pub mode_search_fg: Color,
     pub mode_search_bg: Color,
+    pub mode_mirror_fg: Color,
+    pub mode_mirror_bg: Color,
 
     // Search highlight colors
     pub search_match_fg: Color,
@@ -479,6 +488,8 @@ impl Theme {
             session_name_fg: config.session_name_fg.to_crossterm_color(),
             mode_search_fg: config.mode_search_fg.to_crossterm_color(),
             mode_search_bg: config.mode_search_bg.to_crossterm_color(),
+            mode_mirror_fg: config.mode_mirror_fg.to_crossterm_color(),
+            mode_mirror_bg: config.mode_mirror_bg.to_crossterm_color(),
             search_match_fg: config.search_match_fg.to_crossterm_color(),
             search_match_bg: config.search_match_bg.to_crossterm_color(),
             search_current_fg: config.search_current_fg.to_crossterm_color(),
@@ -533,6 +544,8 @@ pub struct CompositorTheme {
     pub whichkey_key_fg: CellColor,
     pub mode_search_fg: CellColor,
     pub mode_search_bg: CellColor,
+    pub mode_mirror_fg: CellColor,
+    pub mode_mirror_bg: CellColor,
     pub separator_fg: CellColor,
     /// `None` = inherit the border color (see [`ThemeConfig::pane_label_fg`]).
     pub pane_label_fg: Option<CellColor>,
@@ -585,6 +598,8 @@ impl CompositorTheme {
             whichkey_key_fg: config.whichkey_key_fg.to_cell_color(),
             mode_search_fg: config.mode_search_fg.to_cell_color(),
             mode_search_bg: config.mode_search_bg.to_cell_color(),
+            mode_mirror_fg: config.mode_mirror_fg.to_cell_color(),
+            mode_mirror_bg: config.mode_mirror_bg.to_cell_color(),
             separator_fg: config.separator_fg.to_cell_color(),
             pane_label_fg: config.pane_label_fg.as_ref().map(ThemeColor::to_cell_color),
             pane_label_bg: config.pane_label_bg.as_ref().map(ThemeColor::to_cell_color),
@@ -608,6 +623,13 @@ impl CompositorTheme {
             "COMMAND" => (self.mode_command_fg.clone(), self.mode_command_bg.clone()),
             "VISUAL" => (self.mode_visual_fg.clone(), self.mode_visual_bg.clone()),
             "SEARCH" => (self.mode_search_fg.clone(), self.mode_search_bg.clone()),
+            // `MIRROR <n>` carries the receiver count.
+            m if m == "MIRROR"
+                || m.strip_prefix("MIRROR ")
+                    .is_some_and(|n| n.parse::<usize>().is_ok()) =>
+            {
+                (self.mode_mirror_fg.clone(), self.mode_mirror_bg.clone())
+            }
             _ => (self.mode_unknown_fg.clone(), self.mode_unknown_bg.clone()),
         }
     }
@@ -756,6 +778,31 @@ mod tests {
         // Search mode
         assert_eq!(ct.mode_search_fg, CellColor::Rgb(30, 30, 46)); // base
         assert_eq!(ct.mode_search_bg, CellColor::Rgb(249, 226, 175)); // yellow
+    }
+
+    #[test]
+    fn mode_colors_has_a_mirror_arm() {
+        let ct = CompositorTheme::default();
+        assert_eq!(
+            ct.mode_colors("MIRROR"),
+            (CellColor::Rgb(30, 30, 46), CellColor::Rgb(243, 139, 168))
+        );
+        assert_ne!(ct.mode_colors("MIRROR"), ct.mode_colors("NO-SUCH-MODE"));
+        assert_eq!(ct.mode_colors("MIRROR 3"), ct.mode_colors("MIRROR"));
+        assert_eq!(ct.mode_colors("MIRROR 12"), ct.mode_colors("MIRROR"));
+        assert_ne!(ct.mode_colors("MIRRORED"), ct.mode_colors("MIRROR"));
+    }
+
+    #[test]
+    fn a_mirror_colour_override_parses_and_an_absent_one_defaults() {
+        let config: ThemeConfig = toml::from_str(r#"mode_mirror_bg = "bright_red""#).unwrap();
+        assert_eq!(
+            config.mode_mirror_bg,
+            ThemeColor::Named("bright_red".to_string())
+        );
+        assert_eq!(config.mode_mirror_fg, ThemeColor::Rgb(30, 30, 46));
+        let empty: ThemeConfig = toml::from_str("").unwrap();
+        assert_eq!(empty.mode_mirror_bg, ThemeColor::Rgb(243, 139, 168));
     }
 
     #[test]

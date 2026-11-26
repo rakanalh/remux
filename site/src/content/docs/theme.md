@@ -149,7 +149,7 @@ session_name_fg = "#94e2d5"
 
 | Roles | What they colour |
 |---|---|
-| `mode_normal_fg/bg`, `mode_command_fg/bg`, `mode_visual_fg/bg`, `mode_search_fg/bg` | The mode indicator in the status bar, per mode |
+| `mode_normal_fg/bg`, `mode_command_fg/bg`, `mode_visual_fg/bg`, `mode_search_fg/bg`, `mode_mirror_fg/bg` | The mode indicator in the status bar, per mode (`[MIRROR N]` is red by default) |
 | `mode_unknown_fg/bg` | The mode indicator for a mode with no colours of its own |
 | `frame_fg`, `frame_active_fg` | Pane borders, unfocused and focused |
 | `frame_bg` | Background of border cells. Unset by default, so borders sit on the terminal's background. |

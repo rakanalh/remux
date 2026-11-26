@@ -612,6 +612,16 @@ fn client_message_summary(msg: &ClientMessage) -> String {
         } => format!(
             "MsgRead(pane={pane:?}, all={all}, peek={peek}, wait_ms={wait_ms:?}, pane_hint={pane_hint:?})"
         ),
+        ClientMessage::SetMirror {
+            on,
+            seq,
+            expect_tab,
+        } => format!("SetMirror(on={on}, seq={seq}, expect_tab={expect_tab:?})"),
+        // Pasted text is content, as much as a keystroke is.
+        ClientMessage::Paste { data } => format!("Paste({} bytes)", data.len()),
+        ClientMessage::PasteToPane { pane_id, data } => {
+            format!("PasteToPane(pane_id={pane_id}, {} bytes)", data.len())
+        }
         other => format!("{:?}", other),
     }
 }
@@ -693,6 +703,13 @@ mod tests {
                 pane_id: 7,
                 data: secret.clone(),
             },
+            ClientMessage::Paste {
+                data: secret.clone(),
+            },
+            ClientMessage::PasteToPane {
+                pane_id: 7,
+                data: secret.clone(),
+            },
         ] {
             let s = client_message_summary(&msg);
             assert!(
@@ -708,6 +725,14 @@ mod tests {
                 "but the length must, or the line is useless: {s}"
             );
         }
+    }
+
+    #[test]
+    fn a_paste_is_summarised_by_name() {
+        let s = client_message_summary(&ClientMessage::Paste {
+            data: b"x".to_vec(),
+        });
+        assert_eq!(s, "Paste(1 bytes)");
     }
 
     /// The same, for the command line `remux split` forwards.

@@ -530,6 +530,8 @@ fn build_default_tree() -> HashMap<TreeKey, KeyNode> {
 
     root.insert('r', leaf("redraw", "Redraw"));
 
+    root.insert('m', leaf("mirror", "MirrorToggle"));
+
     // Send the prefix key (Ctrl-a) to the terminal.
     root.insert(
         'a',
@@ -1197,6 +1199,9 @@ impl Default for ShortcutBindings {
         bindings.insert(alt_key('p'), cmd("PopupToggle"));
         bindings.insert(alt_key(' '), cmd("LayoutNext"));
         bindings.insert(alt_key('m'), cmd("SetMaster"));
+        // Takes `ESC i` from every program in a pane; a user unbinds it with
+        // `"Alt-i" = ""`.
+        bindings.insert(alt_key('i'), cmd("MirrorToggle"));
 
         // Cmd-k / Cmd-l arrive only from a terminal configured to send them
         // as CSI u (`ESC [107;9u`), because a macOS terminal otherwise clears
@@ -2533,6 +2538,29 @@ mod tests {
     }
 
     #[test]
+    fn default_tree_binds_m_to_mirror_toggle() {
+        let tree = KeybindingTree::default();
+        match tree.lookup(&tree_path("m")).unwrap() {
+            KeyNode::Leaf { action, label, .. } => {
+                assert_eq!(action, &vec!["MirrorToggle".to_string()]);
+                assert_eq!(label, "mirror");
+            }
+            other => panic!("expected leaf for 'm', got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mirror_toggle_is_a_registered_client_action() {
+        assert_eq!(
+            resolve_action("MirrorToggle"),
+            Some(Action::Client(ClientAction::MirrorToggle))
+        );
+        assert_eq!(parse_command("MirrorToggle"), None);
+        assert!(command_names().iter().any(|(n, _)| *n == "MirrorToggle"));
+        assert_eq!(humanize_command("MirrorToggle"), "mirror input");
+    }
+
+    #[test]
     fn default_tree_has_toggle_style() {
         let tree = KeybindingTree::default();
         assert!(tree.root.contains_key(&TreeKey::Char('g')));
@@ -3191,6 +3219,51 @@ mod tests {
                 .any(|a| matches!(a, InterceptAction::GroupPrefix(_))),
             "default shortcuts should not contain any GroupPrefix bindings"
         );
+    }
+
+    #[test]
+    fn default_shortcuts_bind_alt_i_to_mirror_toggle() {
+        let bindings = ShortcutBindings::default();
+        match lookup_alt(&bindings, 'i') {
+            Some(InterceptAction::Command(cmds)) => assert_eq!(cmds, vec!["MirrorToggle"]),
+            other => panic!("expected Alt-i -> MirrorToggle, got {other:?}"),
+        }
+        assert!(
+            lookup_alt(&bindings, 'I').is_none(),
+            "Alt-I must stay unbound"
+        );
+        let shifted = KeyEvent::new_with_kind_and_state(
+            KeyCode::Char('i'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+            KeyEventKind::Press,
+            KeyEventState::NONE,
+        );
+        assert!(
+            bindings.lookup(&shifted).is_none(),
+            "Alt-Shift-i normalises to Alt-I and must stay unbound"
+        );
+    }
+
+    #[test]
+    fn a_user_binding_replaces_or_unbinds_alt_i() {
+        for (toml_str, want) in [
+            (r#""Alt-i" = "TabNew""#, Some(vec!["TabNew".to_string()])),
+            (r#""Alt-i" = """#, None),
+        ] {
+            let value: toml::Value = toml_str.parse().unwrap();
+            let mut bindings = ShortcutBindings::default();
+            bindings.merge(&ShortcutBindings::from_toml(&value).unwrap());
+            let got = match lookup_alt(&bindings, 'i') {
+                Some(InterceptAction::Command(cmds)) => Some(cmds),
+                None => None,
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(got, want, "{toml_str}");
+            assert!(
+                lookup_alt(&bindings, 'w').is_none(),
+                "Alt-w must stay unbound"
+            );
+        }
     }
 
     #[test]
