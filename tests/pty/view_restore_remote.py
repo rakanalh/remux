@@ -33,11 +33,18 @@ two_clients      two real clients at once end on one consistent `ViewList`; each
 remote_dormant   the remote runs `automatic_restore = false`: the cell becomes
                  `Dormant`, then live after the remote resurrects its session and
                  the client next reads the remote's tree.
+remote_reset     the real client composes the View over a remote pane, so it
+                 records the remote's `state_id` as the cell's origin. The
+                 remote's data dir is then wiped and the remote restarted, so
+                 a NEW pane holds the old pane id (asserted). After the local
+                 restart the cell is dropped, and keys typed into the View never
+                 reach that pane.
 
 Run from the repo root:  python3 tests/pty/view_restore_remote.py [case ...]
 """
 import json
 import os
+import shutil
 import sys
 import time
 
@@ -510,6 +517,141 @@ def remote_dormant():
         p.close()
 
 
+BOX_TL, BOX_TR, BOX_BL, BOX_V = "╭", "╮", "╰", "│"
+
+
+def overlay_rows(t):
+    """The session manager's interior rows as (text, bg), located by the
+    corners around its title (copied from remote_view_cell.py)."""
+    scr = t.screen
+    for y, line in enumerate(t.rows_text()):
+        at = line.find("Session Manager")
+        if at < 0:
+            continue
+        left, right = line.rfind(BOX_TL, 0, at), line.find(BOX_TR, at)
+        if left < 0 or right < 0:
+            continue
+        x0, x1 = left + 1, right
+        out = []
+        for yy in range(y + 1, scr.lines):
+            edge = scr.buffer[yy][x0 - 1].data
+            if edge == BOX_BL:
+                break
+            if edge != BOX_V:
+                continue
+            row = scr.buffer[yy]
+            bgs = [row[x].bg for x in range(x0, x1)]
+            out.append(("".join(row[x].data for x in range(x0, x1)).rstrip(),
+                        max(set(bgs), key=bgs.count)))
+        return out
+    return []
+
+
+def selected_row(t):
+    rows = overlay_rows(t)
+    if not rows:
+        return None
+    modal = max(set(bg for _, bg in rows), key=[bg for _, bg in rows].count)
+    return next((text for text, bg in rows if bg != modal), None)
+
+
+def goto(t, pred, steps=25):
+    for _ in range(steps):
+        row = selected_row(t)
+        if row is not None and pred(row):
+            return True
+        t.send("j", 0.2)
+    row = selected_row(t)
+    return row is not None and pred(row)
+
+
+def compose_over_remote_pane(t):
+    """Session manager: expand `mini` down to its first pane, mark it and make a
+    new View over it (the steps of remote_view_cell.py)."""
+    t.prefix(b"xm", 1.0)
+    t.send(b"\t", 0.3)
+
+    def server_node(row):
+        label = row.strip().lstrip("▶▼").strip()
+        return not row.startswith(" ") and (label == "mini" or label.startswith("mini "))
+    if not goto(t, server_node):
+        return False
+    for key, wait in (("l", 0.9), ("j", 0.3), ("l", 0.4), ("j", 0.3), ("l", 0.4), ("j", 0.3)):
+        t.send(key, wait)
+    sel = selected_row(t)
+    if not (sel and sel.startswith(" " * 8)):
+        t.dump("not on a pane row")
+        return False
+    t.send(" ", 0.4)
+    t.send("v", 0.2)
+    t.send("a", 0.6)
+    t.send("\r", 1.5)
+    return True
+
+
+def pane_text(srv, pane):
+    c = frame(srv)
+    c.send({"SubscribePane": {"pane_id": pane, "cols": 80, "rows": 20, "size_demand": False}})
+    text = ""
+    for m in c.drain(1.0):
+        if name_of(m) == "PaneContent":
+            text = "\n".join("".join(cell["c"] for cell in row) for row in m["PaneContent"]["cells"])
+    c.close()
+    return text
+
+
+def remote_reset():
+    label = "remote_reset"
+    p = Pair(label)
+    try:
+        old = session(p.r, "rbox")[0][0]
+        old_id = None
+        for m in run(p.r, "ListSessionTree", t=0.8):
+            if name_of(m) == "SessionTree":
+                old_id = m["SessionTree"].get("state_id")
+        local = session(p.l, "main")
+        t = p.client()
+        check(compose_over_remote_pane(t), f"{label}: the real client composed a View over the remote pane")
+        t.pump(1.0)
+        views = view_list(p.l)
+        made = [v for v in views or [] if any(c["conn"] == R for c in v["cells"])]
+        check(len(made) == 1, f"{label}: exactly one View holds the remote cell ({views})")
+        if not made:
+            return
+        vid = made[0]["id"]
+        origin = made[0]["cells"][0].get("origin")
+        check(origin is not None and origin == old_id,
+              f"{label}: the client recorded the remote's state_id as the origin ({origin!r} vs {old_id!r})")
+        run(p.l, {"ViewAddCells": {"id": vid, "cells": [["Local", local[0][0]]]}})
+        ctl = make_views(p.l, local, [("Ctl", [("L", local[0][0])])])[0]
+        t.child.terminate(force=True)
+        p.tuis.remove(t)
+        p.r.stop()
+        shutil.rmtree(f"{p.r.rundir}/data/remux")
+        p.r.start_again()
+        reused = session(p.r, "fresh")[0][0]
+        new_id = None
+        for m in run(p.r, "ListSessionTree", t=0.8):
+            if name_of(m) == "SessionTree":
+                new_id = m["SessionTree"].get("state_id")
+        check(reused == old and new_id not in (None, old_id),
+              f"{label}: pre-state: a NEW remote pane holds the old id {old} under a new state_id ({reused}, {new_id!r})")
+        p.l.restart()
+        pre_state(p, vid, label, [old])
+        t = p.client()
+        ok, views = wait_resolved(p)
+        check(ok and cells_of(views, vid) == [("Local", local[0][0], None)],
+              f"{label}: the reused-id cell is dropped ({cells_of(views, vid)})")
+        check(find(views, ctl) is not None, f"{label}: the control View survived")
+        if enter_view(t, made[0]["name"]):
+            t.send("printf 'LEAK:%s\\n' gamma\r", 1.5)
+        check("LEAK:gamma" not in pane_text(p.r, reused),
+              f"{label}: nothing typed into the View reached the reused pane")
+        no_panic(p, label)
+    finally:
+        p.close()
+
+
 CASES = {
     "present": present,
     "gone": gone,
@@ -518,6 +660,7 @@ CASES = {
     "all_gone": all_gone,
     "two_clients": two_clients,
     "remote_dormant": remote_dormant,
+    "remote_reset": remote_reset,
 }
 
 

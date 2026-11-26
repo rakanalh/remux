@@ -6036,6 +6036,7 @@ impl RemuxServer {
         } else {
             log::info!("save_sessions disabled: persistence is off");
         }
+        ensure_state_id(&server).await;
 
         // After the restore above has SPAWNED the restored panes: the load
         // prunes against the live pane map, and loading any earlier would
@@ -7950,10 +7951,14 @@ entries={} error={:?} truncated={}",
             view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
         }
-        ClientMessage::ViewAddCells { id, cells } => {
+        ClientMessage::ViewAddCells {
+            id,
+            cells,
+            ref remote_state_ids,
+        } => {
             {
                 let mut st = state.lock().await;
-                st.view_add_cells(id, cells);
+                st.view_add_cells(id, cells, remote_state_ids);
             }
             view_registry_changed(state, panes, clients, config, dormant).await;
             Ok(())
@@ -10868,6 +10873,7 @@ async fn send_session_tree_to(
             unfiled,
             dormant: dormant_names.clone(),
             dormant_panes: dormant_panes.clone(),
+            state_id: st.state_id.clone(),
         });
     }
 }
@@ -15755,6 +15761,7 @@ fn build_view_list_message(st: &ServerState, zoom: &crate::config::ZoomConfig) -
                     conn: c.conn.clone(),
                     pane_id: c.pane_id,
                     pending: c.pending,
+                    origin: c.origin.clone(),
                 })
                 .collect(),
             layout: v.layout.clone(),
@@ -18568,6 +18575,31 @@ async fn restore_state(
 
     log::info!("restored {} sessions", session_names.len());
     Ok(())
+}
+
+/// Give this server a `state_id` when the restore brought none, and save it
+/// at once, so that a server stopped before its first structural change keeps
+/// the same id.
+async fn ensure_state_id(server: &RemuxServer) {
+    if server.state.lock().await.state_id.is_some() {
+        return;
+    }
+    let id = match tokio::task::spawn_blocking(crate::server::session::new_state_id).await {
+        Ok(id) => id,
+        Err(e) => {
+            log::warn!("state id: generation failed: {e}");
+            return;
+        }
+    };
+    server.state.lock().await.state_id = Some(id);
+    log::info!("state id: generated a new one");
+    save_if_enabled(
+        &server.state,
+        &server.panes,
+        &server.config,
+        &server.dormant,
+    )
+    .await;
 }
 
 /// Bring the restored view registry in line with the restored sessions, once,

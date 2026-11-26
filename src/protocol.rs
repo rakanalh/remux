@@ -733,6 +733,12 @@ pub enum ClientMessage {
     ViewAddCells {
         id: ViewId,
         cells: Vec<(ConnDescriptor, PaneId)>,
+        /// Remote name to the `state_id` this client last saw in that remote's
+        /// `SessionTree`. Stored on each remote cell as its `origin`, so a
+        /// restore can tell a remote that lost its state, and reissued the
+        /// cell's pane id to another pane, from the one the cell was added on.
+        #[serde(default)]
+        remote_state_ids: std::collections::HashMap<String, String>,
     },
     /// Remove the cell `cell_id` from view `id`.
     ViewRemoveCell { id: ViewId, cell_id: CellId },
@@ -1450,6 +1456,10 @@ pub enum ServerMessage {
         /// were restored, so a cell on one of its dormant panes reads as gone.
         #[serde(default)]
         dormant_panes: Vec<u64>,
+        /// This server's `state_id`. `None` from a server built before views
+        /// were restored, and then a restored cell is checked by pane id alone.
+        #[serde(default)]
+        state_id: Option<String>,
     },
     /// A full snapshot of one pane's rendered screen, pushed to every client
     /// subscribed to `pane_id`. Independent of the client's foreground
@@ -1531,6 +1541,11 @@ pub struct CellInfo {
     /// views were restored, which never has one.
     #[serde(default)]
     pub pending: Option<CellPending>,
+    /// The remote's `state_id` when the cell was added, `None` for a Local
+    /// cell or one added without it. A verifying client drops the cell when
+    /// the remote now reports a different id.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 /// Why a restored view cell is not streamed yet. Set only by a restore, and
@@ -4456,6 +4471,7 @@ mod tests {
             }],
             dormant: vec!["saved-a".to_string()],
             dormant_panes: vec![4, 5],
+            state_id: Some("ab".into()),
         };
         let encoded = encode_message(&msg).unwrap();
         let len = decode_message_length(encoded[..4].try_into().unwrap());
@@ -4466,8 +4482,10 @@ mod tests {
                 unfiled,
                 dormant,
                 dormant_panes,
+                state_id,
             } => {
                 assert_eq!(dormant_panes, vec![4, 5]);
+                assert_eq!(state_id.as_deref(), Some("ab"));
                 assert_eq!(folders.len(), 1);
                 assert_eq!(folders[0].name, "work");
                 assert_eq!(folders[0].sessions[0].name, "proj");
@@ -4602,6 +4620,7 @@ mod tests {
                     (ConnDescriptor::Local, 3),
                     (ConnDescriptor::Remote("box".into()), 9),
                 ],
+                remote_state_ids: [("box".to_string(), "ab".to_string())].into(),
             },
             ClientMessage::ViewRemoveCell { id: 7, cell_id: 2 },
             ClientMessage::ViewSetFocus { id: 7, cell_id: 2 },
@@ -4655,6 +4674,7 @@ mod tests {
                     conn: ConnDescriptor::Local,
                     pane_id: 12,
                     pending: Some(CellPending::Dormant),
+                    origin: Some("ab".into()),
                 }],
                 layout: crate::server::layout::LayoutMode::Grid(crate::server::layout::GridLayout),
                 custom_tree: None,

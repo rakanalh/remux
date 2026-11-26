@@ -27,6 +27,8 @@ pub struct PendingCell {
     pub remote: String,
     pub pane: PaneId,
     pub pending: CellPending,
+    /// The remote's `state_id` when the cell was added.
+    pub origin: Option<String>,
 }
 
 /// The pending remote cells of every view in a raw `ViewList`.
@@ -43,6 +45,7 @@ pub fn pending_remote_cells(infos: &[ViewInfo]) -> Vec<PendingCell> {
                         remote: remote.clone(),
                         pane: c.pane_id,
                         pending,
+                        origin: c.origin.clone(),
                     }),
                     _ => None,
                 })
@@ -95,6 +98,7 @@ impl Verdict {
 pub struct RemoteTree {
     pub live: HashSet<PaneId>,
     pub dormant: HashSet<PaneId>,
+    pub state_id: Option<String>,
 }
 
 impl RemoteTree {
@@ -102,6 +106,7 @@ impl RemoteTree {
         folders: &[FolderTreeEntry],
         unfiled: &[SessionTreeEntry],
         dormant_panes: &[PaneId],
+        state_id: Option<String>,
     ) -> Self {
         let live = folders
             .iter()
@@ -114,6 +119,7 @@ impl RemoteTree {
         RemoteTree {
             live,
             dormant: dormant_panes.iter().copied().collect(),
+            state_id,
         }
     }
 }
@@ -194,7 +200,9 @@ impl Verifier {
     /// entry that changes a cell is produced: a `Dormant` cell whose pane is
     /// still dormant yields none, so a pushed tree that changes nothing sends
     /// nothing. A pane in both sets, from a tree built during a resurrect, is
-    /// live.
+    /// live. A cell whose `origin` differs from the tree's `state_id` is gone
+    /// whatever its pane id, because the remote lost its state and reissued
+    /// pane ids; when either side has no id, the pane id alone decides.
     pub fn verdict(
         &mut self,
         remote: &str,
@@ -203,7 +211,10 @@ impl Verifier {
     ) -> Vec<Verdict> {
         self.asked.remove(remote);
         group(cells.iter().filter(|c| c.remote == remote).filter_map(|c| {
-            let kind = if tree.live.contains(&c.pane) {
+            let reset = matches!((&c.origin, &tree.state_id), (Some(a), Some(b)) if a != b);
+            let kind = if reset {
+                Kind::Gone
+            } else if tree.live.contains(&c.pane) {
                 Kind::Live
             } else if tree.dormant.contains(&c.pane) {
                 Kind::Dormant
@@ -254,6 +265,7 @@ mod tests {
             remote: remote.to_string(),
             pane,
             pending: p,
+            origin: None,
         }
     }
 
@@ -265,7 +277,29 @@ mod tests {
         RemoteTree {
             live: live.iter().copied().collect(),
             dormant: dormant.iter().copied().collect(),
+            state_id: None,
         }
+    }
+
+    #[test]
+    fn a_cell_from_a_remote_that_lost_its_state_is_gone() {
+        let mut v = Verifier::default();
+        let with = |origin: Option<&str>| PendingCell {
+            origin: origin.map(str::to_string),
+            ..unverified(1, 1, "mini", 7)
+        };
+        let t = |id: Option<&str>| RemoteTree {
+            state_id: id.map(str::to_string),
+            ..tree(&[7], &[])
+        };
+        let kind = |v: &mut Verifier, c: PendingCell, t: RemoteTree| {
+            let got = v.verdict("mini", &[c], &t);
+            (got[0].live.len(), got[0].gone.len())
+        };
+        assert_eq!(kind(&mut v, with(Some("a")), t(Some("a"))), (1, 0));
+        assert_eq!(kind(&mut v, with(Some("a")), t(Some("b"))), (0, 1));
+        assert_eq!(kind(&mut v, with(None), t(Some("b"))), (1, 0));
+        assert_eq!(kind(&mut v, with(Some("a")), t(None)), (1, 0));
     }
 
     fn plan_one(v: &mut Verifier, state: RemoteState, configured: bool) -> Vec<Step> {
@@ -446,6 +480,7 @@ mod tests {
                     conn,
                     pane_id: 3,
                     pending,
+                    origin: None,
                 })
                 .collect(),
             layout: Default::default(),

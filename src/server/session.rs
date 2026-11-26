@@ -61,6 +61,13 @@ pub struct ServerState {
     /// file without the key deserializes it as 0.
     #[serde(default)]
     next_view_id: ViewId,
+    /// A random id for this server's saved state, sent in every
+    /// `SessionTree`. A client records it on each remote cell it adds to a
+    /// view, and a restored cell whose remote now reports another id is gone:
+    /// a remote that lost its state reissues pane ids from 1, so the same id
+    /// would name an unrelated pane. Generated at startup when none was loaded.
+    #[serde(default)]
+    pub state_id: Option<String>,
 }
 
 /// One cell of a [`ServerView`]: a reference to a real pane on a specific
@@ -78,6 +85,10 @@ pub struct ServerViewCell {
     /// every restore sets it again.
     #[serde(skip)]
     pub pending: Option<CellPending>,
+    /// The `state_id` the adding client last saw from this cell's remote.
+    /// `None` for a Local cell, and for one added by a client that sent none.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 /// A shared, server-owned View: a virtual tab whose cells alias real panes on
@@ -204,6 +215,23 @@ impl ServerView {
             self.focused = self.cells.len() - 1;
         }
     }
+}
+
+/// A fresh [`ServerState::state_id`]: 32 hex characters from `/dev/urandom`,
+/// or from the clock and the pid where that cannot be read.
+pub fn new_state_id() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
+    if read.is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let mixed = nanos ^ (u128::from(std::process::id()) << 64);
+        bytes = mixed.to_le_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What [`ServerState::prune_restored_views`] changed, for the log.
@@ -916,6 +944,7 @@ impl ServerState {
             next_tab_id: 1,
             views: Vec::new(),
             next_view_id: 1,
+            state_id: None,
         }
     }
 
@@ -1034,7 +1063,12 @@ impl ServerState {
     /// each new cell is spliced into it by splitting the focused (else last)
     /// leaf — mirroring `ClientView::add_cell` so the manual arrangement
     /// survives the add. Fail-silent if the view is absent.
-    pub fn view_add_cells(&mut self, id: ViewId, cells: Vec<(ConnDescriptor, PaneId)>) {
+    pub fn view_add_cells(
+        &mut self,
+        id: ViewId,
+        cells: Vec<(ConnDescriptor, PaneId)>,
+        remote_state_ids: &HashMap<String, String>,
+    ) {
         if let Some(v) = self.find_view_mut(id) {
             v.release_float_zoom();
             for (conn, pane_id) in cells {
@@ -1047,11 +1081,16 @@ impl ServerState {
                     .get(v.focused)
                     .or_else(|| v.cells.last())
                     .map(|c| c.id);
+                let origin = match &conn {
+                    ConnDescriptor::Remote(name) => remote_state_ids.get(name).cloned(),
+                    ConnDescriptor::Local => None,
+                };
                 v.cells.push(ServerViewCell {
                     id: cell_id,
                     conn,
                     pane_id,
                     pending: None,
+                    origin,
                 });
                 if let (Some(tree), Some(target_id)) = (v.custom_tree.as_mut(), target) {
                     tree.split_vertical(target_id, cell_id);
@@ -1376,14 +1415,17 @@ impl ServerState {
         }
     }
 
-    /// Move the view registry of a loaded state into this one, leaving `other`
-    /// with none. The dormant store must hold no views: a resurrect merges a
-    /// dormant session into live state, and a view still in the store could
-    /// come back after it was deleted.
+    /// Move the view registry and the `state_id` of a loaded state into this
+    /// one, leaving `other` with neither. The dormant store must hold no views:
+    /// a resurrect merges a dormant session into live state, and a view still
+    /// in the store could come back after it was deleted.
     pub fn adopt_views_from(&mut self, other: &mut ServerState) {
         self.views = std::mem::take(&mut other.views);
         self.next_view_id = self.next_view_id.max(other.next_view_id);
         other.next_view_id = 1;
+        if self.state_id.is_none() {
+            self.state_id = other.state_id.take();
+        }
         self.ensure_view_counters();
     }
 
@@ -2462,6 +2504,7 @@ mod tests {
                 (ConnDescriptor::Local, 4),
                 (ConnDescriptor::Remote("mini".into()), 9),
             ],
+            &HashMap::new(),
         );
         st.view_set_focus(id, st.views[0].cells[1].id);
         st.view_cycle_layout(id, &EnabledLayouts::default());
@@ -2486,6 +2529,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         let mut json: serde_json::Value = serde_json::to_value(&st).unwrap();
         json["next_view_id"] = 0.into();
@@ -2494,7 +2538,7 @@ mod tests {
         loaded.ensure_id_counters();
         let fresh = loaded.view_create("W".into(), &EnabledLayouts::default());
         assert!(fresh > id);
-        loaded.view_add_cells(id, vec![(ConnDescriptor::Local, 3)]);
+        loaded.view_add_cells(id, vec![(ConnDescriptor::Local, 3)], &HashMap::new());
         let ids: Vec<CellId> = loaded.views[0].cells.iter().map(|c| c.id).collect();
         assert!(ids[2] > ids[0].max(ids[1]), "{ids:?}");
     }
@@ -2520,6 +2564,7 @@ mod tests {
         st.view_add_cells(
             id,
             panes.iter().map(|&p| (ConnDescriptor::Local, p)).collect(),
+            &HashMap::new(),
         );
         st
     }
@@ -2587,7 +2632,7 @@ mod tests {
         let mut st = view_of(&[1, 2]);
         st.view_create("empty".into(), &EnabledLayouts::default());
         let keep = st.view_create("keep".into(), &EnabledLayouts::default());
-        st.view_add_cells(keep, vec![(ConnDescriptor::Local, 5)]);
+        st.view_add_cells(keep, vec![(ConnDescriptor::Local, 5)], &HashMap::new());
         let report = st.prune_restored_views(&set(&[5]), &set(&[]));
         assert_eq!(
             st.views.iter().map(|v| v.id).collect::<Vec<_>>(),
@@ -2602,7 +2647,11 @@ mod tests {
     fn a_prune_keeps_dormant_and_remote_cells() {
         let mut st = view_of(&[1, 2]);
         let id = st.views[0].id;
-        st.view_add_cells(id, vec![(ConnDescriptor::Remote("mini".into()), 2)]);
+        st.view_add_cells(
+            id,
+            vec![(ConnDescriptor::Remote("mini".into()), 2)],
+            &HashMap::new(),
+        );
         let report = st.prune_restored_views(&set(&[1]), &set(&[2]));
         assert_eq!(pane_ids_of(&st.views[0]), vec![1, 2, 2]);
         assert!(!report.changed());
@@ -2620,7 +2669,11 @@ mod tests {
     fn a_prune_marks_a_cell_on_a_dormant_pane_only() {
         let mut st = view_of(&[1, 2]);
         let id = st.views[0].id;
-        st.view_add_cells(id, vec![(ConnDescriptor::Remote("mini".into()), 2)]);
+        st.view_add_cells(
+            id,
+            vec![(ConnDescriptor::Remote("mini".into()), 2)],
+            &HashMap::new(),
+        );
         let report = st.prune_restored_views(&set(&[1]), &set(&[2]));
         let pending: Vec<_> = st.views[0].cells.iter().map(|c| c.pending).collect();
         assert_eq!(
@@ -2642,7 +2695,11 @@ mod tests {
         let mut st = view_of(&[1, 2]);
         let id = st.views[0].id;
         let mini = || ConnDescriptor::Remote("mini".into());
-        st.view_add_cells(id, vec![(mini(), 7), (mini(), 8), (mini(), 9)]);
+        st.view_add_cells(
+            id,
+            vec![(mini(), 7), (mini(), 8), (mini(), 9)],
+            &HashMap::new(),
+        );
         st.prune_restored_views(&set(&[1]), &set(&[2]));
         let cells = st.views[0].cells.iter().map(|c| c.id).collect();
         (st, id, cells)
@@ -2711,7 +2768,11 @@ mod tests {
     fn a_gone_verdict_deletes_the_view_it_empties() {
         let mut st = ServerState::new();
         let id = st.view_create("R".into(), &EnabledLayouts::default());
-        st.view_add_cells(id, vec![(ConnDescriptor::Remote("mini".into()), 3)]);
+        st.view_add_cells(
+            id,
+            vec![(ConnDescriptor::Remote("mini".into()), 3)],
+            &HashMap::new(),
+        );
         st.prune_restored_views(&set(&[]), &set(&[]));
         let cell = st.views[0].cells[0].id;
         let out = st.view_apply_verdict(id, &[], &[], &[cell]);
@@ -2727,6 +2788,49 @@ mod tests {
         let pending: Vec<_> = st.views[0].cells.iter().map(|c| c.pending).collect();
         assert_eq!(pending, vec![None, Some(CellPending::Dormant), None]);
         assert!(!st.view_wake_dormant_cells(&set(&[1, 3])));
+    }
+
+    #[test]
+    fn a_state_id_is_32_hex_characters_and_never_repeats() {
+        let (a, b) = (new_state_id(), new_state_id());
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_remote_cell_keeps_its_origin_and_a_local_cell_has_none() {
+        let mut st = ServerState::new();
+        let id = st.view_create("V".into(), &EnabledLayouts::default());
+        let ids: HashMap<String, String> = [("mini".to_string(), "abc".to_string())].into();
+        st.view_add_cells(
+            id,
+            vec![
+                (ConnDescriptor::Local, 1),
+                (ConnDescriptor::Remote("mini".into()), 2),
+                (ConnDescriptor::Remote("other".into()), 3),
+            ],
+            &ids,
+        );
+        st.state_id = Some("self".into());
+        let loaded = reload(&st);
+        let origins: Vec<_> = loaded.views[0]
+            .cells
+            .iter()
+            .map(|c| c.origin.clone())
+            .collect();
+        assert_eq!(origins, vec![None, Some("abc".to_string()), None]);
+        assert_eq!(loaded.state_id.as_deref(), Some("self"));
+    }
+
+    #[test]
+    fn adopting_views_moves_the_state_id_too() {
+        let mut dormant = ServerState::new();
+        dormant.state_id = Some("kept".into());
+        let mut live = ServerState::new();
+        live.adopt_views_from(&mut dormant);
+        assert_eq!(live.state_id.as_deref(), Some("kept"));
+        assert_eq!(dormant.state_id, None);
     }
 
     #[test]
@@ -2752,7 +2856,7 @@ mod tests {
     fn adopting_views_empties_the_source() {
         let mut dormant = ServerState::new();
         let id = dormant.view_create("V".into(), &EnabledLayouts::default());
-        dormant.view_add_cells(id, vec![(ConnDescriptor::Local, 7)]);
+        dormant.view_add_cells(id, vec![(ConnDescriptor::Local, 7)], &HashMap::new());
         let mut live = ServerState::new();
         live.adopt_views_from(&mut dormant);
         assert!(dormant.views.is_empty());
@@ -2771,13 +2875,14 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         {
             let v = st.find_view_mut(id).unwrap();
             v.custom_tree = Some(v.auto_tree());
         }
         let before = all_pane_ids(st.views[0].custom_tree.as_ref().unwrap()).len();
-        st.view_add_cells(id, vec![(ConnDescriptor::Local, 3)]);
+        st.view_add_cells(id, vec![(ConnDescriptor::Local, 3)], &HashMap::new());
         let v = &st.views[0];
         assert_eq!(v.cells.len(), 3);
         let new_id = v.cells[2].id;
@@ -2797,6 +2902,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         let (c0, c1) = (st.views[0].cells[0].id, st.views[0].cells[1].id);
         {
@@ -2819,7 +2925,11 @@ mod tests {
     fn four_cell_grid_view() -> (ServerState, ViewId, Vec<CellId>) {
         let mut st = ServerState::new();
         let id = st.view_create("V".into(), &EnabledLayouts::default());
-        st.view_add_cells(id, (1..=4).map(|p| (ConnDescriptor::Local, p)).collect());
+        st.view_add_cells(
+            id,
+            (1..=4).map(|p| (ConnDescriptor::Local, p)).collect(),
+            &HashMap::new(),
+        );
         st.view_set_layout(id, "grid", &EnabledLayouts::default())
             .expect("grid");
         let ids = st.views[0].cells.iter().map(|c| c.id).collect();
@@ -2964,6 +3074,7 @@ mod tests {
             st.view_add_cells(
                 id,
                 vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+                &HashMap::new(),
             );
             let (choices, current) = st.view_layout_choices(id, &enabled).expect("view");
             assert_eq!(current, st.views[0].layout_name());
@@ -2979,6 +3090,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         {
             let v = st.find_view_mut(id).unwrap();
@@ -3003,6 +3115,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         st.view_toggle_zoom(id, ZoomMode::Fullscreen).unwrap();
         assert_eq!(st.view_set_layout(id, "grid", &enabled), Ok(false));
@@ -3051,6 +3164,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         assert_eq!(st.views[0].layout_name(), "grid");
         {
@@ -3079,6 +3193,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         st.view_set_layout(id, "monocle", &enabled).unwrap();
         assert!(st.view_toggle_zoom(id, ZoomMode::Fullscreen).is_err());
@@ -3100,6 +3215,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         let (first, second) = (st.views[0].cells[0].id, st.views[0].cells[1].id);
         st.view_toggle_zoom(id, ZoomMode::Float).unwrap();
@@ -3148,6 +3264,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         let c1 = st.views[0].cells[1].id;
         st.view_set_focus(id, c1);
@@ -3205,6 +3322,7 @@ mod tests {
         st.view_add_cells(
             id,
             vec![(ConnDescriptor::Local, 1), (ConnDescriptor::Local, 2)],
+            &HashMap::new(),
         );
         let c1 = st.views[0].cells[1].id;
         st.view_set_focus(id, c1);

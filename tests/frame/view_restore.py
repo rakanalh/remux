@@ -24,6 +24,10 @@ dormant          with `automatic_restore = false`, a cell on a dormant session's
                  session is gone. `ResurrectSession` is followed by a `ViewList`
                  with the marker cleared, and `SubscribePane` then answers
                  `PaneContent`, not `PaneExited`.
+state_id         a server's `SessionTree.state_id` is 32 hex characters, is on disk
+                 before any structural change, is the same after a restart, and
+                 is new after `state.json` is deleted, or on every start with
+                 `save_sessions = false`.
 
 The `verdict_*` cases share one rig and run in the order listed, with `automatic_restore = false` so that
 the View's Local cell is itself pending (`Dormant`) and only the Local check
@@ -381,6 +385,43 @@ def dormant():
         srv.kill()
 
 
+def tree_state_id(srv):
+    c, _ = connect(srv)
+    c.send("ListSessionTree")
+    ids = [m["SessionTree"].get("state_id") for m in c.drain(0.8) if name_of(m) == "SessionTree"]
+    c.close()
+    return ids[0] if ids else None
+
+
+def state_id():
+    srv = server("stateid")
+    try:
+        first = tree_state_id(srv)
+        check(isinstance(first, str) and len(first) == 32 and all(ch in "0123456789abcdef" for ch in first),
+              f"state_id: 32 hex characters ({first!r})")
+        check(poll(lambda: (state_json(srv) or {}).get("state", {}).get("state_id") == first),
+              "state_id: on disk before any structural change")
+        srv.restart()
+        check(tree_state_id(srv) == first, "state_id: the same after a restart")
+        srv.stop()
+        os.remove(f"{srv.rundir}/data/remux/state.json")
+        srv.start_again()
+        fresh = tree_state_id(srv)
+        check(fresh not in (None, first), f"state_id: new after state.json is deleted ({fresh!r})")
+        no_panic(srv, "state_id")
+    finally:
+        srv.kill()
+    srv = Server(f"{RUNDIR}/stateid-off").start(config="[general]\nsave_sessions = false\n")
+    try:
+        first = tree_state_id(srv)
+        srv.restart()
+        again = tree_state_id(srv)
+        check(first is not None and again not in (None, first),
+              f"state_id: new on every start with save_sessions = false ({first!r}, {again!r})")
+    finally:
+        srv.kill()
+
+
 class VerdictRig:
     """One restarted server holding View `mixed` (one Local cell, four Remote
     cells on `mini` panes 7, 8, 9, 10) and View `remote` (two Remote cells)."""
@@ -509,6 +550,7 @@ CASES = {
     "prune_all": prune_all,
     "saved_empty": saved_empty,
     "dormant": dormant,
+    "state_id": state_id,
     "verdict_pending": verdict_pending,
     "verdict_apply": verdict_apply,
     "verdict_noop": verdict_noop,

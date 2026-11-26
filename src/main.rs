@@ -3539,6 +3539,28 @@ async fn verify_view_cells_from_tree(
     send_view_verdicts(mgr, verdicts).await
 }
 
+/// `ViewAddCells` carrying the `state_id` of each remote among `cells`.
+fn view_add_cells(
+    id: ViewId,
+    cells: Vec<(ConnDescriptor, crate::protocol::PaneId)>,
+    state_ids: &HashMap<String, String>,
+) -> ClientMessage {
+    let remote_state_ids = cells
+        .iter()
+        .filter_map(|(conn, _)| match conn {
+            ConnDescriptor::Remote(name) => {
+                state_ids.get(name).map(|id| (name.clone(), id.clone()))
+            }
+            ConnDescriptor::Local => None,
+        })
+        .collect();
+    ClientMessage::ViewAddCells {
+        id,
+        cells,
+        remote_state_ids,
+    }
+}
+
 async fn send_view_verdicts(
     mgr: &mut ConnectionManager,
     verdicts: Vec<crate::client::view_verify::Verdict>,
@@ -4792,6 +4814,9 @@ async fn run_client_loop(
     // the cells `views` hides (`view_verify::is_shown`).
     let mut raw_view_infos: Vec<crate::protocol::ViewInfo> = Vec::new();
     let mut verifier = crate::client::view_verify::Verifier::default();
+    // Each remote's `state_id`, from its latest `SessionTree`, for the cells
+    // this client adds to a view (`view_add_cells`).
+    let mut remote_state_ids: HashMap<String, String> = HashMap::new();
     if let Some(infos) = mgr.take_initial_view_infos() {
         views = infos
             .iter()
@@ -7505,10 +7530,7 @@ async fn run_client_loop(
                                             if !to_add.is_empty() {
                                                 mgr.send(
                                                     &ConnId::Local,
-                                                    ClientMessage::ViewAddCells {
-                                                        id,
-                                                        cells: to_add,
-                                                    },
+                                                    view_add_cells(id, to_add, &remote_state_ids),
                                                 )
                                                 .await?;
                                             }
@@ -9458,10 +9480,14 @@ async fn run_client_loop(
                         }
                         renderer.flush()?;
                     }
-                    Some(ServerMessage::SessionTree { folders, unfiled, dormant, dormant_panes }) => {
+                    Some(ServerMessage::SessionTree { folders, unfiled, dormant, dormant_panes, state_id }) => {
                         log::debug!("srv: SessionTree src={:?} folders={} unfiled={} dormant={}", src, folders.len(), unfiled.len(), dormant.len());
                         if let ConnId::Remote(remote) = &src {
-                            let tree = crate::client::view_verify::RemoteTree::from_tree(&folders, &unfiled, &dormant_panes);
+                            match &state_id {
+                                Some(id) => remote_state_ids.insert(remote.clone(), id.clone()),
+                                None => remote_state_ids.remove(remote),
+                            };
+                            let tree = crate::client::view_verify::RemoteTree::from_tree(&folders, &unfiled, &dormant_panes, state_id);
                             verify_view_cells_from_tree(mgr, &mut verifier, &raw_view_infos, remote, &tree).await?;
                         }
                         live_sessions.insert(
@@ -10061,7 +10087,7 @@ async fn run_client_loop(
                             if let Some(cells) = pending_add_cells.take() {
                                 mgr.send(
                                     &ConnId::Local,
-                                    ClientMessage::ViewAddCells { id, cells },
+                                    view_add_cells(id, cells, &remote_state_ids),
                                 )
                                 .await?;
                             }
