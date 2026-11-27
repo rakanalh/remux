@@ -900,15 +900,32 @@ impl ShortcutBindings {
     /// modifier to avoid interfering with normal typing). Table values are
     /// also skipped since shortcut bindings are flat.
     pub fn from_toml(value: &toml::Value) -> Option<Self> {
+        Self::parse(value).map(|(bindings, _)| bindings)
+    }
+
+    /// [`ShortcutBindings::from_toml`], plus a message for each key that it
+    /// skipped and that no other reader of the table takes.
+    ///
+    /// The messages are returned rather than logged because the bindings are
+    /// built several times per config load. [`crate::config::Config::validate`]
+    /// logs them, once per load.
+    pub fn parse(value: &toml::Value) -> Option<(Self, Vec<String>)> {
         let table = value.as_table()?;
         let mut bindings = HashMap::new();
+        let mut problems = Vec::new();
 
         for (key_str, val) in table {
+            // `[keybindings.command]` is also the root of the which-key tree,
+            // so its tree keys, groups and the leader are not shortcuts.
+            if read_by_another_root_parser(key_str) {
+                continue;
+            }
+
             // Reject table values — shortcut bindings are flat.
             if val.is_table() {
-                log::warn!(
+                problems.push(format!(
                     "shortcut binding '{key_str}': nested tables are not supported, skipping"
-                );
+                ));
                 continue;
             }
 
@@ -921,7 +938,9 @@ impl ShortcutBindings {
             let key_event = match parse_key_notation(key_str) {
                 Some(ev) => ev,
                 None => {
-                    log::warn!("shortcut binding '{key_str}': unrecognised key notation, skipping");
+                    problems.push(format!(
+                        "shortcut binding '{key_str}': unrecognised key notation, skipping"
+                    ));
                     continue;
                 }
             };
@@ -931,9 +950,9 @@ impl ShortcutBindings {
                 || (key_event.modifiers == KeyModifiers::SHIFT
                     && matches!(key_event.code, KeyCode::Char(_)));
             if dominated_by_shift {
-                log::warn!(
+                problems.push(format!(
                     "shortcut binding '{key_str}': modifier required (Alt, Ctrl, etc.), skipping"
-                );
+                ));
                 continue;
             }
 
@@ -953,7 +972,7 @@ impl ShortcutBindings {
             bindings.insert(normalized, action);
         }
 
-        Some(ShortcutBindings { bindings })
+        Some((ShortcutBindings { bindings }, problems))
     }
 
     /// Enumerate the shortcut bindings as `(key_notation, label)` pairs, sorted
@@ -1231,6 +1250,17 @@ impl KeybindingTree {
         let root = parse_toml_table(table, true);
         Some(KeybindingTree { root })
     }
+}
+
+/// Whether a key at the root of `[keybindings.command]` is read by the
+/// which-key tree ([`parse_toml_table`]) or as the leader ([`parse_leader_key`]).
+/// Kept in step with the skips in [`parse_toml_table`]: a root `Shift-<arrow>`
+/// is the one tree-shaped key the tree leaves to the shortcuts.
+fn read_by_another_root_parser(key: &str) -> bool {
+    if key == "leader" || key.starts_with('_') {
+        return true;
+    }
+    matches!(TreeKey::parse(key), Some(k) if !matches!(k, TreeKey::Arrow { shift: true, .. }))
 }
 
 fn parse_toml_table(
