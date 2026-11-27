@@ -757,7 +757,6 @@ known ones are {:?}",
         // Check for deprecated [keybindings.normal] first.
         if let Some(table) = self.keybindings.normal.as_table() {
             if !table.is_empty() {
-                log::warn!("[keybindings.normal] is deprecated; use [keybindings.command] instead");
                 if let Some(user_tree) =
                     keybindings::KeybindingTree::from_toml(&self.keybindings.normal)
                 {
@@ -803,9 +802,39 @@ known ones are {:?}",
         keybindings::SessionManagerBindings::from_toml(&self.keybindings.session_manager)
     }
 
+    /// Every keybinding the config holds that is ignored, or deprecated, as a
+    /// human-readable message.
+    ///
+    /// The bindings are built several times per load (here, in
+    /// [`Config::binding_problems`] and by each consumer), so building them
+    /// logs nothing and [`Config::validate`] logs these once.
+    pub fn binding_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self
+            .keybindings
+            .normal
+            .as_table()
+            .is_some_and(|t| !t.is_empty())
+        {
+            warnings.push(
+                "[keybindings.normal] is deprecated; use [keybindings.command] instead".to_string(),
+            );
+        }
+        if let Some((_, problems)) = keybindings::ShortcutBindings::parse(&self.keybindings.command)
+        {
+            warnings.extend(problems);
+        }
+        warnings
+    }
+
     /// Validate cross-references between config sections.
-    /// Logs errors for invalid references. Returns true if valid.
+    /// Logs errors for invalid references and warnings for ignored bindings.
+    /// Returns true if valid. Call it once per config load: every warning
+    /// it logs is logged again by a second call.
     pub fn validate(&self) -> bool {
+        for warning in self.binding_warnings() {
+            log::warn!("{warning}");
+        }
         let mut valid = true;
         for problem in self.binding_problems() {
             log::error!("{problem}");
@@ -1518,6 +1547,72 @@ mod tests {
     }
 
     // -- Binding validation at config load ------------------------------------
+
+    /// `[keybindings.command]` is the root of the which-key tree AND the table
+    /// of modifier shortcuts. Keys the tree or the leader reads are not
+    /// shortcut problems; only a key no reader takes is reported, once.
+    #[test]
+    fn a_bare_command_key_is_not_a_shortcut_problem() {
+        let config = Config::parse(
+            r#"
+            [keybindings.command]
+            leader = "Ctrl-a"
+            _label = "root"
+            y = "TabNew; EnterNormal"
+            Left = "PaneFocusLeft; EnterNormal"
+            "Alt-y" = "Redraw"
+            "Shift-Left" = "Redraw"
+
+            [keybindings.command.t]
+            _label = "Tab"
+            n = "TabNew; EnterNormal"
+        "#,
+        )
+        .unwrap();
+        assert_eq!(config.binding_warnings(), Vec::<String>::new());
+        let tree = config.keybinding_tree();
+        assert!(tree.root.contains_key(&keybindings::TreeKey::Char('y')));
+        let alt_y = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('y'),
+            crossterm::event::KeyModifiers::ALT,
+        );
+        assert!(config.shortcut_bindings().lookup(&alt_y).is_some());
+        let shift_left = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Left,
+            crossterm::event::KeyModifiers::SHIFT,
+        );
+        assert!(config.shortcut_bindings().lookup(&shift_left).is_some());
+    }
+
+    #[test]
+    fn a_key_no_reader_takes_is_reported_once() {
+        let config = Config::parse(
+            r#"
+            [keybindings.normal]
+            w = "Redraw"
+
+            [keybindings.command]
+            y = "TabNew; EnterNormal"
+            "Shift-a" = "Redraw"
+            "Alt-nope" = "Redraw"
+
+            [keybindings.command."Alt-x"]
+            n = "Redraw"
+        "#,
+        )
+        .unwrap();
+        let mut warnings = config.binding_warnings();
+        warnings.sort();
+        assert_eq!(
+            warnings,
+            vec![
+                "[keybindings.normal] is deprecated; use [keybindings.command] instead",
+                "shortcut binding 'Alt-nope': unrecognised key notation, skipping",
+                "shortcut binding 'Alt-x': nested tables are not supported, skipping",
+                "shortcut binding 'Shift-a': modifier required (Alt, Ctrl, etc.), skipping",
+            ]
+        );
+    }
 
     /// The shipped defaults are clean: loading a config with no keybinding
     /// overrides reports nothing and validates.
