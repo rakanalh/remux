@@ -10391,13 +10391,19 @@ async fn handle_command(
                 let mut st = state.lock().await;
                 st.rename_session(&session_name, &new_name)?;
             }
-            let mut cls = clients.lock().await;
-            for client in cls.values_mut() {
-                if client.session_name.as_deref() == Some(&session_name) {
-                    client.session_name = Some(new_name.clone());
+            {
+                let mut cls = clients.lock().await;
+                for client in cls.values_mut() {
+                    if client.session_name.as_deref() == Some(&session_name) {
+                        client.session_name = Some(new_name.clone());
+                    }
                 }
+                announce_session_rename(&cls, &session_name, &new_name);
             }
-            announce_session_rename(&cls, &session_name, &new_name);
+            // The session name is drawn into every attached client's status
+            // bar. Without a frame here the bar keeps the old name until some
+            // other output redraws it.
+            broadcast_full_render(&new_name, state, panes, clients, config, prev_frames).await;
         }
         RemuxCommand::PaneRename(name) => {
             let name = crate::config::pane_title::sanitize_label(&name);
@@ -10939,6 +10945,8 @@ async fn handle_command(
                 }
                 announce_session_rename(&cls, &old, &new);
             }
+            // See `SessionRename`: the bar shows the session name.
+            broadcast_full_render(&new, state, panes, clients, config, prev_frames).await;
         }
         RemuxCommand::FolderRename { old, new } => {
             log::debug!("server: FolderRename old={old:?} new={new:?}");
@@ -22948,6 +22956,62 @@ mod popup_tests {
         assert_eq!(
             renamed(rig.drain()),
             Some(("work".to_string(), "play".to_string()))
+        );
+        rig.finish().await;
+    }
+
+    /// The session name is in every attached client's status bar, so a rename
+    /// by either command must send each of them a frame. A client that later
+    /// sends `ModeChanged` gets one anyway, which hid this for the Prefix-key
+    /// and session-manager routes.
+    #[tokio::test]
+    async fn a_session_rename_sends_every_attached_client_a_frame() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
+        let mut other = rig.add_client(2, 100, 30, None).await;
+        let frames = |msgs: Vec<ServerMessage>| {
+            msgs.iter()
+                .filter(|m| {
+                    matches!(
+                        m,
+                        ServerMessage::FullRender { .. } | ServerMessage::RenderDiff { .. }
+                    )
+                })
+                .count()
+        };
+        let drain_other = |rx: &mut mpsc::UnboundedReceiver<ServerMessage>| {
+            let mut seen = Vec::new();
+            while let Ok(m) = rx.try_recv() {
+                seen.push(m);
+            }
+            seen
+        };
+        rig.drain();
+        drain_other(&mut other);
+
+        rig.command(RemuxCommand::SessionRename("work".to_string()))
+            .await;
+        assert!(
+            frames(rig.drain()) > 0,
+            "SessionRename: the requester gets a frame"
+        );
+        assert!(
+            frames(drain_other(&mut other)) > 0,
+            "SessionRename: a second client on the session gets a frame"
+        );
+
+        rig.command(RemuxCommand::SessionRenameByName {
+            old: "work".to_string(),
+            new: "play".to_string(),
+        })
+        .await;
+        assert!(
+            frames(rig.drain()) > 0,
+            "SessionRenameByName: the requester gets a frame"
+        );
+        assert!(
+            frames(drain_other(&mut other)) > 0,
+            "SessionRenameByName: a second client on the session gets a frame"
         );
         rig.finish().await;
     }
