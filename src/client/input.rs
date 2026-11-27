@@ -34,6 +34,20 @@ pub enum Mode {
     SessionManager,
 }
 
+impl Mode {
+    /// The name `ClientMessage::ModeChanged` carries for this mode.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Mode::Normal => "NORMAL",
+            Mode::Command => "COMMAND",
+            Mode::Visual => "VISUAL",
+            Mode::CommandPalette => "PALETTE",
+            Mode::Search => "SEARCH",
+            Mode::SessionManager => "SESSION_MANAGER",
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SelectionMode
 // ---------------------------------------------------------------------------

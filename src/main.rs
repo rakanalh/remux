@@ -5547,6 +5547,20 @@ async fn run_client_loop(
                         if was_renaming && input.rename_overlay.is_none() && !matches!(action, InputAction::RenameUpdate(_)) {
                             renderer.clear_overlay()?;
                             renderer.flush()?;
+                            // The popup told the server COMMAND when it opened, and
+                            // several confirms (a new or renamed View, a context-menu
+                            // rename) send no mode of their own. A View hides the
+                            // server's bar, so a missed reset shows only when the
+                            // View is left. A context-menu rename runs here too, and a
+                            // failed send from one must not quit the client.
+                            if let Err(e) = mgr
+                                .send_foreground(ClientMessage::ModeChanged {
+                                    mode: input.mode.wire_name().to_string(),
+                                })
+                                .await
+                            {
+                                log::warn!("rename prompt: mode reset failed: {e}");
+                            }
                         }
                         // If the palette was dismissed by this key, tear its
                         // overlay down here -- once, for EVERY action arm.
@@ -5558,6 +5572,20 @@ async fn run_client_loop(
                         if was_in_palette && input.command_palette.is_none() {
                             renderer.clear_command_palette_overlay()?;
                             renderer.flush()?;
+                            // The palette told the server PALETTE when it opened.
+                            // `CommandPaletteClose` sends the mode it leaves to, but
+                            // a client-only action picked with Enter (`ViewClose`,
+                            // `ViewLayoutNext`, ...) sends none.
+                            if !matches!(action, InputAction::CommandPaletteClose) {
+                                if let Err(e) = mgr
+                                    .send_foreground(ClientMessage::ModeChanged {
+                                        mode: input.mode.wire_name().to_string(),
+                                    })
+                                    .await
+                                {
+                                    log::warn!("command palette: mode reset failed: {e}");
+                                }
+                            }
                         }
                         match action {
                             InputAction::SendToPty(data) => {
@@ -7118,6 +7146,10 @@ async fn run_client_loop(
                                         input.session_manager = None;
                                         pending_view_add = false;
                                         pending_panes = panes;
+                                        // The manager told the server SESSION_MANAGER.
+                                        // The picker that replaces it claims no server
+                                        // mode, as it does when `Prefix w a` opens it.
+                                        mgr.send_foreground(ClientMessage::ModeChanged { mode: "NORMAL".to_string() }).await?;
                                         input.mode = Mode::Command;
                                         let names: Vec<String> = views.iter().map(|v| v.name.clone()).collect();
                                         input.view_picker = Some(crate::client::input::ViewPickerOverlay::new(names));
@@ -7618,6 +7650,11 @@ async fn run_client_loop(
                                 // and reset mode to Normal. Resolve the switcher
                                 // index against the (possibly-since-rebuilt) cache and
                                 // enter that view by id.
+                                //
+                                // The switcher told the server COMMAND when it opened.
+                                // A View hides the server's bar, so without this the
+                                // stale COMMAND shows when the View is left.
+                                mgr.send_foreground(ClientMessage::ModeChanged { mode: "NORMAL".to_string() }).await?;
                                 if index < views.len() {
                                     enter_view(
                                         mgr,
