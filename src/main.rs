@@ -3287,6 +3287,11 @@ fn paint_view(
         Mode::Search => "SEARCH",
         Mode::SessionManager => "SESSION_MANAGER",
     };
+    let notice = input
+        .view_notice
+        .as_ref()
+        .filter(|n| n.view == view.id)
+        .map(|n| n.text.as_str());
     let mut composed =
         crate::client::view::composite(view, area, compositor_theme, mode, border_style);
     let cell_title = view
@@ -3307,6 +3312,7 @@ fn paint_view(
         &view_name,
         cell_title,
         view.layout_name(),
+        notice,
         compositor_theme,
     );
     // Show the terminal cursor at the focused cell's source cursor position (if
@@ -3335,6 +3341,7 @@ fn paint_view(
             &view_name,
             cell_title,
             view.layout_name(),
+            notice,
             cols,
             compositor_theme,
         )
@@ -5114,6 +5121,29 @@ async fn run_client_loop(
     // Whether the right button went down on something that got the press, so
     // its release is forwarded and a release with no such press is not.
     let mut right_down = false;
+    // Repaint the View on screen, if any. A failed repaint is logged: the
+    // callers are notice changes, which must never end the client.
+    macro_rules! repaint_active_view {
+        () => {
+            if let Some(av) = active_view {
+                if let Err(e) = paint_view(
+                    &mut renderer,
+                    &chrome,
+                    &views[av],
+                    &input,
+                    &whichkey,
+                    &theme,
+                    &compositor_theme,
+                    &view_border_style,
+                    &which_key_position,
+                    viewport_top,
+                    focused_pane_rect.as_ref(),
+                ) {
+                    log::warn!("view: repainting the View failed: {e}");
+                }
+            }
+        };
+    }
     // What a key or a click did to the open context menu: repaint, close, or
     // close and run the chosen row. A macro because it reads a dozen of this
     // loop's locals, which a function would take as a dozen parameters.
@@ -5348,7 +5378,17 @@ async fn run_client_loop(
         let verify_wait = verifier
             .next_deadline()
             .map(|due| due.saturating_duration_since(Instant::now()));
+        let notice_wait = input
+            .view_notice
+            .as_ref()
+            .map(|n| n.until.saturating_duration_since(Instant::now()));
         tokio::select! {
+            // A View notice that has lived its time. It must go without
+            // waiting for any other event to repaint the bar.
+            _ = tokio::time::sleep(notice_wait.unwrap_or_default()), if notice_wait.is_some() => {
+                input.view_notice = None;
+                repaint_active_view!();
+            }
             // A remote that has not answered a tree request in time. The pass
             // asks it again, or drops it so that it is redialled.
             _ = tokio::time::sleep(verify_wait.unwrap_or_default()), if verify_wait.is_some() => {
@@ -5368,6 +5408,11 @@ async fn run_client_loop(
                     Some(Ok(crossterm::event::Event::Key(key)))
                         if key.kind == KeyEventKind::Press =>
                     {
+                        // Any key ends a notice before it is handled, so a key
+                        // that refuses again shows a fresh one.
+                        if input.view_notice.take().is_some() {
+                            repaint_active_view!();
+                        }
                         // An open context menu is modal and owns every key. It
                         // sits ahead of the sidebar key gate below, which would
                         // otherwise hand j/k/Enter/Esc to a focused panel.
@@ -7979,6 +8024,7 @@ async fn run_client_loop(
                                     unsubscribe_view_cells(mgr, &views[av]).await?;
                                     active_view = None;
                                     active_view_id = None;
+                                    input.view_notice = None;
                                     broadcast_views(&mut chrome, &views, None);
                                     // The screen goes back to the content, so
                                     // focus and any mouse grab do too -- same
@@ -8047,6 +8093,11 @@ async fn run_client_loop(
                         }
                     }
                     Some(Ok(crossterm::event::Event::Mouse(mouse))) => {
+                        if matches!(mouse.kind, MouseEventKind::Down(_))
+                            && input.view_notice.take().is_some()
+                        {
+                            repaint_active_view!();
+                        }
                         // An open context menu is over everything, the popup
                         // included, so it is asked first. A press outside it
                         // closes it and then acts as if the menu had not been
@@ -10583,6 +10634,7 @@ async fn run_client_loop(
                                     }
                                     active_view = None;
                                     active_view_id = None;
+                                    input.view_notice = None;
                                     broadcast_views(&mut chrome, &views, None);
                                     // The screen goes back to the content, so
                                     // focus and any mouse grab do too -- same

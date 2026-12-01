@@ -676,6 +676,9 @@ pub struct InputHandler {
     /// mirroring. Written only by the main loop's `arm_mirror` and
     /// `end_mirror`, outside tests.
     pub mirror: bool,
+    /// The notice on the View bar, drawn only on the View it names. Written
+    /// by the main loop's `show_view_notice`, cleared there.
+    pub view_notice: Option<crate::client::view::ViewNotice>,
 }
 
 /// Inline text input overlay state used for rename operations.
@@ -1959,6 +1962,7 @@ impl InputHandler {
             context_menu: None,
             rename_explicit: None,
             mirror: false,
+            view_notice: None,
         }
     }
 
