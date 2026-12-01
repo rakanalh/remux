@@ -10704,21 +10704,12 @@ async fn handle_command(
             // session and their input now reaches the layout; a bystander still
             // painting it would be typing blind.
             if popup_hidden {
-                // The broadcast skips a client scrolled in the pane that owns
-                // input, by this same clamped test, and the requester must
-                // still see where it landed.
-                let max = panes
-                    .lock()
-                    .await
-                    .get(&pane_id)
-                    .map_or(0, |p| p.screen.max_scroll_offset());
-                let requester_skipped = clients
-                    .lock()
-                    .await
-                    .get(&client_id)
-                    .is_some_and(|c| c.scroll_of(pane_id).min(max) != 0);
-                broadcast_full_render(&session, state, panes, clients, config, prev_frames).await;
-                if requester_skipped {
+                // The requester must see where it landed even when it is
+                // scrolled in that pane, which the broadcast skips.
+                let skipped =
+                    broadcast_full_render(&session, state, panes, clients, config, prev_frames)
+                        .await;
+                if skipped.contains(&client_id) {
                     send_full_render_to_client(
                         client_id,
                         &session,
@@ -16872,6 +16863,8 @@ async fn send_full_render_to_client(
     pf.insert(client_id, stored);
 }
 
+/// Returns the clients it left out because the pane that owns their input is
+/// scrolled, so a caller that must reach one of them can send it its own frame.
 async fn broadcast_full_render(
     session_name: &str,
     state: &Arc<Mutex<ServerState>>,
@@ -16879,7 +16872,7 @@ async fn broadcast_full_render(
     clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
     config: &Arc<Config>,
     prev_frames: &PrevFrameCache,
-) {
+) -> Vec<u64> {
     let (cols, rows, mode, pin, selection, si, client_count, naming, theme) = {
         let cls = clients.lock().await;
         let attached: Vec<_> = cls
@@ -16887,7 +16880,7 @@ async fn broadcast_full_render(
             .filter(|c| c.session_name.as_deref() == Some(session_name))
             .collect();
         if attached.is_empty() {
-            return;
+            return Vec::new();
         }
         let count = attached.len();
         let cols = attached.iter().map(|c| c.cols).min().unwrap_or(80);
@@ -17039,6 +17032,7 @@ async fn broadcast_full_render(
     };
 
     let mut per_client: Vec<(u64, bool)> = Vec::new();
+    let mut skipped: Vec<u64> = Vec::new();
     let targets: Vec<(u64, mpsc::UnboundedSender<ServerMessage>, bool, bool)> = {
         let mut cls = clients.lock().await;
         let mut shared = Vec::new();
@@ -17048,6 +17042,7 @@ async fn broadcast_full_render(
             }
             sweep_mirror_pin(*id, c, at);
             if input_target.is_some_and(|fp| clamped_scroll(c, fp) != 0) {
+                skipped.push(*id);
                 continue;
             }
             let force_full = c.needs_full_render;
@@ -17130,6 +17125,7 @@ async fn broadcast_full_render(
         )
         .await;
     }
+    skipped
 }
 
 /// Refresh the name of every pane in the session's active tab that the user
