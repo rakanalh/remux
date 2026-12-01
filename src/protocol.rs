@@ -249,7 +249,13 @@ pub enum ConnDescriptor {
 /// server has no pin: it would deliver the input to one pane while the user
 /// believes every pane received it. The bump makes the new client refuse that
 /// server at the handshake.
-pub const PROTOCOL_VERSION: u32 = 28;
+///
+/// 28 -> 29: `hide_popup` on [`RemuxCommand::SessionSwitchPane`], set by a
+/// View's "go to tab". A 28 server DECODES the command and drops the field, so
+/// the user lands on the tab's popup and the next keys reach the popup's shell
+/// instead of the pane asked for. The bump makes the new client refuse that
+/// server at the handshake.
+pub const PROTOCOL_VERSION: u32 = 29;
 
 /// `text` as a paste to a pane whose bracketed-paste (2004) flag is `wrap`.
 ///
@@ -2710,6 +2716,10 @@ pub enum RemuxCommand {
         session: String,
         tab_index: usize,
         pane_id: u64,
+        /// Hide the tab's visible popup and focus the pane, instead of landing
+        /// on the popup. The popup's pane and shell are kept.
+        #[serde(default)]
+        hide_popup: bool,
     },
     /// Close a tab by index in a specific session.
     TabCloseByIndex {
@@ -4621,6 +4631,7 @@ mod tests {
             session: "dev".to_string(),
             tab_index: 0,
             pane_id: 42,
+            hide_popup: true,
         });
         let encoded = encode_message(&msg).unwrap();
         let len = decode_message_length(encoded[..4].try_into().unwrap());
@@ -4630,10 +4641,29 @@ mod tests {
                 session,
                 tab_index,
                 pane_id,
+                hide_popup,
             }) => {
                 assert_eq!(session, "dev");
                 assert_eq!(tab_index, 0);
                 assert_eq!(pane_id, 42);
+                assert!(hide_popup);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_switch_pane_without_hide_popup_decodes_as_false() {
+        let body =
+            r#"{"Command":{"SessionSwitchPane":{"session":"dev","tab_index":1,"pane_id":7}}}"#;
+        match serde_json::from_str::<ClientMessage>(body).unwrap() {
+            ClientMessage::Command(RemuxCommand::SessionSwitchPane {
+                hide_popup,
+                pane_id,
+                ..
+            }) => {
+                assert_eq!(pane_id, 7);
+                assert!(!hide_popup);
             }
             other => panic!("unexpected variant: {other:?}"),
         }
@@ -4960,11 +4990,12 @@ mod tests {
     /// a peer on 24 cannot decode `TabMoveToSession`, a peer on 25 cannot
     /// decode the pane clears, a peer on 26 cannot decode
     /// `ViewCellsVerified`, and a peer on 27 has no mirror pin, so it would
-    /// deliver mirrored `Input` to one pane. The handshake has to refuse each
+    /// deliver mirrored `Input` to one pane, and a peer on 28 drops a
+    /// `SessionSwitchPane`'s `hide_popup`. The handshake has to refuse each
     /// pairing.
     #[test]
-    fn protocol_version_is_28_for_mirror() {
-        assert_eq!(PROTOCOL_VERSION, 28);
+    fn protocol_version_is_29_for_hide_popup() {
+        assert_eq!(PROTOCOL_VERSION, 29);
     }
 
     #[test]

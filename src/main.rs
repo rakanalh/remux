@@ -1421,6 +1421,7 @@ async fn switch_to_target(
             session: session.clone(),
             tab_index: *tab_index,
             pane_id: *pane_id,
+            hide_popup: false,
         }),
     };
     if let Some(cmd) = narrow {
