@@ -1560,7 +1560,11 @@ async fn request_jump(
         }
     }
     mgr.send(&conn, ClientMessage::ListSessions).await?;
-    *attach_check = Some(AttachCheck::Jump { target, then });
+    *attach_check = Some(AttachCheck::Jump {
+        target,
+        then,
+        origin_view: *active_view_id,
+    });
     Ok(false)
 }
 
@@ -2637,6 +2641,10 @@ enum AttachCheck {
     Jump {
         target: JumpTarget,
         then: Option<RemuxCommand>,
+        /// The View on screen when the jump was asked for. The reply can
+        /// arrive after the user left it or entered another, and then the jump
+        /// is stale and must not pull them out of what they are looking at.
+        origin_view: Option<ViewId>,
     },
     /// A jump on the foreground server, already attached and recorded. A refusal
     /// leaves the client on the session it was on, so the names go back to what
@@ -2686,6 +2694,33 @@ impl AttachCheck {
 /// Re-attach the session behind a closed View, and ask for the session list that
 /// shows whether the name was still good. Without a known session there is
 /// nothing to re-attach, and a pending local fallback will attach by itself.
+/// What a waiting jump does with the `SessionList` from its target server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JumpSettle {
+    /// The View on screen is not the one the jump was asked from.
+    ViewChanged,
+    SessionGone,
+    Switch,
+}
+
+/// The View is compared before the session: a jump the user has moved on
+/// from is dropped quietly even when its session is also gone, because its
+/// notice would land on a View it was never asked from.
+fn settle_jump(
+    session: &str,
+    origin_view: Option<ViewId>,
+    active_view_id: Option<ViewId>,
+    live: &[String],
+) -> JumpSettle {
+    if origin_view != active_view_id {
+        JumpSettle::ViewChanged
+    } else if live.iter().any(|s| s == session) {
+        JumpSettle::Switch
+    } else {
+        JumpSettle::SessionGone
+    }
+}
+
 async fn reattach_after_view(
     mgr: &mut ConnectionManager,
     current_attached: &Option<(ConnId, String)>,
@@ -9784,8 +9819,11 @@ async fn run_client_loop(
                                     );
                                 }
                             }
-                            Some(AttachCheck::Jump { target, then }) => {
-                                if live.iter().any(|s| s == target.session()) {
+                            Some(AttachCheck::Jump { target, then, origin_view }) => match settle_jump(target.session(), origin_view, active_view_id, &live) {
+                                JumpSettle::ViewChanged => {
+                                    log::info!("jump to {target:?}: dropped, the view changed");
+                                }
+                                JumpSettle::Switch => {
                                     let conn = target.conn().clone();
                                     chrome.leave_sidebar();
                                     switch_to_target(
@@ -9805,14 +9843,15 @@ async fn run_client_loop(
                                     if let Some(cmd) = then {
                                         mgr.send(&conn, ClientMessage::Command(cmd)).await?;
                                     }
-                                } else {
+                                }
+                                JumpSettle::SessionGone => {
                                     log::info!("jump to {target:?}: dropped, the session is gone");
                                     let text = format!("jump: session {} is gone", target.session());
                                     if show_view_notice(&mut input, active_view.map(|av| &views[av]), text) {
                                         repaint_active_view!();
                                     }
                                 }
-                            }
+                            },
                             Some(AttachCheck::Jumped { conn, session, before }) => {
                                 let refused = !live.contains(&session)
                                     && current_attached
@@ -11719,7 +11758,12 @@ mod tests {
                 conn: conn.clone(),
                 session: session.clone(),
             };
-            assert!(!AttachCheck::Jump { target, then: None }.owes_attach());
+            assert!(!AttachCheck::Jump {
+                target,
+                then: None,
+                origin_view: None
+            }
+            .owes_attach());
             let before = Box::new(SessionNames {
                 current: None,
                 previous: None,
@@ -11734,6 +11778,40 @@ mod tests {
         }
 
         #[test]
+        fn a_waiting_jump_is_dropped_when_the_view_on_screen_changed() {
+            let live = vec!["beta".to_string()];
+            assert_eq!(
+                settle_jump("beta", Some(4), Some(4), &live),
+                JumpSettle::Switch
+            );
+            assert_eq!(settle_jump("beta", None, None, &live), JumpSettle::Switch);
+            assert_eq!(
+                settle_jump("gone", Some(4), Some(4), &live),
+                JumpSettle::SessionGone
+            );
+            assert_eq!(
+                settle_jump("beta", Some(4), Some(5), &live),
+                JumpSettle::ViewChanged,
+                "another View"
+            );
+            assert_eq!(
+                settle_jump("beta", Some(4), None, &live),
+                JumpSettle::ViewChanged,
+                "the View was left"
+            );
+            assert_eq!(
+                settle_jump("beta", None, Some(5), &live),
+                JumpSettle::ViewChanged,
+                "a View was entered"
+            );
+            assert_eq!(
+                settle_jump("gone", Some(4), Some(5), &live),
+                JumpSettle::ViewChanged,
+                "the view wins"
+            );
+        }
+
+        #[test]
         fn a_deferred_jump_is_settled_by_its_target_server() {
             let far = ConnId::Remote("far".to_string());
             let target = JumpTarget::Tab {
@@ -11741,7 +11819,11 @@ mod tests {
                 session: "r1".to_string(),
                 tab_index: 1,
             };
-            let mut check = Some(AttachCheck::Jump { target, then: None });
+            let mut check = Some(AttachCheck::Jump {
+                target,
+                then: None,
+                origin_view: None,
+            });
             assert_eq!(check.as_ref().map(AttachCheck::conn), Some(&far));
             let mut creating = None;
             forget_pending_on(&far, &mut check, &mut creating);

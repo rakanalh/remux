@@ -29,6 +29,8 @@ expiry timer can have repainted; each also asserts its client log line):
                  the local server.log gets no ListSessionTree and no Attach
   exited         `pane closed`
   popup_cell     a cell aliasing a popup pane: `pane is not in a tab`
+  view_changed   the remote's SessionList is held until the user has entered
+                 another View: the stale jump is dropped and they stay there
   remote_down    the relay killed and redials failing: `remote mini not
                  connected`, and the ssh shim is not run by the key
   timeout        the server paused past the 3 s wait: `no answer from local`;
@@ -222,11 +224,11 @@ def switcher_selected(t):
     return None
 
 
-def enter_view(t):
+def enter_view(t, name=VIEW):
     t.send(b"\x1bs", 1.0)
     for _ in range(20):
         row = switcher_selected(t)
-        if row is not None and (row == VIEW or row.endswith(" " + VIEW)):
+        if row is not None and (row == name or row.endswith(" " + name)):
             t.send(b"\r", 2.0)
             break
         t.send(b"j", 0.2)
@@ -234,7 +236,7 @@ def enter_view(t):
         t.dump("switcher: no view row")
         t.send(b"\x1b", 0.4)
     view_ready(t)
-    if not in_view(t):
+    if name not in bar(t):
         t.dump("not in the view")
         raise SystemExit("ABORT: the view never came up; every check after it would be vacuous")
 
@@ -699,7 +701,42 @@ def case_dormant():
 # Remote
 # ---------------------------------------------------------------------------
 
-def start_fake_remote(name):
+# Between the `ssh` shim and the relay: everything passes, except that a
+# `SessionList` from the remote waits while the `hold` file exists, after
+# touching `held` so the harness knows one is waiting.
+HOLD_PROXY = r"""
+import os, struct, subprocess, sys, threading, time
+hold, held = sys.argv[1], sys.argv[2]
+relay = subprocess.Popen(sys.argv[3:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def up():
+    while True:
+        b = os.read(0, 65536)
+        if not b:
+            break
+        relay.stdin.write(b)
+        relay.stdin.flush()
+    relay.stdin.close()
+threading.Thread(target=up, daemon=True).start()
+def exact(k):
+    buf = b""
+    while len(buf) < k:
+        c = relay.stdout.read(k - len(buf))
+        if not c:
+            os._exit(0)
+        buf += c
+    return buf
+while True:
+    hdr = exact(4)
+    body = exact(struct.unpack(">I", hdr)[0])
+    if body.startswith(b'{"SessionList"') and os.path.exists(hold):
+        open(held, "a").close()
+        while os.path.exists(hold):
+            time.sleep(0.05)
+    os.write(1, hdr + body)
+"""
+
+
+def start_fake_remote(name, hold=False):
     remote = run_dir(f"rmx-vgoto-r/{name}")
     shutil.rmtree(remote, ignore_errors=True)
     for d in ("run", "state", "data", "config", "home", "bin"):
@@ -714,8 +751,13 @@ def start_fake_remote(name):
     with open(shim, "w") as f:
         f.write("#!/bin/sh\n" + f"echo call >> {remote}/shim.calls\n"
                 + "".join(f"export {k}={v}\n" for k, v in xdg.items())
-                + f"echo $$ >> {relay_pids()}\n" f"exec {BIN} relay\n")
+                + f"echo $$ >> {relay_pids()}\n"
+                + (f"exec python3 -I {remote}/bin/proxy.py {remote}/hold {remote}/held {BIN} relay\n"
+                   if hold else f"exec {BIN} relay\n"))
     os.chmod(shim, 0o755)
+    if hold:
+        with open(f"{remote}/bin/proxy.py", "w") as f:
+            f.write(HOLD_PROXY)
     env = {**os.environ, **xdg, "HOME": f"{remote}/home", "SHELL": "/bin/sh", "ENV": "/dev/null",
            "TERM": "xterm-256color", "PS1": "$ "}
     server = subprocess.Popen([BIN, "server"], env=env, stdout=subprocess.DEVNULL,
@@ -731,8 +773,8 @@ def start_fake_remote(name):
     return remote, server
 
 
-def remote_rig(label):
-    remote, server = start_fake_remote(label)
+def remote_rig(label, hold=False):
+    remote, server = start_fake_remote(label, hold)
     rp = make_session(remote, "rem")["tabs"][0]["panes"][0]["id"]
     config = '[remotes.mini]\nssh = "whatever"\nremux_path = "remux"\nauto_connect = true\n'
     env = {"PATH": f"{remote}/bin:" + os.environ.get("PATH", "")}
@@ -802,6 +844,41 @@ def case_remote_down():
     server.wait()
 
 
+def case_view_changed():
+    """The jump waits for the remote's `SessionList`; the user enters another
+    View before it comes, and the late reply must not pull them out of it."""
+    label = "view_changed"
+    t, rundir, remote, server, rp = remote_rig(label, hold=True)
+    w = Wire(rundir)
+    w.send({"ViewCreate": {"name": "Other"}})
+    other = w.await_msg("ViewCreated")["id"]
+    hp = w.sessions()[0]["tabs"][0]["panes"][0]["id"]
+    w.send({"ViewAddCells": {"id": other, "cells": [["Local", hp]]}})
+    time.sleep(0.4)
+    w.close()
+    open(f"{remote}/hold", "w").close()
+    try:
+        go(t, 0.5)
+        end = time.time() + 8
+        while time.time() < end and not os.path.exists(f"{remote}/held"):
+            t.pump(0.2)
+        if not check(os.path.exists(f"{remote}/held"),
+                     f"{label}: fixture: the jump is waiting on the remote's SessionList"):
+            t.dump(label)
+        enter_view(t, "Other")
+    finally:
+        os.remove(f"{remote}/hold")
+    t.pump(2.5)
+    b = bar(t)
+    if not check("Other" in b and " rem " not in b, f"{label}: the client stays in the other View ({b.rstrip()!r})"):
+        t.dump(label)
+    check("dropped, the view changed" in t.log("client"), f"{label}: the client logs the stale jump")
+    check("SessionSwitchPane" not in server_log(remote), f"{label}: the remote never got the switch")
+    finish(t, label, extra_logs=(server_log(remote),))
+    server.kill()
+    server.wait()
+
+
 CASES = {
     "other_session": case_other_session,
     "mirror": case_mirror,
@@ -819,6 +896,7 @@ CASES = {
     "dormant": case_dormant,
     "remote": case_remote,
     "remote_down": case_remote_down,
+    "view_changed": case_view_changed,
 }
 
 
