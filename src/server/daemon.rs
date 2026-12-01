@@ -10704,7 +10704,33 @@ async fn handle_command(
             // session and their input now reaches the layout; a bystander still
             // painting it would be typing blind.
             if popup_hidden {
+                // The broadcast skips a client scrolled in the pane that owns
+                // input, by this same clamped test, and the requester must
+                // still see where it landed.
+                let max = panes
+                    .lock()
+                    .await
+                    .get(&pane_id)
+                    .map_or(0, |p| p.screen.max_scroll_offset());
+                let requester_skipped = clients
+                    .lock()
+                    .await
+                    .get(&client_id)
+                    .is_some_and(|c| c.scroll_of(pane_id).min(max) != 0);
                 broadcast_full_render(&session, state, panes, clients, config, prev_frames).await;
+                if requester_skipped {
+                    send_full_render_to_client(
+                        client_id,
+                        &session,
+                        state,
+                        panes,
+                        clients,
+                        config,
+                        prev_frames,
+                        RenderCtx::default(),
+                    )
+                    .await;
+                }
             } else {
                 send_full_render_to_client(
                     client_id,
@@ -22455,6 +22481,40 @@ mod popup_tests {
         rig.command(switch_pane(left, true)).await;
         assert_eq!(frames_in(&mut rig.rx), 1, "the requester gets one frame");
         assert_eq!(frames_in(&mut other), 1, "the bystander is told");
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn hiding_the_popup_still_sends_a_frame_to_a_requester_scrolled_in_the_target_pane() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
+        let (left, _, _) = two_panes_popup_up(&rig, dir.path()).await;
+        {
+            let mut ps = rig.panes.lock().await;
+            let lines: String = (0..80).map(|i| format!("line {i}\r\n")).collect();
+            ps.get_mut(&left)
+                .unwrap()
+                .screen
+                .process_output(lines.as_bytes());
+        }
+        rig.clients
+            .lock()
+            .await
+            .get_mut(&CLIENT)
+            .unwrap()
+            .set_scroll(left, 3);
+        rig.drain_until_quiet().await;
+
+        rig.command(switch_pane(left, true)).await;
+        assert_eq!(
+            rig.state.lock().await.sessions["main"].tabs[0].focused_pane,
+            left
+        );
+        assert_eq!(
+            frames_in(&mut rig.rx),
+            1,
+            "the scrolled requester sees the hide"
+        );
         rig.finish().await;
     }
 
