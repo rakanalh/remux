@@ -595,6 +595,7 @@
 # a = "ViewAddPane"
 # r = "ViewRename"
 # x = "ViewRemovePane"
+# g = "ViewGotoTab"
 # " " = "ViewLayoutNext"
 # q = "ViewClose"
 # d = "ViewDelete"
@@ -766,6 +767,7 @@
 #   ViewAddPane                     — Add a pane to the active view
 #   ViewRename                      — Rename the active view
 #   ViewRemovePane                  — Drop the focused cell from the active view
+#   ViewGotoTab                     — Go to the focused cell's own tab and pane
 #   ViewLayoutNext                  — Cycle the active view's layout
 #   ViewClose                       — Leave the active view (it keeps existing)
 #   ViewDelete                      — Delete the active view for everyone

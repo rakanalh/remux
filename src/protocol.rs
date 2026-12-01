@@ -3031,6 +3031,9 @@ pub enum ClientAction {
     ViewRename,
     /// Drop the focused cell from the active view.
     ViewRemovePane,
+    /// Leave the active view for the focused cell's own pane, in its session
+    /// and tab on its own connection.
+    ViewGotoTab,
     /// Cycle the active view's layout mode.
     ViewLayoutNext,
     /// Leave the active view (it keeps existing).
@@ -3237,6 +3240,7 @@ pub fn action_specs() -> &'static [ActionSpec] {
             ActionSpec::client("ViewAddPane", ClientAction::ViewAddPane).label("add pane"),
             ActionSpec::client("ViewRename", ClientAction::ViewRename).label("rename view"),
             ActionSpec::client("ViewRemovePane", ClientAction::ViewRemovePane).label("remove cell"),
+            ActionSpec::client("ViewGotoTab", ClientAction::ViewGotoTab).label("go to tab"),
             ActionSpec::client("ViewLayoutNext", ClientAction::ViewLayoutNext).label("layout next"),
             ActionSpec::client("ViewClose", ClientAction::ViewClose).label("close view"),
             ActionSpec::client("ViewDelete", ClientAction::ViewDelete).label("delete view"),

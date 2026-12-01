@@ -154,6 +154,7 @@ impl AgentRow {
             session: self.entry.session.clone(),
             tab_index: self.entry.tab_index,
             pane_id: self.entry.pane_id,
+            hide_popup: false,
         }
     }
 }
@@ -1039,6 +1040,7 @@ mod tests {
                 session: "far".to_string(),
                 tab_index: 0,
                 pane_id: 3,
+                hide_popup: false,
             })
         );
     }
@@ -1089,6 +1091,7 @@ mod tests {
                 session: "c".to_string(),
                 tab_index: 0,
                 pane_id: 3,
+                hide_popup: false,
             }),
             "Enter must still go where the user was looking"
         );
@@ -1121,6 +1124,7 @@ mod tests {
                 session: "far".to_string(),
                 tab_index: 0,
                 pane_id: 1,
+                hide_popup: false,
             })
         );
     }
@@ -1256,6 +1260,7 @@ mod tests {
                 session: "here".to_string(),
                 tab_index: 0,
                 pane_id: 1,
+                hide_popup: false,
             })
         );
         // And a click on the note's row selects nothing.

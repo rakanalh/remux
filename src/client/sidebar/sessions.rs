@@ -659,6 +659,7 @@ impl SidebarPlugin for SessionsPlugin {
                     session: session.clone(),
                     tab_index,
                     pane_id,
+                    hide_popup: false,
                 };
                 vec![
                     MenuItem::new("Switch", MenuAction::Jump(target)).hint(Some("Enter".into())),
@@ -967,6 +968,7 @@ mod tests {
                 session: "alpha".to_string(),
                 tab_index: 0,
                 pane_id: 11,
+                hide_popup: false,
             })
         );
     }
@@ -1303,6 +1305,7 @@ mod tests {
                 session: "alpha".to_string(),
                 tab_index: 0,
                 pane_id: 11,
+                hide_popup: false,
             })
         );
         assert_eq!(

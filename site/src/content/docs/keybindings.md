@@ -219,6 +219,7 @@ Only characters are sent. `Ctrl-<letter>` sends the control character; `Alt` and
 | `a` | `ViewAddPane` | |
 | `r` | `ViewRename` | |
 | `x` | `ViewRemovePane` | |
+| `g` | `ViewGotoTab` | |
 | `Space` | `ViewLayoutNext` | |
 | `q` | `ViewClose` | |
 | `d` | `ViewDelete` | |
@@ -412,6 +413,7 @@ Every action you can bind or run from the command palette. The names are PascalC
 | `ViewAddPane` | Add a pane to the active view |
 | `ViewRename` | Rename the active view |
 | `ViewRemovePane` | Drop the focused cell from the view. The pane itself is untouched. |
+| `ViewGotoTab` | Leave the view for the focused cell's pane, in its own session and tab on its own machine. A popup up on that tab is hidden, not closed. |
 | `ViewLayoutNext` | Cycle the view's layout |
 | `ViewClose` | Leave the view. It keeps existing. |
 | `ViewDelete` | Delete the active view |

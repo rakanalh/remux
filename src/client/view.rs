@@ -32,7 +32,7 @@ use crate::client::registry::ConnId;
 use crate::config::theme::CompositorTheme;
 use crate::config::{BorderStyle, ZoomMode};
 use crate::protocol::{
-    CellColor, CellPending, ConnDescriptor, PaneId, RenderCell, ViewId, ViewInfo,
+    CellColor, CellId, CellPending, ConnDescriptor, PaneId, RenderCell, ViewId, ViewInfo,
 };
 use crate::server::compositor::{
     build_top_border_content, draw_right_segments, draw_tmux_dividers, draw_tmux_tab_bar,
@@ -1433,6 +1433,52 @@ fn put_str(
     x
 }
 
+/// Why "go to tab" cannot leave the View for its focused cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GotoRefusal {
+    NoView,
+    NoCell,
+    Pending(CellPending),
+    Exited,
+    NotConnected,
+}
+
+/// The cell "go to tab" acts on: the focused cell of `view`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GotoCell {
+    pub cell: CellId,
+    pub conn: ConnId,
+    pub pane_id: PaneId,
+}
+
+/// Whether "go to tab" may ask `view`'s focused cell's server where its pane
+/// lives. Every refusal is decided here, before anything is sent, in the order
+/// the variants are listed: a pending cell is pending whatever its connection
+/// says. A session-visible cell is not refused: its tab is where the user would
+/// want to go.
+pub fn goto_cell_target(
+    view: Option<&ClientView>,
+    remote_connected: impl Fn(&str) -> bool,
+) -> Result<GotoCell, GotoRefusal> {
+    let view = view.ok_or(GotoRefusal::NoView)?;
+    let cell = view.cells.get(view.focused).ok_or(GotoRefusal::NoCell)?;
+    if let Some(pending) = cell.pending {
+        return Err(GotoRefusal::Pending(pending));
+    }
+    if cell.exited {
+        return Err(GotoRefusal::Exited);
+    }
+    let remote_down = matches!(&cell.conn, ConnId::Remote(name) if !remote_connected(name));
+    if cell.disconnected || cell.unavailable.is_some() || remote_down {
+        return Err(GotoRefusal::NotConnected);
+    }
+    Ok(GotoCell {
+        cell: cell.id,
+        conn: cell.conn.clone(),
+        pane_id: cell.pane_id,
+    })
+}
+
 /// The fewest columns a notice keeps before the layout name is dropped for it.
 pub const NOTICE_MIN_COLS: usize = 8;
 
@@ -1805,6 +1851,99 @@ mod tests {
     fn view_n(n: usize, layout: LayoutMode, focused: usize) -> ClientView {
         let cells: Vec<ViewCell> = (1..=n as PaneId).map(|id| cell_with(id, None)).collect();
         view_of(cells, layout, focused)
+    }
+
+    // -- Go to tab ------------------------------------------------------------
+
+    fn goto(view: &ClientView, connected: bool) -> Result<GotoCell, GotoRefusal> {
+        goto_cell_target(Some(view), |_| connected)
+    }
+
+    fn one_cell(edit: impl FnOnce(&mut ViewCell)) -> ClientView {
+        let mut cell = cell_with(7, None);
+        cell.id = 3;
+        edit(&mut cell);
+        view_of(vec![cell], gridv(), 0)
+    }
+
+    fn mini() -> ConnId {
+        ConnId::Remote("mini".to_string())
+    }
+
+    #[test]
+    fn goto_refuses_with_no_view_or_no_cell() {
+        assert_eq!(goto_cell_target(None, |_| true), Err(GotoRefusal::NoView));
+        assert_eq!(
+            goto(&view_of(vec![], gridv(), 0), true),
+            Err(GotoRefusal::NoCell)
+        );
+    }
+
+    #[test]
+    fn goto_refuses_a_pending_cell_of_either_kind() {
+        for pending in [CellPending::Dormant, CellPending::Unverified] {
+            let v = one_cell(|c| c.pending = Some(pending));
+            assert_eq!(goto(&v, true), Err(GotoRefusal::Pending(pending)));
+        }
+    }
+
+    #[test]
+    fn goto_refuses_an_exited_cell() {
+        let v = one_cell(|c| c.exited = true);
+        assert_eq!(goto(&v, true), Err(GotoRefusal::Exited));
+    }
+
+    #[test]
+    fn goto_refuses_a_cell_it_cannot_reach() {
+        let disconnected = one_cell(|c| c.disconnected = true);
+        assert_eq!(goto(&disconnected, true), Err(GotoRefusal::NotConnected));
+        let unavailable = one_cell(|c| c.unavailable = Some("not connected: mini".into()));
+        assert_eq!(goto(&unavailable, true), Err(GotoRefusal::NotConnected));
+        let remote = one_cell(|c| c.conn = mini());
+        assert_eq!(goto(&remote, false), Err(GotoRefusal::NotConnected));
+    }
+
+    #[test]
+    fn goto_accepts_healthy_local_remote_and_session_visible_cells() {
+        let local = one_cell(|_| {});
+        let want = |conn| GotoCell {
+            cell: 3,
+            conn,
+            pane_id: 7,
+        };
+        assert_eq!(
+            goto(&local, false),
+            Ok(want(ConnId::Local)),
+            "a local cell needs no remote"
+        );
+        let remote = one_cell(|c| c.conn = mini());
+        assert_eq!(goto(&remote, true), Ok(want(mini())));
+        let mut snap = snap_filled(2, 2, 'x');
+        snap.session_visible = true;
+        let visible = one_cell(|c| c.snapshot = Some(snap));
+        assert!(visible.cells[0].is_session_visible());
+        assert_eq!(goto(&visible, true), Ok(want(ConnId::Local)));
+    }
+
+    #[test]
+    fn goto_reports_pending_before_the_connection() {
+        let v = one_cell(|c| {
+            c.conn = mini();
+            c.pending = Some(CellPending::Unverified);
+            c.disconnected = true;
+            c.exited = true;
+        });
+        assert_eq!(
+            goto(&v, false),
+            Err(GotoRefusal::Pending(CellPending::Unverified))
+        );
+    }
+
+    #[test]
+    fn goto_acts_on_the_focused_cell() {
+        let mut v = view_of(vec![cell_with(1, None), cell_with(2, None)], gridv(), 1);
+        v.cells[0].exited = true;
+        assert_eq!(goto(&v, true).map(|g| g.pane_id), Ok(2));
     }
 
     // -- Mouse/visual mapping into a cell's content --------------------------
