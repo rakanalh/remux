@@ -1449,7 +1449,6 @@ async fn switch_to_target(
 enum GotoResolve {
     /// The View or its focused cell changed since the key: drop it quietly.
     ViewChanged,
-    /// The pane is in no tab of the tree.
     NotInTab,
     /// Jump there, hiding the tab's popup.
     Jump(JumpTarget),
@@ -5231,7 +5230,6 @@ async fn run_client_loop(
     // `pending_panes` when the tree arrives, and complete the add once the user
     // picks a target view in the picker overlay.
     let mut pending_view_add = false;
-    // A "go to tab" waiting for its cell's session tree.
     let mut pending_goto: Option<PendingGoto> = None;
     // Panes waiting to be added to a view once the user picks a target in the
     // picker. The `w a` path resolves exactly one (the focused pane, via a tree
