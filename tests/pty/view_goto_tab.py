@@ -14,6 +14,8 @@ Landing cases (the shell that receives the next line proves where the keys go:
   popup_up       the cell's tab has its popup up: the jump hides it, then a
                  PopupToggle shows the SAME shell (a variable set in it before)
   palette        the command palette's `ViewGotoTab` does the same
+  mirror         armed in the View: the jump ends the View's mirror, and the
+                 server bar after landing has no `[MIRROR`
   remote         a cell on the fake remote `mini`: the landing line is written
                  to a file by the remote pane's shell, naming the remote's own
                  runtime dir, and only the remote's server.log sees the jump
@@ -353,6 +355,24 @@ def case_other_session():
     landed(t, rundir, "beta", bp, label)
     check(f'view goto: pane {bp} is in session="beta" tab_index=0' in t.log("client"),
           f"{label}: the client logs where the pane is")
+    finish(t, label)
+
+
+def case_mirror():
+    label = "mirror"
+    t, rundir, home, beta = home_and_beta(label)
+    hp, bp = home["tabs"][0]["panes"][0]["id"], beta["tabs"][0]["panes"][0]["id"]
+    vid, cells = make_view(rundir, [["Local", hp], ["Local", bp]])
+    focus_cell(rundir, vid, cells[1])
+    enter_view(t)
+    t.send(b"\x1bi", 1.0)
+    if not check("[MIRROR" in bar(t), f"{label}: fixture: armed in the View ({bar(t).rstrip()!r})"):
+        t.dump(label)
+    go(t)
+    landed(t, rundir, "beta", bp, label)
+    check("[MIRROR" not in bar(t), f"{label}: the bar after landing has no [MIRROR ({bar(t).rstrip()!r})")
+    check(f"mirror: ended View {{ id: {vid} }} (scope left)" in t.log("client"),
+          f"{label}: the client logs the View's mirror ended by the scope sweep")
     finish(t, label)
 
 
@@ -784,6 +804,7 @@ def case_remote_down():
 
 CASES = {
     "other_session": case_other_session,
+    "mirror": case_mirror,
     "inactive_tab": case_inactive_tab,
     "monocle": case_monocle,
     "popup_up": case_popup_up,
