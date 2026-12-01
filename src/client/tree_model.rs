@@ -151,15 +151,14 @@ impl JumpTarget {
     }
 }
 
-/// Where `pane_id` lives in a session tree from `conn`: the first tab, in
-/// tree order, whose panes hold it. Dormant sessions and popup panes are in no
-/// tree, so either is `None`.
+/// Where `pane_id` lives in a session tree: the session and the index of the
+/// first tab, in tree order, whose panes hold it. Dormant sessions and popup
+/// panes are in no tree, so either is `None`.
 pub fn locate_pane(
-    conn: &ConnId,
     folders: &[FolderTreeEntry],
     unfiled: &[SessionTreeEntry],
     pane_id: PaneId,
-) -> Option<JumpTarget> {
+) -> Option<(String, usize)> {
     folders
         .iter()
         .flat_map(|f| f.sessions.iter())
@@ -169,13 +168,7 @@ pub fn locate_pane(
                 .tabs
                 .iter()
                 .position(|t| t.panes.iter().any(|p| p.id == pane_id))?;
-            Some(JumpTarget::Pane {
-                conn: conn.clone(),
-                session: s.name.clone(),
-                tab_index,
-                pane_id,
-                hide_popup: false,
-            })
+            Some((s.name.clone(), tab_index))
         })
 }
 
@@ -1382,14 +1375,8 @@ mod tests {
         }
     }
 
-    fn pane_at(conn: ConnId, session: &str, tab_index: usize, pane_id: PaneId) -> JumpTarget {
-        JumpTarget::Pane {
-            conn,
-            session: session.to_string(),
-            tab_index,
-            pane_id,
-            hide_popup: false,
-        }
+    fn at(session: &str, tab_index: usize) -> Option<(String, usize)> {
+        Some((session.to_string(), tab_index))
     }
 
     #[test]
@@ -1398,10 +1385,7 @@ mod tests {
             "beta",
             vec![tab_of(5, &[1, 2]), tab_of(9, &[3, 4])],
         )];
-        assert_eq!(
-            locate_pane(&ConnId::Local, &[], &unfiled, 4),
-            Some(pane_at(ConnId::Local, "beta", 1, 4))
-        );
+        assert_eq!(locate_pane(&[], &unfiled, 4), at("beta", 1));
     }
 
     #[test]
@@ -1411,10 +1395,7 @@ mod tests {
             sessions: vec![session_of("alpha", vec![tab_of(1, &[7])])],
         }];
         let unfiled = vec![session_of("beta", vec![tab_of(2, &[8])])];
-        assert_eq!(
-            locate_pane(&ConnId::Local, &folders, &unfiled, 7),
-            Some(pane_at(ConnId::Local, "alpha", 0, 7))
-        );
+        assert_eq!(locate_pane(&folders, &unfiled, 7), at("alpha", 0));
     }
 
     #[test]
@@ -1423,35 +1404,15 @@ mod tests {
             session_of("alpha", vec![tab_of(1, &[1]), tab_of(2, &[2])]),
             session_of("beta", vec![tab_of(3, &[3]), tab_of(4, &[4])]),
         ];
-        assert_eq!(
-            locate_pane(&ConnId::Local, &[], &unfiled, 4),
-            Some(pane_at(ConnId::Local, "beta", 1, 4))
-        );
-        assert_eq!(
-            locate_pane(&ConnId::Local, &[], &unfiled, 2),
-            Some(pane_at(ConnId::Local, "alpha", 1, 2))
-        );
+        assert_eq!(locate_pane(&[], &unfiled, 4), at("beta", 1));
+        assert_eq!(locate_pane(&[], &unfiled, 2), at("alpha", 1));
     }
 
     #[test]
     fn locate_pane_is_none_for_an_unknown_pane_or_an_empty_tree() {
         let unfiled = vec![session_of("beta", vec![tab_of(1, &[1, 2])])];
-        assert_eq!(locate_pane(&ConnId::Local, &[], &unfiled, 99), None);
-        assert_eq!(locate_pane(&ConnId::Local, &[], &[], 1), None);
-    }
-
-    #[test]
-    fn locate_pane_names_the_connection_it_was_given() {
-        let unfiled = vec![session_of("rem", vec![tab_of(1, &[6])])];
-        let mini = ConnId::Remote("mini".to_string());
-        assert_eq!(
-            locate_pane(&mini, &[], &unfiled, 6),
-            Some(pane_at(mini.clone(), "rem", 0, 6))
-        );
-        assert_eq!(
-            locate_pane(&ConnId::Local, &[], &unfiled, 6),
-            Some(pane_at(ConnId::Local, "rem", 0, 6))
-        );
+        assert_eq!(locate_pane(&[], &unfiled, 99), None);
+        assert_eq!(locate_pane(&[], &[], 1), None);
     }
 
     fn remote(name: &str) -> ConnId {

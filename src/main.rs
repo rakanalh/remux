@@ -1465,22 +1465,15 @@ fn resolve_view_goto(
     if focused != Some((pending.view, pending.cell)) {
         return GotoResolve::ViewChanged;
     }
-    match crate::client::tree_model::locate_pane(&pending.conn, folders, unfiled, pending.pane_id) {
+    match crate::client::tree_model::locate_pane(folders, unfiled, pending.pane_id) {
         None => GotoResolve::NotInTab,
-        Some(JumpTarget::Pane {
-            conn,
+        Some((session, tab_index)) => GotoResolve::Jump(JumpTarget::Pane {
+            conn: pending.conn.clone(),
             session,
             tab_index,
-            pane_id,
-            ..
-        }) => GotoResolve::Jump(JumpTarget::Pane {
-            conn,
-            session,
-            tab_index,
-            pane_id,
+            pane_id: pending.pane_id,
             hide_popup: true,
         }),
-        Some(other) => GotoResolve::Jump(other),
     }
 }
 
@@ -3396,51 +3389,42 @@ async fn begin_view_goto(
     pending_goto: &mut Option<PendingGoto>,
 ) {
     use crate::client::view::{goto_cell_target, GotoRefusal};
-    let focused = view.and_then(|v| v.cells.get(v.focused));
+    use crate::protocol::CellPending;
+    let Some(view) = view else {
+        log::debug!("view goto: refused, not in a view");
+        return;
+    };
     let target = goto_cell_target(view, |name| {
         mgr.remote_state(name) == RemoteState::Connected
     });
-    let notice = match (target, focused, view) {
-        (Ok(cell), _, Some(view)) => {
+    let notice = match target {
+        Ok(cell) => {
             ask_view_goto(mgr, input, view, cell, pending_goto).await;
             return;
         }
-        (Err(GotoRefusal::NoView), _, _) | (Ok(_), _, None) => {
-            log::debug!("view goto: refused, not in a view");
-            return;
-        }
-        (Err(GotoRefusal::NoCell), _, _) | (Err(_), None, _) => {
+        Err(GotoRefusal::NoCell) => {
             log::warn!("view goto: refused, the view has no cell");
             "go to tab: this view has no cells".to_string()
         }
-        (Err(GotoRefusal::Pending(pending)), Some(cell), _) => {
-            log::warn!(
-                "view goto: refused, cell {} is pending ({pending:?})",
-                cell.id
-            );
-            match pending {
-                crate::protocol::CellPending::Dormant => {
-                    "go to tab: session not restored".to_string()
-                }
-                crate::protocol::CellPending::Unverified => {
-                    format!("go to tab: {} not checked yet", conn_label(&cell.conn))
+        Err(GotoRefusal::Pending { kind, cell, conn }) => {
+            log::warn!("view goto: refused, cell {cell} is pending ({kind:?})");
+            match kind {
+                CellPending::Dormant => "go to tab: session not restored".to_string(),
+                CellPending::Unverified => {
+                    format!("go to tab: {} not checked yet", conn_label(&conn))
                 }
             }
         }
-        (Err(GotoRefusal::Exited), Some(cell), _) => {
-            log::warn!(
-                "view goto: refused, pane {} on {:?} has exited",
-                cell.pane_id,
-                cell.conn
-            );
+        Err(GotoRefusal::Exited { conn, pane_id }) => {
+            log::warn!("view goto: refused, pane {pane_id} on {conn:?} has exited");
             "go to tab: pane closed".to_string()
         }
-        (Err(GotoRefusal::NotConnected), Some(cell), _) => {
-            log::warn!("view goto: refused, {:?} is not connected", cell.conn);
-            not_connected_notice(&cell.conn)
+        Err(GotoRefusal::NotConnected(conn)) => {
+            log::warn!("view goto: refused, {conn:?} is not connected");
+            not_connected_notice(&conn)
         }
     };
-    show_view_notice(input, view, notice);
+    show_view_notice(input, Some(view), notice);
 }
 
 /// Composite the given active View into a full-screen frame and paint it,

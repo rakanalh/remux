@@ -1433,14 +1433,21 @@ fn put_str(
     x
 }
 
-/// Why "go to tab" cannot leave the View for its focused cell.
+/// Why "go to tab" cannot leave the View for its focused cell, with what the
+/// refusal's notice and log line name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GotoRefusal {
-    NoView,
     NoCell,
-    Pending(CellPending),
-    Exited,
-    NotConnected,
+    Pending {
+        kind: CellPending,
+        cell: CellId,
+        conn: ConnId,
+    },
+    Exited {
+        conn: ConnId,
+        pane_id: PaneId,
+    },
+    NotConnected(ConnId),
 }
 
 /// The cell "go to tab" acts on: the focused cell of `view`.
@@ -1457,20 +1464,26 @@ pub struct GotoCell {
 /// says. A session-visible cell is not refused: its tab is where the user would
 /// want to go.
 pub fn goto_cell_target(
-    view: Option<&ClientView>,
+    view: &ClientView,
     remote_connected: impl Fn(&str) -> bool,
 ) -> Result<GotoCell, GotoRefusal> {
-    let view = view.ok_or(GotoRefusal::NoView)?;
     let cell = view.cells.get(view.focused).ok_or(GotoRefusal::NoCell)?;
-    if let Some(pending) = cell.pending {
-        return Err(GotoRefusal::Pending(pending));
+    if let Some(kind) = cell.pending {
+        return Err(GotoRefusal::Pending {
+            kind,
+            cell: cell.id,
+            conn: cell.conn.clone(),
+        });
     }
     if cell.exited {
-        return Err(GotoRefusal::Exited);
+        return Err(GotoRefusal::Exited {
+            conn: cell.conn.clone(),
+            pane_id: cell.pane_id,
+        });
     }
     let remote_down = matches!(&cell.conn, ConnId::Remote(name) if !remote_connected(name));
     if cell.disconnected || cell.unavailable.is_some() || remote_down {
-        return Err(GotoRefusal::NotConnected);
+        return Err(GotoRefusal::NotConnected(cell.conn.clone()));
     }
     Ok(GotoCell {
         cell: cell.id,
@@ -1856,7 +1869,7 @@ mod tests {
     // -- Go to tab ------------------------------------------------------------
 
     fn goto(view: &ClientView, connected: bool) -> Result<GotoCell, GotoRefusal> {
-        goto_cell_target(Some(view), |_| connected)
+        goto_cell_target(view, |_| connected)
     }
 
     fn one_cell(edit: impl FnOnce(&mut ViewCell)) -> ClientView {
@@ -1871,8 +1884,7 @@ mod tests {
     }
 
     #[test]
-    fn goto_refuses_with_no_view_or_no_cell() {
-        assert_eq!(goto_cell_target(None, |_| true), Err(GotoRefusal::NoView));
+    fn goto_refuses_a_view_with_no_cell() {
         assert_eq!(
             goto(&view_of(vec![], gridv(), 0), true),
             Err(GotoRefusal::NoCell)
@@ -1883,24 +1895,43 @@ mod tests {
     fn goto_refuses_a_pending_cell_of_either_kind() {
         for pending in [CellPending::Dormant, CellPending::Unverified] {
             let v = one_cell(|c| c.pending = Some(pending));
-            assert_eq!(goto(&v, true), Err(GotoRefusal::Pending(pending)));
+            assert_eq!(
+                goto(&v, true),
+                Err(GotoRefusal::Pending {
+                    kind: pending,
+                    cell: 3,
+                    conn: ConnId::Local
+                })
+            );
         }
     }
 
     #[test]
     fn goto_refuses_an_exited_cell() {
         let v = one_cell(|c| c.exited = true);
-        assert_eq!(goto(&v, true), Err(GotoRefusal::Exited));
+        assert_eq!(
+            goto(&v, true),
+            Err(GotoRefusal::Exited {
+                conn: ConnId::Local,
+                pane_id: 7
+            })
+        );
     }
 
     #[test]
     fn goto_refuses_a_cell_it_cannot_reach() {
         let disconnected = one_cell(|c| c.disconnected = true);
-        assert_eq!(goto(&disconnected, true), Err(GotoRefusal::NotConnected));
+        assert_eq!(
+            goto(&disconnected, true),
+            Err(GotoRefusal::NotConnected(ConnId::Local))
+        );
         let unavailable = one_cell(|c| c.unavailable = Some("not connected: mini".into()));
-        assert_eq!(goto(&unavailable, true), Err(GotoRefusal::NotConnected));
+        assert_eq!(
+            goto(&unavailable, true),
+            Err(GotoRefusal::NotConnected(ConnId::Local))
+        );
         let remote = one_cell(|c| c.conn = mini());
-        assert_eq!(goto(&remote, false), Err(GotoRefusal::NotConnected));
+        assert_eq!(goto(&remote, false), Err(GotoRefusal::NotConnected(mini())));
     }
 
     #[test]
@@ -1935,7 +1966,11 @@ mod tests {
         });
         assert_eq!(
             goto(&v, false),
-            Err(GotoRefusal::Pending(CellPending::Unverified))
+            Err(GotoRefusal::Pending {
+                kind: CellPending::Unverified,
+                cell: 3,
+                conn: mini()
+            })
         );
     }
 
