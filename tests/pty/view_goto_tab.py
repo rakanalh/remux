@@ -278,9 +278,17 @@ def server_log(rundir):
     return open(p).read() if os.path.exists(p) else ""
 
 
+def server_bar(t):
+    """The bar is the server's: no View name and no notice. A View that stayed
+    up would also send the next keys to the target pane, since it is the
+    focused cell, so only the bar tells a landing from a refusal."""
+    b = bar(t)
+    return VIEW not in b and "go to tab" not in b and "jump:" not in b
+
+
 def landed(t, rundir, session, pane, label):
     t.pump(1.0)
-    check(not in_view(t), f"{label}: the View is gone ({bar(t).rstrip()!r})")
+    check(server_bar(t), f"{label}: the View is gone ({bar(t).rstrip()!r})")
     at = where(t)
     if not check(at == (session, pane), f"{label}: keys reach {session}/{pane}, the shell said {at}"):
         t.dump(label)
@@ -724,7 +732,7 @@ def case_remote():
     local_before = server_log(rundir)
     go(t, 3.0)
     t.pump(1.0)
-    check(not in_view(t), f"{label}: the View is gone ({bar(t).rstrip()!r})")
+    check(server_bar(t), f"{label}: the View is gone ({bar(t).rstrip()!r})")
     proof = f"{remote}/at"
     t.send(f"printf 'AT<%s/%s>@%s\\n' \"$REMUX_SESSION\" \"$REMUX_PANE\" \"$XDG_RUNTIME_DIR\" >> {proof}\r", 1.5)
     got = open(proof).read() if os.path.exists(proof) else ""
@@ -732,7 +740,8 @@ def case_remote():
                  f"{label}: the remote pane {rp} of rem wrote the landing line ({got!r})"):
         t.dump(label)
     b = bar(t)
-    check("rem" in b and "[COMMAND]" not in b, f"{label}: the server bar names rem ({b.rstrip()!r})")
+    check(server_bar(t) and "rem" in b and "[COMMAND]" not in b,
+          f"{label}: the server bar names rem ({b.rstrip()!r})")
     rlog = server_log(remote)
     a = rlog.rfind("msg=Attach")
     s = rlog.rfind("SessionSwitchPane")
