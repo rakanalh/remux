@@ -532,6 +532,7 @@
 # m = "SetMaster; EnterNormal"
 # r = "PaneRename"
 # t = "PaneMoveToTab"
+# " " = "PaneMenu; EnterNormal"
 # a = "PaneStackAdd; EnterNormal"
 # "]" = "PaneStackNext; EnterNormal"
 # "[" = "PaneStackPrev; EnterNormal"
