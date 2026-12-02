@@ -15410,13 +15410,21 @@ async fn handle_pane_right_click(
     panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
     clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
 ) -> Result<()> {
-    let pressed = {
+    // Taken before the subscription test, so a press forwarded before an
+    // unsubscribe cannot hand its stale `right_press` to a later release.
+    let (pressed, subscribed) = {
         let mut cls = clients.lock().await;
-        match cls.get_mut(&client_id) {
-            Some(conn) if conn.subscribed_panes.contains_key(&pane_id) => conn.right_press.take(),
-            _ => return Ok(()),
-        }
+        let Some(conn) = cls.get_mut(&client_id) else {
+            return Ok(());
+        };
+        (
+            conn.right_press.take(),
+            conn.subscribed_panes.contains_key(&pane_id),
+        )
     };
+    if !subscribed {
+        return Ok(());
+    }
     let route = route_of_pane(panes, pane_id, MouseGesture::Button, false).await;
     if release {
         if let (Some(MouseRoute::App { sgr, motion }), Some(true)) =
@@ -25338,6 +25346,34 @@ mod popup_tests {
         assert!(
             output_has(&rig, left, &["<0;65535;65535M", "<0;65535;65535m"], 5000).await,
             "both reports saturate at the largest coordinate"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_release_after_an_unsubscribe_still_ends_the_forwarded_press() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        subscribe(&rig, left).await;
+        rig.drain();
+
+        pane_right(&rig, left, 3, 4, false, false).await;
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, Some(left));
+        rig.clients
+            .lock()
+            .await
+            .get_mut(&CLIENT)
+            .expect("client")
+            .subscribed_panes
+            .remove(&left);
+        pane_right(&rig, left, 3, 4, true, false).await;
+
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, None);
+        assert!(
+            !output_has(&rig, left, &["<2;4;5m"], 1000).await,
+            "an unsubscribed client's release reaches nothing"
         );
         rig.finish().await;
     }
