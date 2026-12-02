@@ -1328,6 +1328,50 @@ impl ServerState {
         changed
     }
 
+    /// Set the ratio of the split at `path` in view `id`'s tree. `direction`
+    /// must match the split there, so a path read off a tree that has since
+    /// changed is refused rather than applied to another split.
+    pub fn view_set_split_ratio(
+        &mut self,
+        id: ViewId,
+        path: &[bool],
+        direction: Direction,
+        ratio: f32,
+    ) -> bool {
+        if ratio.is_nan() {
+            return false;
+        }
+        let Some(v) = self.find_view_mut(id) else {
+            return false;
+        };
+        if v.cells.is_empty() {
+            return false;
+        }
+        let had_tree = v.custom_tree.is_some();
+        if !had_tree {
+            v.custom_tree = Some(v.auto_tree());
+        }
+        let Some(tree) = v.custom_tree.as_mut() else {
+            return false;
+        };
+        let changed = match layout::node_at(tree, path) {
+            Some(LayoutNode::Split {
+                direction: d,
+                ratio: old,
+                ..
+            }) if *d == direction => {
+                let old = *old;
+                layout::set_split_ratio(tree, path, ratio)
+                    && layout::split_ratio(tree, path) != Some(old)
+            }
+            _ => false,
+        };
+        if !changed && !had_tree {
+            v.custom_tree = None;
+        }
+        changed
+    }
+
     /// Move cell `cell_id` in view `id` toward `dir`: swap with the spatial
     /// neighbor in `dir` if one exists, else relocate to that edge. Mirrors the
     /// tab's `PaneMove` semantics: under an automatic layout a swap reorders
@@ -2899,6 +2943,117 @@ mod tests {
         assert!(!st.view_move_cell(unknown, c0, FocusDirection::Left, area));
         assert!(st.view_remove_cell(id, c0));
         assert!(st.view_delete(id));
+    }
+
+    fn columns_view(n: usize) -> (ServerState, ViewId) {
+        let panes: Vec<PaneId> = (1..=n as PaneId).collect();
+        let mut st = view_of(&panes);
+        st.views[0].layout = LayoutMode::Columns(layout::ColumnsLayout);
+        let id = st.views[0].id;
+        (st, id)
+    }
+
+    fn ratio_at(st: &ServerState, path: &[bool]) -> Option<f32> {
+        layout::split_ratio(st.views[0].custom_tree.as_ref()?, path)
+    }
+
+    #[test]
+    fn a_split_ratio_ejects_an_automatic_view_to_a_custom_tree() {
+        let (mut st, id) = columns_view(2);
+        assert!(st.views[0].custom_tree.is_none());
+        assert!(st.view_set_split_ratio(id, &[], Direction::Vertical, 0.3));
+        assert_eq!(ratio_at(&st, &[]), Some(0.3));
+        assert_eq!(st.views[0].layout_name(), "custom");
+    }
+
+    #[test]
+    fn a_split_ratio_changes_the_addressed_split_of_a_custom_tree() {
+        let (mut st, id) = columns_view(3);
+        assert!(st.view_set_split_ratio(id, &[], Direction::Vertical, 0.3));
+        let root = ratio_at(&st, &[]);
+        assert!(st.view_set_split_ratio(id, &[true], Direction::Vertical, 0.7));
+        assert_eq!(ratio_at(&st, &[true]), Some(0.7));
+        assert_eq!(ratio_at(&st, &[]), root);
+    }
+
+    #[test]
+    fn an_unchanged_split_ratio_is_a_no_op_and_keeps_the_view_automatic() {
+        let (mut st, id) = columns_view(2);
+        let current = layout::split_ratio(&st.views[0].auto_tree(), &[]).unwrap();
+        assert!(!st.view_set_split_ratio(id, &[], Direction::Vertical, current));
+        assert!(st.views[0].custom_tree.is_none());
+    }
+
+    #[test]
+    fn a_split_ratio_is_refused_without_a_matching_split() {
+        let (mut st, id) = columns_view(2);
+        assert!(!st.view_set_split_ratio(id, &[], Direction::Horizontal, 0.3));
+        assert!(!st.view_set_split_ratio(id, &[false], Direction::Vertical, 0.3));
+        assert!(!st.view_set_split_ratio(id, &[true, true], Direction::Vertical, 0.3));
+        assert!(!st.view_set_split_ratio(id + 9, &[], Direction::Vertical, 0.3));
+        assert!(!st.view_set_split_ratio(id, &[], Direction::Vertical, f32::NAN));
+        assert!(st.views[0].custom_tree.is_none());
+
+        assert!(st.view_set_split_ratio(id, &[], Direction::Vertical, 0.3));
+        let tree = format!("{:?}", st.views[0].custom_tree);
+        assert!(!st.view_set_split_ratio(id, &[], Direction::Horizontal, 0.6));
+        assert!(!st.view_set_split_ratio(id, &[], Direction::Vertical, f32::NAN));
+        assert_eq!(format!("{:?}", st.views[0].custom_tree), tree);
+    }
+
+    #[test]
+    fn a_split_ratio_on_an_empty_view_is_refused() {
+        let mut st = ServerState::new();
+        let id = st.view_create("V".into(), &EnabledLayouts::default());
+        assert!(!st.view_set_split_ratio(id, &[], Direction::Vertical, 0.3));
+    }
+
+    #[test]
+    fn a_split_ratio_is_clamped_to_the_ratio_bounds() {
+        let (mut st, id) = columns_view(2);
+        assert!(st.view_set_split_ratio(id, &[], Direction::Vertical, 0.0));
+        let low = ratio_at(&st, &[]).unwrap();
+        assert!(st.view_set_split_ratio(id, &[], Direction::Vertical, 1.0));
+        let high = ratio_at(&st, &[]).unwrap();
+        assert!((low - 0.1).abs() < f32::EPSILON, "{low}");
+        assert!((high - 0.9).abs() < f32::EPSILON, "{high}");
+        assert!(!st.view_set_split_ratio(id, &[], Direction::Vertical, 5.0));
+    }
+
+    /// `ViewResizeCell` adjusts a cell's NEAREST ancestor, and the root of two
+    /// column pairs is nobody's: this is the split only a path can address.
+    #[test]
+    fn the_middle_divider_of_four_columns_is_settable() {
+        let (mut st, id) = columns_view(4);
+        let leaf = |p: PaneId| Box::new(LayoutNode::new_stack(p));
+        let half = |a: PaneId, b: PaneId| {
+            Box::new(LayoutNode::Split {
+                direction: Direction::Vertical,
+                ratio: 0.5,
+                first: leaf(a),
+                second: leaf(b),
+            })
+        };
+        let ids: Vec<CellId> = st.views[0].cells.iter().map(|c| c.id).collect();
+        st.views[0].custom_tree = Some(LayoutNode::Split {
+            direction: Direction::Vertical,
+            ratio: 0.5,
+            first: half(ids[0], ids[1]),
+            second: half(ids[2], ids[3]),
+        });
+        let before = st.views[0].custom_tree.clone();
+        for (cell, dir) in [
+            (ids[1], FocusDirection::Right),
+            (ids[2], FocusDirection::Left),
+        ] {
+            st.view_resize_cell(id, cell, dir, 10);
+            assert_eq!(ratio_at(&st, &[]), Some(0.5), "cell {cell}");
+            st.views[0].custom_tree = before.clone();
+        }
+        assert!(st.view_set_split_ratio(id, &[], Direction::Vertical, 0.6));
+        assert_eq!(ratio_at(&st, &[]), Some(0.6));
+        assert_eq!(ratio_at(&st, &[false]), Some(0.5));
+        assert_eq!(ratio_at(&st, &[true]), Some(0.5));
     }
 
     #[test]

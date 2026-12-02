@@ -267,7 +267,15 @@ pub enum ConnDescriptor {
 /// with no bump: an older server sends none and the client offers "Break into
 /// new tab" for a lone pane, which the server refuses when it is the session's
 /// only pane and otherwise only renumbers the tabs. Nothing is misdirected.
-pub const PROTOCOL_VERSION: u32 = 30;
+///
+/// 31 is view-menu's, built beside this one.
+///
+/// 31 -> 32: dragging the border between two View cells. Adds
+/// [`ClientMessage::ViewSetSplitRatio`], which sets one split of a View's tree
+/// by path: the relative `ViewResizeCell` cannot address a split that is no
+/// cell's nearest ancestor, and its whole-percent steps cannot follow the
+/// pointer. An older server cannot decode it and drops the connection.
+pub const PROTOCOL_VERSION: u32 = 32;
 
 /// `text` as a paste to a pane whose bracketed-paste (2004) flag is `wrap`.
 ///
@@ -911,6 +919,15 @@ pub enum ClientMessage {
         cell_id: CellId,
         dir: FocusDirection,
         amount: u16,
+    },
+    /// Set the ratio of the split at `path` in view `id`'s tree, ejecting an
+    /// automatic layout to a custom one. `direction` must be the split's, so a
+    /// path read off a tree that has since changed is refused.
+    ViewSetSplitRatio {
+        id: ViewId,
+        path: Vec<bool>,
+        direction: crate::server::layout::Direction,
+        ratio: f32,
     },
     /// Move the cell `cell_id` in view `id` toward `dir` (swap with the spatial
     /// neighbor, else relocate to that edge).
@@ -4812,6 +4829,12 @@ mod tests {
                 dir: FocusDirection::Right,
                 amount: 5,
             },
+            ClientMessage::ViewSetSplitRatio {
+                id: 7,
+                path: vec![true, false],
+                direction: crate::server::layout::Direction::Horizontal,
+                ratio: 0.25,
+            },
             ClientMessage::ViewMoveCell {
                 id: 7,
                 cell_id: 2,
@@ -5028,11 +5051,12 @@ mod tests {
     /// `ViewCellsVerified`, and a peer on 27 has no mirror pin, so it would
     /// deliver mirrored `Input` to one pane, and a peer on 28 drops a
     /// `SessionSwitchPane`'s `hide_popup`, and a peer on 29 cannot decode
-    /// `PaneMenu` and drops a `RightClick`'s `force_menu`. The handshake has to
-    /// refuse each pairing.
+    /// `PaneMenu` and drops a `RightClick`'s `force_menu`, and a peer on 31 or
+    /// below cannot decode `ViewSetSplitRatio`. The handshake has to refuse
+    /// each pairing.
     #[test]
-    fn protocol_version_is_30_for_the_menu_triggers() {
-        assert_eq!(PROTOCOL_VERSION, 30);
+    fn protocol_version_is_32_for_view_split_ratios() {
+        assert_eq!(PROTOCOL_VERSION, 32);
     }
 
     #[test]
