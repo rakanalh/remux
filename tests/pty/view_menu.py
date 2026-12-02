@@ -567,16 +567,28 @@ def case_late_reply(other_view=False):
         r.t.pump(1.0)
     r.t.pause_server()
     try:
-        r.right(r.content("raw"), release=False, wait=0.4)
-        r.t.prefix(b"wq", 1.0)
+        asked = time.time()
+        r.right(r.content("raw"), release=False, wait=0.3)
         if other_view:
-            enter_view(r.t, "Other")
+            # Inside the 2 s an answer may take, so only the identity check
+            # can stop the menu: the switcher straight from the View.
+            r.t.send(b"\x1bs", 0.4)
+            for _ in range(6):
+                if switcher_selected(r.t) == "Other":
+                    break
+                r.t.send(b"j", 0.15)
+            r.t.send(b"\r", 0.3)
+        else:
+            r.t.prefix(b"wq", 0.6)
+        took = time.time() - asked
     finally:
         r.t.resume_server()
+    check(took < 1.8, f"{case}: fixture: the reply is released {took:.2f}s after the press, inside the 2 s wait")
     r.t.pump(2.5)
     check(not menu_up(r.t) and not tab_menu_up(r.t), f"{case}: no menu of any kind is on screen")
     log = r.t.log("client")
-    check(f"unclaimed right press on pane {r.raw}" in log and "dropped" in log,
+    check(f"unclaimed right press on pane {r.raw} from Local dropped" in log
+          or f"unclaimed right press on pane {r.raw} dropped" in log,
           f"{case}: the client logs the dropped reply")
     check("Other" in bar(r.t) if other_view else VIEW not in bar(r.t),
           f"{case}: the screen is where the user went ({bar(r.t).rstrip()!r})")
