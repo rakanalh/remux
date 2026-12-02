@@ -111,7 +111,7 @@ Full details: [https://rakanalh.github.io/remux/remotes/](https://rakanalh.githu
 - **Views** — a virtual tab whose cells are live, read/write **aliases** to existing panes that may live on different machines, sessions, and tabs. Watch and drive several long-running things (builds, logs, agents) from one screen without moving them.
 - **Compose from existing panes** — in the session manager, mark panes with `Space` across any servers/sessions/tabs, then `va` to alias them into a view. `Ctrl-a w a` adds the currently focused pane.
 - **Shared across terminals** — views live on the server, so every terminal on the machine sees the same views in the switcher. Add a pane in one terminal and any terminal displaying that view repaints live; focus, layout, and zoom are mirrored too. (Views are in-memory: they clear when the server restarts.)
-- **Real layouts** — views use the same layout engine as normal tabs (Grid by default, or the first enabled layout if `[layouts]` disables Grid; cycle with `Ctrl-a w Space`, or pick one from the layout switcher, `Alt-g`), plus per-cell resize/move, `Ctrl-a z` zoom, and a Monocle title strip.
+- **Real layouts** — views use the same layout engine as normal tabs (Grid by default, or the first enabled layout if `[layouts]` disables Grid; cycle with `Ctrl-a w Space`, or pick one from the layout switcher, `Alt-g`), plus per-cell resize/move, `Ctrl-a z` zoom, and a Monocle title strip. Drag the border between two cells to resize them; every terminal showing the view follows.
 - **Re-entry via the switcher** — the quick switcher (`Alt-s`) lists views alongside sessions; selecting one enters it.
 
 Full details: [https://rakanalh.github.io/remux/views/](https://rakanalh.github.io/remux/views/)
