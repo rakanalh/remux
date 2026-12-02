@@ -186,6 +186,7 @@ Only characters are sent. `Ctrl-<letter>` sends the control character; `Alt` and
 | `H` `J` `K` `L` | `PaneMoveLeft/Down/Up/Right` | Shift+arrows too |
 | `z` | `PaneToggleZoom` | Same as `Prefix z` |
 | `c` | `PaneClearScrollback` | Same as `Cmd-k` |
+| `Space` | `PaneMenu` | The pane menu, from the keyboard |
 | `o` | `PopupToggle` | Popup terminal |
 | `m` | `SetMaster` | |
 | `r` | `PaneRename` | Prompts for a name |
@@ -295,7 +296,10 @@ The server decides what a right click on a pane does:
 - Any other pane opens the menu.
 - The border of a pane always opens the menu, even when the application tracks the mouse, because the application cannot see its border.
 - Inside the popup terminal, a right click goes to the popup's application when it tracks the mouse and does nothing otherwise. While the popup or a float zoom is up, a right click on a pane outside it does nothing. A right click on a float-zoomed pane opens its menu, which offers `Unzoom`.
+- With `[mouse] menu_modifier` held (Alt by default), a right click on a pane opens its menu even when the application tracks the mouse, and neither the press nor the release reaches the application. Inside the popup terminal it does nothing. A plain right click is unchanged. See [`[mouse]`](/remux/config-reference/#mouse).
 - In Visual mode, while a key chord is pending, and while a prompt or the session manager is open, a right click does nothing.
+
+`Prefix p Space` (`PaneMenu`) opens the focused pane's menu from the keyboard, at the pane's top-left corner. It works over an application that takes the right button and in terminals that keep Alt+click or Ctrl+right-click for themselves. It does nothing in Visual or Search mode, while the popup is up, or in a [view](/remux/views/).
 
 Opening the menu on a pane or a tab first moves focus to it. Every row names the pane, tab or session that was clicked, so a row acts on that target even if the layout changed while the menu was open, and does nothing when the target no longer exists. Escaping the menu leaves the focus where the click put it.
 
@@ -357,6 +361,7 @@ Every action you can bind or run from the command palette. The names are PascalC
 | `PaneToggleZoom` | Zoom or unzoom the focused pane, as `[zoom] mode` says (fullscreen by default, or a float over the layout). Releases a zoom of either kind |
 | `PaneToggleZoomFullscreen` | Zoom the focused pane to fill the tab whatever `[zoom] mode` says, or release a zoom of either kind. Refused in Monocle. No default key |
 | `PaneToggleZoomFloat` | Zoom the focused pane as a float whatever `[zoom] mode` says, or release a zoom of either kind. No default key |
+| `PaneMenu` | Open the [pane menu](#context-menu) for the focused pane, anchored at its top-left corner. `Prefix p Space` by default. Does nothing in Visual or Search mode, while the popup is up, or in a View |
 | `PaneClear` | Send `Ctrl-l` to the focused pane, so the shell clears the screen. The scrollback stays. Like a `Ctrl-l` typed in a plain terminal, it goes to whatever program is running there, which reads it as input. `Cmd-l` by default |
 | `PaneClearScrollback` | Clear the focused pane and drop its scrollback. When the shell is at its prompt it is also sent `Ctrl-l`, so it redraws the prompt. A running command, such as ssh, is sent nothing, and the line the cursor is on stays, moved to the top, as a native terminal's Cmd+K leaves it. On the alternate screen (a full-screen program) only the scrollback is dropped and nothing is sent. Works on a View's focused cell, on any machine. `Cmd-k` and `Prefix p c` by default |
 | `PaneRename` | Rename the focused pane (prompts) |

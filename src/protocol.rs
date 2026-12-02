@@ -255,7 +255,14 @@ pub enum ConnDescriptor {
 /// the user lands on the tab's popup and the next keys reach the popup's shell
 /// instead of the pane asked for. The bump makes the new client refuse that
 /// server at the handshake.
-pub const PROTOCOL_VERSION: u32 = 29;
+///
+/// 29 -> 30: two more ways to open the pane menu. Adds
+/// [`RemuxCommand::PaneMenu`] and `force_menu` on [`ClientMessage::RightClick`].
+/// A 29 server cannot decode `PaneMenu` and drops the connection, and it
+/// DECODES a `RightClick` and drops `force_menu`, so a press the user aimed at
+/// remux would reach the pane's application. The bump makes the new client
+/// refuse that server at the handshake.
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// `text` as a paste to a pane whose bracketed-paste (2004) flag is `wrap`.
 ///
@@ -486,12 +493,18 @@ pub enum ClientMessage {
     /// the button-2 report, and anything else answers the press with
     /// [`ServerMessage::ContextMenu`]. `popup` is as
     /// [`ClientMessage::MouseClick::popup`].
+    ///
+    /// `force_menu` is the client's verdict that the user held the configured
+    /// `[mouse] menu_modifier`: the press opens the menu even over an
+    /// application that tracks the mouse, and is never forwarded to it.
     RightClick {
         x: u16,
         y: u16,
         release: bool,
         #[serde(default)]
         popup: bool,
+        #[serde(default)]
+        force_menu: bool,
     },
     /// A mouse drag selection from start to end coordinates.
     ///
@@ -1288,8 +1301,10 @@ pub enum ServerMessage {
     Event(SessionEvent),
     /// Request the client to copy data to the system clipboard via OSC 52.
     CopyToClipboard { data: String },
-    /// Answer to a [`ClientMessage::RightClick`] that opens a context menu.
-    /// `x`/`y` are the screen coordinates of the press, as the client sent them.
+    /// Answer to a [`ClientMessage::RightClick`] that opens a context menu, or
+    /// to [`RemuxCommand::PaneMenu`]. `x`/`y` are the screen coordinates of the
+    /// press, as the client sent them, or the anchor the server chose for a menu
+    /// opened by `PaneMenu`.
     ContextMenu {
         x: u16,
         y: u16,
@@ -2620,6 +2635,10 @@ pub enum RemuxCommand {
     /// Zoom the focused pane as a centred float over the layout whatever
     /// `[zoom] mode` says, or release a zoom of either mode.
     PaneToggleZoomFloat,
+    /// Open the pane context menu for the focused pane, anchored at the top-left
+    /// cell of its content. Refused in Visual and Search mode and while the
+    /// tab's popup is visible.
+    PaneMenu,
     /// Write `^L` to the pane that takes input and keep its scrollback. The
     /// `^L` goes to whatever runs in the pane's foreground, as a Ctrl+L typed
     /// in a plain terminal would, so a job reads it as input. This is not
@@ -2962,6 +2981,7 @@ impl RemuxCommand {
             | RemuxCommand::EnterCommandMode
             | RemuxCommand::SendKey(_)
             | RemuxCommand::OpenSessionManager
+            | RemuxCommand::PaneMenu
             | RemuxCommand::RemoteConnect(_)
             | RemuxCommand::RemoteDisconnect(_) => false,
         }
@@ -3188,6 +3208,7 @@ pub fn action_specs() -> &'static [ActionSpec] {
             ActionSpec::server("PaneToggleZoom"),
             ActionSpec::server("PaneToggleZoomFullscreen"),
             ActionSpec::server("PaneToggleZoomFloat"),
+            ActionSpec::server("PaneMenu").label("menu"),
             ActionSpec::server("PaneClear").label("clear pane"),
             ActionSpec::server("PaneClearScrollback").label("clear pane and scrollback"),
             ActionSpec::server("PopupToggle").arg("[float|left|right|top|bottom] [size]", "right"),
@@ -4906,6 +4927,7 @@ mod tests {
             RemuxCommand::PaneToggleZoom => Some("PaneToggleZoom"),
             RemuxCommand::PaneToggleZoomFullscreen => Some("PaneToggleZoomFullscreen"),
             RemuxCommand::PaneToggleZoomFloat => Some("PaneToggleZoomFloat"),
+            RemuxCommand::PaneMenu => Some("PaneMenu"),
             RemuxCommand::PaneClear => Some("PaneClear"),
             RemuxCommand::PaneClearScrollback => Some("PaneClearScrollback"),
             RemuxCommand::PopupToggle(_) => Some("PopupToggle"),
@@ -4995,11 +5017,12 @@ mod tests {
     /// decode the pane clears, a peer on 26 cannot decode
     /// `ViewCellsVerified`, and a peer on 27 has no mirror pin, so it would
     /// deliver mirrored `Input` to one pane, and a peer on 28 drops a
-    /// `SessionSwitchPane`'s `hide_popup`. The handshake has to refuse each
-    /// pairing.
+    /// `SessionSwitchPane`'s `hide_popup`, and a peer on 29 cannot decode
+    /// `PaneMenu` and drops a `RightClick`'s `force_menu`. The handshake has to
+    /// refuse each pairing.
     #[test]
-    fn protocol_version_is_29_for_hide_popup() {
-        assert_eq!(PROTOCOL_VERSION, 29);
+    fn protocol_version_is_30_for_the_menu_triggers() {
+        assert_eq!(PROTOCOL_VERSION, 30);
     }
 
     #[test]
@@ -5163,18 +5186,25 @@ mod tests {
             y: 9,
             release: true,
             popup: false,
+            force_menu: true,
         }) {
             ClientMessage::RightClick {
                 x,
                 y,
                 release,
                 popup,
-            } => assert_eq!((x, y, release, popup), (4, 9, true, false)),
+                force_menu,
+            } => assert_eq!(
+                (x, y, release, popup, force_menu),
+                (4, 9, true, false, true)
+            ),
             other => panic!("unexpected variant: {other:?}"),
         }
         let legacy = br#"{"RightClick":{"x":1,"y":2,"release":false}}"#;
         match serde_json::from_slice::<ClientMessage>(legacy).unwrap() {
-            ClientMessage::RightClick { popup, .. } => assert!(!popup),
+            ClientMessage::RightClick {
+                popup, force_menu, ..
+            } => assert!(!popup && !force_menu),
             other => panic!("unexpected variant: {other:?}"),
         }
         let menu = ServerMessage::ContextMenu {
@@ -5273,6 +5303,24 @@ mod tests {
                 other => panic!("unexpected variant: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn pane_menu_round_trips_and_is_a_registered_action() {
+        let cmd = RemuxCommand::PaneMenu;
+        let json = serde_json::to_string(&ClientMessage::Command(cmd.clone())).unwrap();
+        assert_eq!(json, r#"{"Command":"PaneMenu"}"#);
+        match serde_json::from_str::<ClientMessage>(&json).unwrap() {
+            ClientMessage::Command(back) => assert_eq!(back, cmd),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        assert_eq!(registry_name(&cmd), Some("PaneMenu"));
+        let spec = action_specs()
+            .iter()
+            .find(|spec| spec.name == "PaneMenu")
+            .expect("PaneMenu is in the action list");
+        assert_eq!(spec.label, Some("menu"));
+        assert!(!cmd.returns_to_live_tail("main"));
     }
 
     #[test]

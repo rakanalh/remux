@@ -6,7 +6,7 @@
 //! An unknown `edge`, by contrast, is a typo with no forward-compatible
 //! reading, so serde rejects it.
 
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 
 use crate::client::chrome::{SidebarEdge, SidebarStyle};
 
@@ -45,15 +45,6 @@ impl IconStyle {
     }
 }
 
-/// Keep any TOML value as text, so that `make_plugin` can warn about it. A type
-/// error here would fail the whole config and take every sidebar with it.
-fn icons_as_text<'de, D: Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
-    Ok(Some(match toml::Value::deserialize(de)? {
-        toml::Value::String(text) => text,
-        other => other.to_string(),
-    }))
-}
-
 /// One plugin panel inside a sidebar.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct PanelConfig {
@@ -74,7 +65,7 @@ pub struct PanelConfig {
     /// which warns about an unknown name and falls back to the default.
     ///
     /// Ignored by every other plugin.
-    #[serde(default, deserialize_with = "icons_as_text")]
+    #[serde(default, deserialize_with = "crate::config::any_as_text")]
     pub icons: Option<String>,
     /// DEPRECATED and ignored. Parsed only so that a config still carrying it
     /// gets a warning naming [`PanelConfig::editor`] instead of silence.

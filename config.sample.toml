@@ -229,6 +229,26 @@
 # height = 90
 
 # -----------------------------------------------------------------------------
+# MOUSE
+# -----------------------------------------------------------------------------
+# menu_modifier: the key you hold with a right click to open the remux pane
+#   menu even when the pane's application tracks the mouse (Claude Code, vim
+#   with `mouse=a`). "alt" (default), "ctrl", or "none" to switch it off. A
+#   plain right click still goes to the application. Neither the press nor the
+#   release of a modified click reaches it. An unknown value logs a warning and
+#   uses "alt"; "shift" is not offered, because terminals keep Shift+click for
+#   their own selection.
+# Some terminals keep Alt+click (macOS Terminal moves the cursor with it) or
+# Ctrl+right-click (xterm's own menu) for themselves and never report it: pick
+# the other one, or use Ctrl-a p Space, which opens the same menu from the
+# keyboard.
+#
+# Read by the client, and again on a config reload.
+#
+# [mouse]
+# menu_modifier = "alt"
+
+# -----------------------------------------------------------------------------
 # APPEARANCE - THEME
 # -----------------------------------------------------------------------------
 # Theme colors. Each value can be one of:
@@ -512,6 +532,7 @@
 # m = "SetMaster; EnterNormal"
 # r = "PaneRename"
 # t = "PaneMoveToTab"
+# " " = "PaneMenu; EnterNormal"
 # a = "PaneStackAdd; EnterNormal"
 # "]" = "PaneStackNext; EnterNormal"
 # "[" = "PaneStackPrev; EnterNormal"
@@ -745,6 +766,8 @@
 #                                     [zoom] mode says (refused in Monocle)
 #   PaneToggleZoomFloat             — Toggle a float zoom for the focused pane, whatever
 #                                     [zoom] mode says
+#   PaneMenu                        — Open the pane menu for the focused pane, at its
+#                                     top-left corner, driven by the keyboard
 #   PaneClear                       — Send ^L to the focused pane and keep its scrollback.
 #                                     A running command reads the ^L as input
 #   PaneClearScrollback             — Clear the focused pane and drop its scrollback. At a

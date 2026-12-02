@@ -4502,6 +4502,22 @@ async fn send_to_focused_cell_with(
     false
 }
 
+/// Whether a right press with `modifiers` held is one the user aimed at remux
+/// rather than at the pane's application. Other modifiers held as well do not
+/// matter.
+fn menu_forced(
+    modifiers: crossterm::event::KeyModifiers,
+    cfg: crate::config::MenuModifier,
+) -> bool {
+    use crate::config::MenuModifier;
+    use crossterm::event::KeyModifiers;
+    match cfg {
+        MenuModifier::Alt => modifiers.contains(KeyModifiers::ALT),
+        MenuModifier::Ctrl => modifiers.contains(KeyModifiers::CONTROL),
+        MenuModifier::None => false,
+    }
+}
+
 /// While a view is active, decide what a `RemuxCommand` does and apply it,
 /// returning `true` when the command was consumed (the caller should `continue`
 /// and forward nothing) or `false` when it must fall through to the normal path.
@@ -4546,6 +4562,8 @@ async fn send_to_focused_cell_with(
 ///   keeps the scrollback; `PaneClearScrollback` -> `ClearPaneScrollback` for
 ///   that pane. Both go to the cell's own connection, and both repaint the
 ///   whole screen.
+/// - `PaneMenu` -> logged and consumed, nothing sent: the foreground server's
+///   focused pane is not the cell on screen.
 /// - `Resize{Left,Right,Up,Down}` while a PANEL holds the keyboard -> swallowed.
 ///   `handle_chrome_resize` moves the content rect without re-subscribing the
 ///   view's cells, and it runs after this.
@@ -4907,6 +4925,16 @@ async fn handle_view_command(
             }
             Ok(true)
         }
+        // Defence in depth: the server would answer with a menu for the masked
+        // foreground session's focused pane, which is not the cell on screen,
+        // and the client's own `ContextMenu` gate already refuses to open one
+        // over a View. Consumed, so the command is never sent.
+        RemuxCommand::PaneMenu => {
+            hide_whichkey!();
+            repaint!();
+            log::debug!("pane menu: not available in a view");
+            Ok(true)
+        }
         // Routed by the cell's own connection and pane id, so a cell aliasing
         // a remote pane clears that pane on its own server.
         RemuxCommand::PaneClear | RemuxCommand::PaneClearScrollback => {
@@ -5101,6 +5129,8 @@ async fn run_client_loop(
     let mut view_border_style = config.appearance.border_style.clone();
     // Re-read on a config reload. The server keeps the value it started with.
     let mut pane_title = config.appearance.pane_title.clone();
+    // Resolved once per load, because an unknown name logs a warning.
+    let mut menu_modifier = config.mouse.menu_modifier();
     // The sidebars are framed in the SAME style, so a sidebar sits beside the
     // panes looking like one of them. Seeded here rather than in
     // `Chrome::from_config` so there is exactly one expression of "the style
@@ -5320,9 +5350,12 @@ async fn run_client_loop(
     // `current_tree_focus` once it no longer describes the screen.
     let mut tree_focus: Option<(ConnId, crate::protocol::PaneId)> = None;
 
-    // Whether the right button went down on something that got the press, so
-    // its release is forwarded and a release with no such press is not.
-    let mut right_down = false;
+    // `Some` while the right button is down on something that got the press,
+    // so its release is forwarded and a release with no such press is not. It
+    // holds the press's `force_menu`, which the release repeats so that the
+    // wire carries one value per gesture. The server decides a release by the
+    // press it remembered, not by this flag.
+    let mut right_down: Option<bool> = None;
     // Repaint the View on screen, if any. A failed repaint is logged: the
     // callers are notice changes, which must never end the client.
     macro_rules! repaint_active_view {
@@ -9232,23 +9265,29 @@ async fn run_client_loop(
                                         mouse.row,
                                     ) =>
                             {
-                                log::debug!("mouse: right press at ({cx}, {cy})");
-                                right_down = true;
+                                let force_menu = menu_forced(mouse.modifiers, menu_modifier);
+                                log::debug!(
+                                    "mouse: right press at ({cx}, {cy}) modifiers={:?} force_menu={force_menu}",
+                                    mouse.modifiers
+                                );
+                                right_down = Some(force_menu);
                                 mgr.send_foreground(ClientMessage::RightClick {
                                     x: cx,
                                     y: cy,
                                     release: false,
                                     popup: popup_flag,
+                                    force_menu,
                                 })
                                 .await?;
                             }
-                            MouseEventKind::Up(MouseButton::Right) if right_down => {
-                                right_down = false;
+                            MouseEventKind::Up(MouseButton::Right) if right_down.is_some() => {
+                                let force_menu = right_down.take().unwrap_or(false);
                                 mgr.send_foreground(ClientMessage::RightClick {
                                     x: cx,
                                     y: cy,
                                     release: true,
                                     popup: popup_flag,
+                                    force_menu,
                                 })
                                 .await?;
                             }
@@ -11165,6 +11204,7 @@ async fn run_client_loop(
                     notifier.set_pane_title(pane_title.clone());
                     let notify_before = notifier.config().enabled;
                     notifier.set_config(new_config.notifications.clone());
+                    menu_modifier = new_config.mouse.menu_modifier();
 
                     // Reconcile the remotes roster (update in place / add new /
                     // drop idle config-removed remotes).
@@ -11356,6 +11396,22 @@ async fn run_client_loop(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn menu_forced_follows_the_configured_modifier_only() {
+        use crate::config::MenuModifier;
+        use crossterm::event::KeyModifiers as K;
+        let held = [K::NONE, K::ALT, K::CONTROL, K::ALT | K::CONTROL, K::SHIFT];
+        for (cfg, want) in [
+            (MenuModifier::Alt, [false, true, false, true, false]),
+            (MenuModifier::Ctrl, [false, false, true, true, false]),
+            (MenuModifier::None, [false; 5]),
+        ] {
+            for (mods, want) in held.iter().zip(want) {
+                assert_eq!(super::menu_forced(*mods, cfg), want, "{cfg:?} {mods:?}");
+            }
+        }
+    }
+
     mod view_goto {
         use super::super::*;
         use crate::protocol::{PaneTreeEntry, SessionTreeEntry, TabTreeEntry};

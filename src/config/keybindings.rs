@@ -329,6 +329,7 @@ fn build_default_tree() -> HashMap<TreeKey, KeyNode> {
                 ('m', leaf_chain("set master", &["SetMaster", "EnterNormal"])),
                 ('r', leaf("rename", "PaneRename")),
                 ('t', leaf("move to tab", "PaneMoveToTab")),
+                (' ', leaf_chain("menu", &["PaneMenu", "EnterNormal"])),
                 (
                     'a',
                     leaf_chain("stack add", &["PaneStackAdd", "EnterNormal"]),
@@ -1524,6 +1525,7 @@ fn build_command(name: &str, args: &[String]) -> Option<RemuxCommand> {
         "PaneToggleZoom" => Some(RemuxCommand::PaneToggleZoom),
         "PaneToggleZoomFullscreen" => Some(RemuxCommand::PaneToggleZoomFullscreen),
         "PaneToggleZoomFloat" => Some(RemuxCommand::PaneToggleZoomFloat),
+        "PaneMenu" => Some(RemuxCommand::PaneMenu),
         "PaneClear" => Some(RemuxCommand::PaneClear),
         "PaneClearScrollback" => Some(RemuxCommand::PaneClearScrollback),
         "PopupToggle" => crate::config::PopupPlacement::from_args(args)
@@ -2718,6 +2720,25 @@ mod tests {
                 assert_eq!(label, "prev tab");
             }
             other => panic!("expected leaf for '{{', got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_tree_p_space_opens_the_pane_menu_then_normal() {
+        let tree = KeybindingTree::default();
+        match tree
+            .lookup(&[TreeKey::Char('p'), TreeKey::Char(' ')])
+            .unwrap()
+        {
+            KeyNode::Leaf { label, action } => {
+                assert_eq!(label, "menu");
+                assert_eq!(
+                    action,
+                    &vec!["PaneMenu".to_string(), "EnterNormal".to_string()]
+                );
+                assert_eq!(parse_command("PaneMenu"), Some(RemuxCommand::PaneMenu));
+            }
+            other => panic!("expected a leaf for 'p Space', got {other:?}"),
         }
     }
 

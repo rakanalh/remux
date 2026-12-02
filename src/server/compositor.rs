@@ -74,6 +74,11 @@ pub struct HitRegions {
     /// stack label under it. Set by the daemon after compositing, never by
     /// [`composite`].
     pub float: Option<(PaneId, Rect)>,
+    /// Each layout pane's content rect as drawn, from [`pane_content_rect`]
+    /// with the SESSION's border style and the tmux stack bar, and a floated
+    /// pane's box interior. Set by the daemon after compositing, never by
+    /// [`composite`], so mouse mapping and the compositor cannot disagree.
+    pub content: Vec<(PaneId, Rect)>,
 }
 
 /// Perform a hit test at the given screen coordinates.

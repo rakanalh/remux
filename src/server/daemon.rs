@@ -7499,6 +7499,7 @@ async fn handle_client_message(
             y,
             release,
             popup,
+            force_menu,
         } => {
             handle_right_click(
                 client_id,
@@ -7506,6 +7507,7 @@ async fn handle_client_message(
                 y,
                 release,
                 popup,
+                force_menu,
                 state,
                 panes,
                 clients,
@@ -9483,7 +9485,8 @@ async fn handle_command(
                 | RemuxCommand::PaneToggleZoomFullscreen
                 | RemuxCommand::LayoutNext
                 | RemuxCommand::LayoutSet(_)
-                | RemuxCommand::SetMaster => {
+                | RemuxCommand::SetMaster
+                | RemuxCommand::PaneMenu => {
                     log::debug!("server: command {cmd:?} is a no-op while the popup is open");
                     return Ok(());
                 }
@@ -10424,6 +10427,18 @@ async fn handle_command(
                 layout::set_pane_name(&mut tab.layout, tab.focused_pane, &name);
             }
             broadcast_full_render(&session_name, state, panes, clients, config, prev_frames).await;
+        }
+        RemuxCommand::PaneMenu => {
+            open_focused_pane_menu(
+                client_id,
+                &session_name,
+                state,
+                panes,
+                clients,
+                config,
+                prev_frames,
+            )
+            .await;
         }
         RemuxCommand::PaneClear | RemuxCommand::PaneClearScrollback => {
             let pane_id = {
@@ -12611,17 +12626,11 @@ enum RightPress {
     Nothing,
 }
 
-/// Whether `(x, y)` is on the border drawn inside `rect`: in the rect but
-/// outside the content, which sits `inset` cells in from each side.
-fn on_pane_border(rect: Rect, inset: u16, x: u16, y: u16) -> bool {
-    if inset == 0 {
-        return false;
-    }
-    let inside_content = x >= rect.x + inset
-        && x < rect.x + rect.width.saturating_sub(inset)
-        && y >= rect.y + inset
-        && y < rect.y + rect.height.saturating_sub(inset);
-    !inside_content
+/// Whether `(x, y)` is on what the compositor drew around a pane's content
+/// inside `rect`: the zellij frame, or a tmux stack's tab bar.
+fn on_pane_border(rect: Rect, content: Rect, x: u16, y: u16) -> bool {
+    let inside = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+    inside(rect) && !inside(content)
 }
 
 /// The decision for a right-button press on a pane.
@@ -12629,13 +12638,21 @@ fn on_pane_border(rect: Rect, inset: u16, x: u16, y: u16) -> bool {
 /// The border always opens the menu, because an application that tracks the
 /// mouse cannot see the border and so cannot claim a press on it. The popup's
 /// interior belongs to the popup's application alone, so the menu never opens
-/// there.
-fn right_press_outcome(route: MouseRoute, on_border: bool, in_popup: bool) -> RightPress {
-    match (route, on_border, in_popup) {
-        (MouseRoute::App { .. }, _, true) => RightPress::Forward,
-        (_, _, true) => RightPress::Nothing,
-        (_, true, false) => RightPress::Menu,
-        (MouseRoute::App { .. }, false, false) => RightPress::Forward,
+/// there. A `force`d press (the user held `[mouse] menu_modifier`) is meant for
+/// remux, so it is never forwarded: it opens the menu, or does nothing in the
+/// popup's interior.
+fn right_press_outcome(
+    route: MouseRoute,
+    on_border: bool,
+    in_popup: bool,
+    force: bool,
+) -> RightPress {
+    match (route, on_border, in_popup, force) {
+        (_, _, true, true) => RightPress::Nothing,
+        (MouseRoute::App { .. }, _, true, false) => RightPress::Forward,
+        (_, _, true, false) => RightPress::Nothing,
+        (_, true, false, _) => RightPress::Menu,
+        (MouseRoute::App { .. }, false, false, false) => RightPress::Forward,
         _ => RightPress::Menu,
     }
 }
@@ -12719,23 +12736,14 @@ fn mouse_route(screen: &Screen, gesture: MouseGesture, copy_mode: bool) -> Mouse
     }
 }
 
-/// The width of the border a layout pane's content sits inside, on each side:
-/// what the compositor drew the pane with.
-fn pane_inset(config: &Config, pane_rect: Rect) -> u16 {
-    match config.appearance.border_style {
-        BorderStyle::ZellijStyle if fits_zellij_border(pane_rect.width, pane_rect.height) => 1,
-        _ => 0,
-    }
-}
-
 /// Map a full-screen coordinate into the 1-based, content-relative coordinates
-/// a mouse report carries, applying the `inset` the content sits inside
-/// `pane_rect` with. Shared by every session-scoped forwarding site; the
-/// pane-scoped ones receive content coordinates already (the client owns a
-/// View cell's geometry) and only add the 1-based bias.
-fn report_coords(pane_rect: Rect, inset: u16, x: u16, y: u16) -> (u16, u16) {
-    let col = x.saturating_sub(pane_rect.x + inset).saturating_add(1);
-    let row = y.saturating_sub(pane_rect.y + inset).saturating_add(1);
+/// a mouse report carries, against the pane's `content` rect. Shared by every
+/// session-scoped forwarding site; the pane-scoped ones receive content
+/// coordinates already (the client owns a View cell's geometry) and only add
+/// the 1-based bias.
+fn report_coords(content: Rect, x: u16, y: u16) -> (u16, u16) {
+    let col = x.saturating_sub(content.x).saturating_add(1);
+    let row = y.saturating_sub(content.y).saturating_add(1);
     (col, row)
 }
 
@@ -13216,7 +13224,7 @@ async fn handle_mouse_scroll(
     };
 
     // Find the target pane's rect for coordinate mapping.
-    let (pane_rect, inset) = match rect_of_pane(&pane_rects, &popup, config, target_pane) {
+    let (_, content) = match rect_of_pane(&pane_rects, &popup, &hit_regions, target_pane) {
         Some(r) => r,
         None => return Ok(()),
     };
@@ -13230,7 +13238,7 @@ async fn handle_mouse_scroll(
 
     match route {
         MouseRoute::App { sgr, .. } => {
-            let (col, row) = report_coords(pane_rect, inset, x, y);
+            let (col, row) = report_coords(content, x, y);
             let bytes = wheel_report(sgr, up, col, row);
             log::debug!(
                 "server: MouseScroll->app client_id={client_id} pane_id={target_pane} sgr={sgr} up={up} col={col} row={row}"
@@ -13289,11 +13297,10 @@ struct MousePopup {
     /// The popup pane while the popup is visible. The "popup owns input" guards
     /// key on this, whether or not the event can hit the popup.
     pane: Option<PaneId>,
-    /// The popup's rect in the event's coordinate space and the inset of its
-    /// content inside that rect. `None` for a client that places the popup
-    /// itself but sent screen coordinates: it has no rect the server could
-    /// hit-test against.
-    hit: Option<(Rect, u16)>,
+    /// The popup's rect in the event's coordinate space and its content rect
+    /// inside that. `None` for a client that places the popup itself but sent
+    /// screen coordinates: it has no rect the server could hit-test against.
+    hit: Option<(Rect, Rect)>,
     /// The event's coordinates are interior-local, so the popup is its target
     /// with no hit test.
     local: bool,
@@ -13303,10 +13310,10 @@ struct MousePopup {
 /// returned.
 ///
 /// * `local` (the client sent `popup: true`): the rect is the layer's own
-///   `(0, 0, cols, rows)` with no inset.
+///   `(0, 0, cols, rows)`, all of it content.
 /// * A client that places the popup itself, with screen coordinates: no rect.
-/// * A client that does not: the rect of the float the server drew for it, with
-///   the inset [`pane_inset`] gives a layout pane of that rect.
+/// * A client that does not: the rect of the float the server drew for it, and
+///   the interior [`draw_popup`] frames, whatever the border style.
 fn mouse_popup(
     layer: Option<&PopupLayer>,
     local: bool,
@@ -13322,15 +13329,13 @@ fn mouse_popup(
         };
     };
     let hit = if local {
-        Some((
-            Rect {
-                x: 0,
-                y: 0,
-                width: layer.cols,
-                height: layer.rows,
-            },
-            0,
-        ))
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: layer.cols,
+            height: layer.rows,
+        };
+        Some((rect, rect))
     } else if asking {
         None
     } else {
@@ -13341,7 +13346,7 @@ fn mouse_popup(
             height: rows.saturating_sub(1),
         };
         let rect = layout::popup_rect(area, legacy_popup_pct(config));
-        Some((rect, pane_inset(config, rect)))
+        Some((rect, framed_content(rect)))
     };
     MousePopup {
         pane: Some(layer.pane_id),
@@ -13356,16 +13361,23 @@ fn mouse_popup(
 /// is to every mouse rule: a hit inside it is the floated pane's, a press
 /// outside it dismisses it, and the box covers whatever is under it. The popup
 /// and a float zoom are never both up, so a float only fills in a `MousePopup`
-/// that has no popup. The inset is the one [`draw_popup`] frames the box with.
+/// that has no popup. The content is the interior [`draw_popup`] frames the
+/// box with.
 fn with_float_zoom(popup: MousePopup, regions: &HitRegions) -> MousePopup {
     match (popup.pane, regions.float) {
         (None, Some((pane, rect))) => MousePopup {
             pane: Some(pane),
-            hit: Some((rect, u16::from(fits_zellij_border(rect.width, rect.height)))),
+            hit: Some((rect, framed_content(rect))),
             local: false,
         },
         _ => popup,
     }
+}
+
+/// The interior of a box [`draw_popup`] frames, which it frames in the zellij
+/// style whatever the session's border style is.
+fn framed_content(rect: Rect) -> Rect {
+    pane_content_rect(&BorderStyle::ZellijStyle, rect, false)
 }
 
 /// Popup-aware hit test: **the mouse chokepoint.**
@@ -13394,23 +13406,28 @@ fn hit_test_with_popup(
     hit_test(x, y, regions, pane_rects)
 }
 
-/// The screen rect of `pane_id` for coordinate mapping and the inset of its
-/// content, popup included. The popup is never in `pane_rects`, so it must be
+/// The screen rect of `pane_id` and its content rect, popup included. The
+/// content is the compositor's own ([`HitRegions::content`]), so a session
+/// whose border style differs from the config's, or a tmux stack's tab bar,
+/// maps as it is drawn. The popup is never in `pane_rects`, so it must be
 /// resolved separately. A client that places the popup itself has no popup rect
 /// for a screen-coordinate event, so the popup resolves to `None` there.
 fn rect_of_pane(
     pane_rects: &[(PaneId, Rect)],
     popup: &MousePopup,
-    config: &Config,
+    regions: &HitRegions,
     pane_id: PaneId,
-) -> Option<(Rect, u16)> {
+) -> Option<(Rect, Rect)> {
     if popup.pane == Some(pane_id) {
         return popup.hit;
     }
-    pane_rects
+    let rect = pane_rects.iter().find(|(id, _)| *id == pane_id)?.1;
+    let content = regions
+        .content
         .iter()
         .find(|(id, _)| *id == pane_id)
-        .map(|(_, r)| (*r, pane_inset(config, *r)))
+        .map_or(rect, |(_, c)| *c);
+    Some((rect, content))
 }
 
 /// Disarm the drag-autoscroll repeat timer for a client. Called from the early
@@ -13557,6 +13574,7 @@ async fn handle_mouse_click(
         y,
         release,
         popup_local,
+        false,
         state,
         panes,
         clients,
@@ -13564,6 +13582,90 @@ async fn handle_mouse_click(
         prev_frames,
     )
     .await
+}
+
+/// The facts about one client that the geometry of its frame depends on.
+struct FrameFacts<'a> {
+    mode: &'a str,
+    pin: Option<session::TabId>,
+    naming: &'a Naming,
+    theme: &'a CompositorTheme,
+    asking: bool,
+}
+
+/// The geometry of the frame a client sees, for a hit test or an anchor.
+struct HitFrame {
+    regions: HitRegions,
+    pane_rects: Vec<(PaneId, Rect)>,
+    popup: MousePopup,
+}
+
+/// Composite `session_name` as the client described by `facts` sees it and
+/// keep only the geometry. `None` when `popup_local` names a popup layer that
+/// is gone, because interior-local coordinates then mean nothing to the layout.
+#[allow(clippy::too_many_arguments)]
+async fn hit_frame(
+    session_name: &str,
+    facts: &FrameFacts<'_>,
+    popup_local: bool,
+    state: &Arc<Mutex<ServerState>>,
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+    config: &Arc<Config>,
+) -> Option<HitFrame> {
+    // The frame this client sees was composited at the session's render size,
+    // the smallest of its attached clients, so the hit regions must be built
+    // at that size too. The requester's own size would put the tab bar and the
+    // dividers where a larger client does not draw them.
+    let (cols, rows) = session_render_size(session_name, clients).await;
+
+    update_auto_pane_names(session_name, state, panes).await;
+    let bar = compositor_mode(facts.mode, facts.pin, session_name, state).await;
+    let (_cells, _cx, _cy, _cv, _cs, _fpr, mut regions, pane_rects, _ack, _bp, layer, _status) =
+        build_composite(
+            session_name,
+            cols,
+            rows,
+            &bar,
+            state,
+            panes,
+            config,
+            None,
+            None,
+            &HashMap::new(),
+            facts.theme,
+            facts.naming,
+        )
+        .await;
+
+    if popup_local && layer.is_none() {
+        return None;
+    }
+    let popup = with_float_zoom(
+        mouse_popup(
+            layer.as_ref(),
+            popup_local,
+            facts.asking,
+            (cols, rows),
+            config,
+        ),
+        &regions,
+    );
+    if let Some((rect, _)) = popup.hit {
+        // Stack/tab labels the popup covers must stop being clickable, or a
+        // click inside the popup could activate a hidden pane behind it.
+        regions.stack_regions.retain(|r| {
+            !(r.y >= rect.y
+                && r.y < rect.y + rect.height
+                && r.x_end > rect.x
+                && r.x_start < rect.x + rect.width)
+        });
+    }
+    Some(HitFrame {
+        regions,
+        pane_rects,
+        popup,
+    })
 }
 
 /// A right-button press or release: routed to the pane's application, or
@@ -13575,6 +13677,7 @@ async fn handle_right_click(
     y: u16,
     release: bool,
     popup_local: bool,
+    force_menu: bool,
     state: &Arc<Mutex<ServerState>>,
     panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
     clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
@@ -13588,6 +13691,7 @@ async fn handle_right_click(
         y,
         release,
         popup_local,
+        force_menu,
         state,
         panes,
         clients,
@@ -13605,6 +13709,7 @@ async fn handle_mouse_button(
     y: u16,
     release: bool,
     popup_local: bool,
+    force_menu: bool,
     state: &Arc<Mutex<ServerState>>,
     panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
     clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
@@ -13628,6 +13733,13 @@ async fn handle_mouse_button(
         }
         // Either half of a click ends any in-progress edge auto-scroll.
         client.autoscroll_repeat = None;
+        // Every right press starts a new gesture and ends any earlier
+        // forwarded press here, before the mode gate or a vanished popup can
+        // drop it, so that its own release can never take a stale
+        // `right_press` and reach an application.
+        if button == Button::Right && !release {
+            client.right_press = None;
+        }
         (
             client.session_name.clone(),
             client.mode.clone(),
@@ -13642,52 +13754,29 @@ async fn handle_mouse_button(
         None => return Ok(()),
     };
 
-    // The frame this client sees was composited at the session's render size,
-    // the smallest of its attached clients, so the hit regions must be built
-    // at that size too. The requester's own size would put the tab bar and the
-    // dividers where a larger client does not draw them.
-    let (cols, rows) = session_render_size(&session_name, clients).await;
-
-    // Build composite to get hit regions and pane rects.
-    update_auto_pane_names(&session_name, state, panes).await;
-    let bar = compositor_mode(&mode, pin, &session_name, state).await;
-    let (_cells, _cx, _cy, _cv, _cs, _fpr, mut hit_regions, pane_rects, _ack, _bp, layer, _status) =
-        build_composite(
-            &session_name,
-            cols,
-            rows,
-            &bar,
-            state,
-            panes,
-            config,
-            None,
-            None,
-            &HashMap::new(),
-            &theme,
-            &naming,
-        )
-        .await;
-
-    // A client that sent interior-local coordinates did so because it held a
-    // popup layer; if the popup is gone by now those coordinates mean nothing
-    // to the layout, so the event is dropped.
-    if popup_local && layer.is_none() {
+    let Some(HitFrame {
+        regions: hit_regions,
+        pane_rects,
+        popup,
+    }) = hit_frame(
+        &session_name,
+        &FrameFacts {
+            mode: &mode,
+            pin,
+            naming: &naming,
+            theme: &theme,
+            asking,
+        },
+        popup_local,
+        state,
+        panes,
+        clients,
+        config,
+    )
+    .await
+    else {
         return Ok(());
-    }
-    let popup = with_float_zoom(
-        mouse_popup(layer.as_ref(), popup_local, asking, (cols, rows), config),
-        &hit_regions,
-    );
-    if let Some((rect, _)) = popup.hit {
-        // Stack/tab labels the popup covers must stop being clickable, or a
-        // click inside the popup could activate a hidden pane behind it.
-        hit_regions.stack_regions.retain(|r| {
-            !(r.y >= rect.y
-                && r.y < rect.y + rect.height
-                && r.x_end > rect.x
-                && r.x_start < rect.x + rect.width)
-        });
-    }
+    };
 
     let target = hit_test_with_popup(x, y, &hit_regions, &pane_rects, &popup);
     log::debug!(
@@ -13705,10 +13794,11 @@ async fn handle_mouse_button(
             client_id,
             target,
             &popup,
-            hit_regions.float.map(|(id, _)| id),
+            &hit_regions,
             &pane_rects,
             (x, y),
             release,
+            force_menu,
             &session_name,
             state,
             panes,
@@ -13763,11 +13853,11 @@ async fn handle_mouse_button(
     // it.
     if let ClickTarget::Pane(pane_id) = target {
         if popup_pane.is_none() || popup_pane == Some(pane_id) {
-            if let (Some(MouseRoute::App { sgr, motion }), Some((rect, inset))) = (
+            if let (Some(MouseRoute::App { sgr, motion }), Some((_, content))) = (
                 route_of_pane(panes, pane_id, MouseGesture::Button, mode == COPY_MODE).await,
-                rect_of_pane(&pane_rects, &popup, config, pane_id),
+                rect_of_pane(&pane_rects, &popup, &hit_regions, pane_id),
             ) {
-                let (col, row) = report_coords(rect, inset, x, y);
+                let (col, row) = report_coords(content, x, y);
                 let phase = if release {
                     ButtonPhase::Release
                 } else {
@@ -13863,16 +13953,18 @@ async fn handle_mouse_button(
 /// it does nothing, as does a press outside a float zoom; a tab label still
 /// answers. A press that does nothing leaves the mouse selection alone.
 ///
-/// A forwarded press is remembered, and its release goes to that pane alone.
+/// A forwarded press is remembered, and its release goes to that pane alone. A
+/// forced press is never forwarded, so its release finds nothing remembered.
 #[allow(clippy::too_many_arguments)]
 async fn right_click_target(
     client_id: u64,
     target: ClickTarget,
     popup: &MousePopup,
-    float_pane: Option<PaneId>,
+    regions: &HitRegions,
     pane_rects: &[(PaneId, Rect)],
     at: (u16, u16),
     release: bool,
+    force: bool,
     session_name: &str,
     state: &Arc<Mutex<ServerState>>,
     panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
@@ -13890,14 +13982,14 @@ async fn right_click_target(
         let Some(pane_id) = pressed else {
             return Ok(());
         };
-        let (Some(route), Some((rect, inset))) = (
+        let (Some(route), Some((_, content))) = (
             route_of_pane(panes, pane_id, MouseGesture::Button, false).await,
-            rect_of_pane(pane_rects, popup, config, pane_id),
+            rect_of_pane(pane_rects, popup, regions, pane_id),
         ) else {
             return Ok(());
         };
         if let MouseRoute::App { sgr, motion } = route {
-            let (col, row) = report_coords(rect, inset, x, y);
+            let (col, row) = report_coords(content, x, y);
             forward_button_as(
                 panes,
                 pane_id,
@@ -13934,24 +14026,25 @@ async fn right_click_target(
             // A float zoom fills `popup.pane` too, but it is a pane of the
             // layout: its frame opens the menu and its interior routes like any
             // pane's.
+            let float_pane = regions.float.map(|(id, _)| id);
             let in_popup = popup.pane == Some(pane_id) && float_pane != Some(pane_id);
             if popup.pane.is_some() && popup.pane != Some(pane_id) {
                 return Ok(());
             }
-            let (Some(route), Some((rect, inset))) = (
+            let (Some(route), Some((rect, content))) = (
                 route_of_pane(panes, pane_id, MouseGesture::Button, false).await,
-                rect_of_pane(pane_rects, popup, config, pane_id),
+                rect_of_pane(pane_rects, popup, regions, pane_id),
             ) else {
                 return Ok(());
             };
-            let on_border = !in_popup && on_pane_border(rect, inset, x, y);
-            match right_press_outcome(route, on_border, in_popup) {
+            let on_border = !in_popup && on_pane_border(rect, content, x, y);
+            match right_press_outcome(route, on_border, in_popup, force) {
                 RightPress::Forward => {
                     let MouseRoute::App { sgr, motion } = route else {
                         return Ok(());
                     };
                     clear_mouse_gesture(clients, client_id).await;
-                    let (col, row) = report_coords(rect, inset, x, y);
+                    let (col, row) = report_coords(content, x, y);
                     if let Some(c) = clients.lock().await.get_mut(&client_id) {
                         c.right_press = Some(pane_id);
                     }
@@ -14064,6 +14157,90 @@ async fn open_pane_menu(
         repaint_scrolled_requester(client_id, state, panes, clients, config, prev_frames).await;
     }
     send_context_menu(clients, client_id, at, facts).await;
+}
+
+/// Open the pane menu for the focused pane of `session_name`'s active tab,
+/// anchored at the top-left cell of its content in the frame the client sees.
+///
+/// Only Visual and Search mode refuse it. The command arrives from a prefix
+/// chord or the palette, so the client is usually in Command or Palette mode
+/// here, and the client's own gate on [`ServerMessage::ContextMenu`] keeps the
+/// menu from opening over a prompt or an overlay.
+#[allow(clippy::too_many_arguments)]
+async fn open_focused_pane_menu(
+    client_id: u64,
+    session_name: &str,
+    state: &Arc<Mutex<ServerState>>,
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+    config: &Arc<Config>,
+    prev_frames: &PrevFrameCache,
+) {
+    let (mode, pin, naming, theme, asking) = {
+        let cls = clients.lock().await;
+        let Some(c) = cls.get(&client_id) else {
+            return;
+        };
+        (
+            c.mode.clone(),
+            c.mirror,
+            c.naming(),
+            c.theme(config),
+            c.popup_want.is_some(),
+        )
+    };
+    if mode == COPY_MODE || mode == SEARCH_MODE {
+        log::debug!("server: PaneMenu refused (mode={mode})");
+        return;
+    }
+    let Some(frame) = hit_frame(
+        session_name,
+        &FrameFacts {
+            mode: &mode,
+            pin,
+            naming: &naming,
+            theme: &theme,
+            asking,
+        },
+        false,
+        state,
+        panes,
+        clients,
+        config,
+    )
+    .await
+    else {
+        return;
+    };
+    let pane_id = {
+        let st = state.lock().await;
+        st.sessions
+            .get(session_name)
+            .and_then(|s| s.tabs.get(s.active_tab))
+            .map(|t| t.focused_pane)
+    };
+    let Some(pane_id) = pane_id else {
+        return;
+    };
+    let Some((_, content)) = rect_of_pane(&frame.pane_rects, &frame.popup, &frame.regions, pane_id)
+    else {
+        log::debug!("server: PaneMenu client_id={client_id} pane_id={pane_id} has no rect");
+        return;
+    };
+    let at = (content.x, content.y);
+    log::debug!("server: PaneMenu client_id={client_id} pane_id={pane_id} at={at:?}");
+    open_pane_menu(
+        client_id,
+        pane_id,
+        at,
+        session_name,
+        state,
+        panes,
+        clients,
+        config,
+        prev_frames,
+    )
+    .await;
 }
 
 async fn send_context_menu(
@@ -14293,7 +14470,7 @@ async fn handle_mouse_drag(
     };
 
     // Find the pane's rect for coordinate mapping.
-    let (pane_rect, inset) = match rect_of_pane(&pane_rects, &popup, config, target_pane) {
+    let (_, content) = match rect_of_pane(&pane_rects, &popup, &hit_regions, target_pane) {
         Some(r) => r,
         None => {
             disarm_autoscroll(clients, client_id).await;
@@ -14315,7 +14492,7 @@ async fn handle_mouse_drag(
         };
     if let MouseRoute::App { sgr, motion } = route {
         disarm_autoscroll(clients, client_id).await;
-        let (col, row) = report_coords(pane_rect, inset, end_x, end_y);
+        let (col, row) = report_coords(content, end_x, end_y);
         let phase = if is_final {
             ButtonPhase::Release
         } else {
@@ -14328,25 +14505,23 @@ async fn handle_mouse_drag(
     // repeat timer for a scroll that can never finish.
     let may_scroll = matches!(route, MouseRoute::Remux { scrollback: true });
 
-    // The inset the content sits inside the rect with.
-    let border_offset: u16 = inset;
-    let content_width = pane_rect.width.saturating_sub(border_offset * 2);
-    let content_height = pane_rect.height.saturating_sub(border_offset * 2);
+    let content_width = content.width;
+    let content_height = content.height;
 
     // Map screen coordinates to pane-local coordinates (relative to content
     // area). Columns clamp to the content width; the start row clamps into the
     // content area too, but the end row is kept both raw (for edge detection)
     // and as a clamped display row.
     let local_start_x = start_x
-        .saturating_sub(pane_rect.x + border_offset)
+        .saturating_sub(content.x)
         .min(content_width.saturating_sub(1));
     let local_start_y = start_y
-        .saturating_sub(pane_rect.y + border_offset)
+        .saturating_sub(content.y)
         .min(content_height.saturating_sub(1));
     let local_end_x = end_x
-        .saturating_sub(pane_rect.x + border_offset)
+        .saturating_sub(content.x)
         .min(content_width.saturating_sub(1));
-    let raw_end_row = end_y.saturating_sub(pane_rect.y + border_offset);
+    let raw_end_row = end_y.saturating_sub(content.y);
     let end_row = raw_end_row.min(content_height.saturating_sub(1));
 
     // Edge detection: is the drag end on the top or bottom content row?
@@ -17583,6 +17758,22 @@ async fn build_composite(
 
     // The rect the floated pane answers mouse events at is its box. Its slot
     // is empty, and a press there is outside the float.
+    // What each pane's content is drawn into, for the mouse path. A floated
+    // pane answers at its box, so its content is the box's interior.
+    hit_regions.content = pane_rects
+        .iter()
+        .map(|&(id, rect)| {
+            let content = match float {
+                Some((fid, (_, interior))) if fid == id => interior,
+                _ => pane_content_rect(
+                    &sess.border_style,
+                    rect,
+                    is_multi_stack(&effective_layout, id),
+                ),
+            };
+            (id, content)
+        })
+        .collect();
     if let Some((id, (rect, _))) = float {
         if let Some(entry) = pane_rects.iter_mut().find(|(pid, _)| *pid == id) {
             entry.1 = rect;
@@ -20362,20 +20553,35 @@ mod tests {
     }
 
     #[test]
-    fn border_is_inside_the_rect_and_outside_the_inset_content() {
+    fn border_is_inside_the_rect_and_outside_the_content() {
         let r = Rect {
             x: 10,
             y: 5,
             width: 20,
             height: 8,
         };
-        assert!(on_pane_border(r, 1, 10, 7), "left edge");
-        assert!(on_pane_border(r, 1, 29, 7), "right edge");
-        assert!(on_pane_border(r, 1, 15, 5), "top edge");
-        assert!(on_pane_border(r, 1, 15, 12), "bottom edge");
-        assert!(!on_pane_border(r, 1, 11, 6), "first content cell");
-        assert!(!on_pane_border(r, 1, 28, 11), "last content cell");
-        assert!(!on_pane_border(r, 0, 10, 5), "no inset means no border");
+        let framed = crate::server::compositor::pane_content_rect(
+            &crate::config::BorderStyle::ZellijStyle,
+            r,
+            false,
+        );
+        assert!(on_pane_border(r, framed, 10, 7), "left edge");
+        assert!(on_pane_border(r, framed, 29, 7), "right edge");
+        assert!(on_pane_border(r, framed, 15, 5), "top edge");
+        assert!(on_pane_border(r, framed, 15, 12), "bottom edge");
+        assert!(!on_pane_border(r, framed, 11, 6), "first content cell");
+        assert!(!on_pane_border(r, framed, 28, 11), "last content cell");
+        assert!(!on_pane_border(r, r, 10, 5), "no frame means no border");
+        let stacked = crate::server::compositor::pane_content_rect(
+            &crate::config::BorderStyle::TmuxStyle,
+            r,
+            true,
+        );
+        assert!(on_pane_border(r, stacked, 15, 5), "a tmux stack's tab bar");
+        assert!(
+            !on_pane_border(r, stacked, 10, 6),
+            "the row under the bar is content"
+        );
     }
 
     #[test]
@@ -20385,10 +20591,45 @@ mod tests {
             motion: false,
         };
         let shell = MouseRoute::Remux { scrollback: true };
-        assert_eq!(right_press_outcome(app, false, false), RightPress::Forward);
-        assert_eq!(right_press_outcome(app, true, false), RightPress::Menu);
-        assert_eq!(right_press_outcome(shell, false, false), RightPress::Menu);
-        assert_eq!(right_press_outcome(shell, true, false), RightPress::Menu);
+        assert_eq!(
+            right_press_outcome(app, false, false, false),
+            RightPress::Forward
+        );
+        assert_eq!(
+            right_press_outcome(app, true, false, false),
+            RightPress::Menu
+        );
+        assert_eq!(
+            right_press_outcome(shell, false, false, false),
+            RightPress::Menu
+        );
+        assert_eq!(
+            right_press_outcome(shell, true, false, false),
+            RightPress::Menu
+        );
+    }
+
+    #[test]
+    fn a_forced_right_press_opens_the_menu_and_is_never_forwarded() {
+        let app = MouseRoute::App {
+            sgr: true,
+            motion: false,
+        };
+        let shell = MouseRoute::Remux { scrollback: true };
+        for route in [app, shell] {
+            for border in [false, true] {
+                assert_eq!(
+                    right_press_outcome(route, border, true, true),
+                    RightPress::Nothing,
+                    "{route:?} border={border} in the popup"
+                );
+                assert_eq!(
+                    right_press_outcome(route, border, false, true),
+                    RightPress::Menu,
+                    "{route:?} border={border}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -20398,8 +20639,14 @@ mod tests {
             motion: true,
         };
         let shell = MouseRoute::Remux { scrollback: true };
-        assert_eq!(right_press_outcome(app, false, true), RightPress::Forward);
-        assert_eq!(right_press_outcome(shell, false, true), RightPress::Nothing);
+        assert_eq!(
+            right_press_outcome(app, false, true, false),
+            RightPress::Forward
+        );
+        assert_eq!(
+            right_press_outcome(shell, false, true, false),
+            RightPress::Nothing
+        );
     }
 
     #[test]
@@ -21422,12 +21669,12 @@ mod popup_tests {
         let l = layer(40, 10, 'x');
         let popup = mouse_popup(Some(&l), true, true, (160, 48), &config());
         assert!(popup.local);
-        let (rect, inset) = popup.hit.expect("local rect");
+        let (rect, content) = popup.hit.expect("local rect");
         assert_eq!((rect.x, rect.y, rect.width, rect.height), (0, 0, 40, 10));
-        assert_eq!(inset, 0);
+        assert_eq!(content, rect);
         // (0,0) is the first cell, so the 1-based report is (1,1).
-        assert_eq!(report_coords(rect, inset, 0, 0), (1, 1));
-        assert_eq!(report_coords(rect, inset, 3, 2), (4, 3));
+        assert_eq!(report_coords(content, 0, 0), (1, 1));
+        assert_eq!(report_coords(content, 3, 2), (4, 3));
     }
 
     #[test]
@@ -21457,9 +21704,12 @@ mod popup_tests {
     fn a_legacy_client_hits_the_composite_float_with_its_frame_inset() {
         let l = layer(40, 10, 'x');
         let popup = mouse_popup(Some(&l), false, false, (160, 48), &config());
-        let (rect, inset) = popup.hit.expect("legacy rect");
+        let (rect, content) = popup.hit.expect("legacy rect");
         assert_eq!((rect.x, rect.y, rect.width, rect.height), (16, 5, 128, 37));
-        assert_eq!(inset, 1);
+        assert_eq!(
+            (content.x, content.y, content.width, content.height),
+            (17, 6, 126, 35)
+        );
         let regions = HitRegions::default();
         assert_eq!(
             hit_test_with_popup(20, 10, &regions, &[], &popup),
@@ -24110,12 +24360,17 @@ mod popup_tests {
     }
 
     async fn right(rig: &Rig, x: u16, y: u16, release: bool, popup: bool) {
+        right_as(rig, x, y, release, popup, false).await;
+    }
+
+    async fn right_as(rig: &Rig, x: u16, y: u16, release: bool, popup: bool, force: bool) {
         handle_right_click(
             CLIENT,
             x,
             y,
             release,
             popup,
+            force,
             &rig.state,
             &rig.panes,
             &rig.clients,
@@ -24216,6 +24471,332 @@ mod popup_tests {
             output_has(&rig, left, &["<2;5;10M", "<2;5;10m"], 5000).await,
             "the press and the release reached the app"
         );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_forced_right_click_on_a_tracking_app_opens_the_menu_and_its_release_is_dropped() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        rig.drain();
+
+        right_as(&rig, 5, 10, false, false, true).await;
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, None);
+        right_as(&rig, 5, 10, true, false, true).await;
+
+        let found = menus(&rig.drain());
+        assert!(
+            matches!(
+                found.as_slice(),
+                [(5, 10, crate::protocol::ContextTarget::Pane { pane_id, .. })] if *pane_id == left
+            ),
+            "{found:?}"
+        );
+        assert!(
+            !output_has(&rig, left, &["<2;"], 1000).await,
+            "neither half reached the app"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_forced_press_still_ends_a_stale_forwarded_press() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        rig.drain();
+
+        right(&rig, 5, 10, false, false).await;
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, Some(left));
+        rig.clients.lock().await.get_mut(&CLIENT).unwrap().mode = COPY_MODE.to_string();
+        right(&rig, 5, 10, true, false).await;
+        right_as(&rig, 5, 10, false, false, true).await;
+        rig.clients.lock().await.get_mut(&CLIENT).unwrap().mode = "NORMAL".to_string();
+        right_as(&rig, 5, 10, true, false, true).await;
+
+        assert!(
+            !output_has(&rig, left, &["<2;5;10m"], 1500).await,
+            "no release reached the app"
+        );
+        assert!(menus(&rig.drain()).is_empty());
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_plain_press_still_ends_a_stale_forwarded_press() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        rig.drain();
+
+        right(&rig, 5, 10, false, false).await;
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, Some(left));
+        rig.clients.lock().await.get_mut(&CLIENT).unwrap().mode = COPY_MODE.to_string();
+        right(&rig, 5, 10, true, false).await;
+        right(&rig, 5, 10, false, false).await;
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, None);
+        rig.clients.lock().await.get_mut(&CLIENT).unwrap().mode = "NORMAL".to_string();
+        right(&rig, 5, 10, true, false).await;
+
+        assert!(
+            !output_has(&rig, left, &["<2;5;10m"], 1500).await,
+            "no release reached the app"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_forced_right_click_outside_normal_mode_does_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        rig.clients.lock().await.get_mut(&CLIENT).unwrap().mode = COPY_MODE.to_string();
+        rig.drain();
+
+        right_as(&rig, 5, 10, false, false, true).await;
+        right_as(&rig, 5, 10, true, false, true).await;
+
+        assert!(menus(&rig.drain()).is_empty());
+        assert!(!output_has(&rig, left, &["<2;"], 1000).await);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_forced_right_click_inside_the_popup_does_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
+        let (_left, middle, _right) = three_panes_popup_up(&rig, dir.path()).await;
+        let popup = rig.state.lock().await.sessions["main"]
+            .visible_popup()
+            .expect("popup");
+        {
+            let mut ps = rig.panes.lock().await;
+            let s = &mut ps.get_mut(&popup).expect("popup pane").screen;
+            s.mouse_tracking = true;
+            s.mouse_sgr = true;
+        }
+        rig.drain();
+
+        right_as(&rig, 3, 3, false, true, false).await;
+        assert_eq!(
+            rig.clients.lock().await[&CLIENT].right_press,
+            Some(popup),
+            "an unforced press is forwarded to the popup's app"
+        );
+        right_as(&rig, 3, 3, true, true, false).await;
+
+        right_as(&rig, 3, 3, false, true, true).await;
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, None);
+        right_as(&rig, 3, 3, true, true, true).await;
+
+        assert!(menus(&rig.drain()).is_empty());
+        assert_eq!(focus_and_popup(&rig).await, (middle, true));
+        rig.finish().await;
+    }
+
+    async fn content_top_left(rig: &Rig, pane: PaneId) -> (u16, u16) {
+        let (_, _, _, rects) = composite_of(rig).await;
+        let rect = rects.iter().find(|(id, _)| *id == pane).expect("rect").1;
+        (rect.x + 1, rect.y + 1)
+    }
+
+    /// Point the rig's config at `config_style` and the session at
+    /// `session_style`, so the two can disagree as they do after a
+    /// `ToggleStyle` or a config edit followed by `remux restart`.
+    async fn styles(rig: &mut Rig, config_style: BorderStyle, session_style: BorderStyle) {
+        let mut cfg = Config::default();
+        cfg.general.default_shell = Some("/bin/sh".to_string());
+        cfg.appearance.border_style = config_style;
+        rig.config = Arc::new(cfg);
+        rig.state
+            .lock()
+            .await
+            .sessions
+            .get_mut("main")
+            .unwrap()
+            .border_style = session_style;
+        resize_session_panes("main", &rig.state, &rig.panes, &rig.clients, &rig.config)
+            .await
+            .expect("resize");
+    }
+
+    #[tokio::test]
+    async fn pane_menu_anchors_by_the_sessions_border_style_not_the_configs() {
+        use BorderStyle::{TmuxStyle as T, ZellijStyle as Z};
+        for (config_style, session_style, inset) in [(Z, Z, 1), (T, T, 0), (Z, T, 0), (T, Z, 1)] {
+            let label = format!("config={config_style:?} session={session_style:?}");
+            let dir = tempfile::tempdir().expect("dir");
+            let mut rig = Rig::new(100, 30, None, dir.path()).await;
+            let (_left, middle, _right) = three_panes(&rig, dir.path()).await;
+            styles(&mut rig, config_style, session_style).await;
+            let (_, _, _, rects) = composite_of(&rig).await;
+            let rect = rects.iter().find(|(id, _)| *id == middle).unwrap().1;
+            assert!(rect.x > 0, "the middle pane is not at the screen origin");
+            rig.drain();
+
+            rig.command(RemuxCommand::PaneMenu).await;
+
+            let found = menus(&rig.drain());
+            assert!(
+                matches!(
+                    found.as_slice(),
+                    [(x, y, crate::protocol::ContextTarget::Pane { pane_id, zoomed: false, .. })]
+                        if *pane_id == middle && (*x, *y) == (rect.x + inset, rect.y + inset)
+                ),
+                "{label}: {found:?} rect={rect:?}"
+            );
+            rig.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tracking_app_gets_coordinates_and_borders_by_the_sessions_style() {
+        use BorderStyle::{TmuxStyle as T, ZellijStyle as Z};
+        for (config_style, session_style) in [(Z, T), (T, Z)] {
+            let label = format!("config={config_style:?} session={session_style:?}");
+            let dir = tempfile::tempdir().expect("dir");
+            let mut rig = Rig::new(100, 30, None, dir.path()).await;
+            let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+            let zellij_session = session_style == Z;
+            styles(&mut rig, config_style, session_style).await;
+            track_mouse(&rig, left).await;
+            let (_, _, _, rects) = composite_of(&rig).await;
+            let rect = rects.iter().find(|(id, _)| *id == left).unwrap().1;
+            rig.drain();
+
+            // The top-left cell of the rect: the frame's corner in zellij style,
+            // the first content cell in tmux style.
+            right(&rig, rect.x, rect.y, false, false).await;
+            right(&rig, rect.x, rect.y, true, false).await;
+
+            let found = menus(&rig.drain());
+            if zellij_session {
+                assert_eq!(found.len(), 1, "{label}: the frame opens the menu");
+                assert!(
+                    !output_has(&rig, left, &["<2;"], 1000).await,
+                    "{label}: nothing reached the app"
+                );
+            } else {
+                assert!(
+                    found.is_empty(),
+                    "{label}: content goes to the app {found:?}"
+                );
+                assert!(
+                    output_has(&rig, left, &["<2;1;1M", "<2;1;1m"], 5000).await,
+                    "{label}: the first content cell reports as (1, 1)"
+                );
+            }
+            rig.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tmux_stacks_tab_bar_is_not_content() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, middle, _right) = three_panes(&rig, dir.path()).await;
+        styles(&mut rig, BorderStyle::ZellijStyle, BorderStyle::TmuxStyle).await;
+        rig.command(RemuxCommand::PaneStackIntoLeft).await;
+        let (_, regions, _, rects) = composite_of(&rig).await;
+        assert!(
+            regions.stack_regions.iter().any(|r| r.pane_id == left),
+            "the middle pane joined the left one's stack: {:?}",
+            regions.stack_regions
+        );
+        let focused = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
+        assert_eq!(focused, middle, "the stacked pane keeps the focus");
+        let rect = rects.iter().find(|(id, _)| *id == middle).unwrap().1;
+        rig.drain();
+
+        rig.command(RemuxCommand::PaneMenu).await;
+
+        let found = menus(&rig.drain());
+        assert!(
+            matches!(
+                found.as_slice(),
+                [(x, y, crate::protocol::ContextTarget::Pane { pane_id, .. })]
+                    if *pane_id == middle && (*x, *y) == (rect.x, rect.y + 1)
+            ),
+            "{found:?} rect={rect:?}"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pane_menu_anchors_in_the_float_box_when_the_pane_floats() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (_left, middle, _right) = three_panes(&rig, dir.path()).await;
+        rig.command(RemuxCommand::PaneToggleZoomFloat).await;
+        let (rect, _) = float_box();
+        rig.drain();
+
+        rig.command(RemuxCommand::PaneMenu).await;
+
+        let found = menus(&rig.drain());
+        assert!(
+            matches!(
+                found.as_slice(),
+                [(x, y, crate::protocol::ContextTarget::Pane { pane_id, zoomed: true, .. })]
+                    if *pane_id == middle && (*x, *y) == (rect.x + 1, rect.y + 1)
+            ),
+            "{found:?} box={rect:?}"
+        );
+        assert_eq!(float_of(&rig).await, Some(middle));
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pane_menu_is_sent_in_every_mode_but_visual_and_search() {
+        for (mode, sent) in [
+            ("NORMAL", true),
+            ("COMMAND", true),
+            ("PALETTE", true),
+            (COPY_MODE, false),
+            (SEARCH_MODE, false),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let mut rig = Rig::new(100, 30, None, dir.path()).await;
+            let (_left, middle, _right) = three_panes(&rig, dir.path()).await;
+            let at = content_top_left(&rig, middle).await;
+            rig.clients.lock().await.get_mut(&CLIENT).unwrap().mode = mode.to_string();
+            rig.drain();
+
+            rig.command(RemuxCommand::PaneMenu).await;
+
+            let found = menus(&rig.drain());
+            if sent {
+                assert!(
+                    matches!(
+                        found.as_slice(),
+                        [(x, y, crate::protocol::ContextTarget::Pane { pane_id, .. })]
+                            if *pane_id == middle && (*x, *y) == at
+                    ),
+                    "{mode}: {found:?}"
+                );
+            } else {
+                assert!(found.is_empty(), "{mode}: {found:?}");
+            }
+            rig.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pane_menu_under_a_visible_popup_sends_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
+        let (_left, middle, _right) = three_panes_popup_up(&rig, dir.path()).await;
+        rig.drain();
+
+        rig.command(RemuxCommand::PaneMenu).await;
+
+        assert!(menus(&rig.drain()).is_empty());
+        assert_eq!(focus_and_popup(&rig).await, (middle, true));
         rig.finish().await;
     }
 

@@ -48,6 +48,63 @@ pub struct Config {
     /// tab's zoom and sizes the zoomed pane's PTY.
     #[serde(default)]
     pub zoom: ZoomConfig,
+    /// Mouse settings that belong to the user's terminal and keyboard. Read by
+    /// the CLIENT, which may view several servers.
+    #[serde(default)]
+    pub mouse: MouseConfig,
+}
+
+/// Keep a TOML value of any type as text, so that the reader can warn about
+/// it and fall back to a default. A type error here would fail the whole
+/// config and drop every other table with it.
+pub(crate) fn any_as_text<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Some(match toml::Value::deserialize(de)? {
+        toml::Value::String(text) => text,
+        other => other.to_string(),
+    }))
+}
+
+/// The `[mouse]` section.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct MouseConfig {
+    /// The modifier that turns a right press into one for remux, by name. See
+    /// [`MouseConfig::menu_modifier`].
+    #[serde(deserialize_with = "any_as_text")]
+    pub menu_modifier: Option<String>,
+}
+
+/// The modifier held with a right press to open the pane menu over an
+/// application that tracks the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuModifier {
+    Alt,
+    Ctrl,
+    None,
+}
+
+impl MouseConfig {
+    /// `menu_modifier` by name, case-insensitively. An unknown name logs a
+    /// warning and falls back to Alt. Shift is not offered because terminals
+    /// keep Shift+click for their own selection and never report it.
+    pub fn menu_modifier(&self) -> MenuModifier {
+        let Some(name) = self.menu_modifier.as_deref() else {
+            return MenuModifier::Alt;
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "alt" => MenuModifier::Alt,
+            "ctrl" => MenuModifier::Ctrl,
+            "none" => MenuModifier::None,
+            _ => {
+                log::warn!(
+                    "config: [mouse] menu_modifier = {name:?} is not one of \"alt\", \"ctrl\" or \"none\"; using \"alt\""
+                );
+                MenuModifier::Alt
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -614,6 +671,7 @@ impl Default for Config {
             messaging: messaging::MessagingConfig::default(),
             notifications: notifications::NotificationsConfig::default(),
             zoom: ZoomConfig::default(),
+            mouse: MouseConfig::default(),
         }
     }
 }
@@ -1193,6 +1251,39 @@ mod tests {
             assert_eq!(config.zoom.float_pct(), (want, want), "{given}");
         }
         assert!(toml::from_str::<Config>("[zoom]\nwidth = \"wide\"\n").is_err());
+    }
+
+    #[test]
+    fn menu_modifier_reads_each_name_and_falls_back_to_alt() {
+        for (value, want) in [
+            (Some("\"alt\""), MenuModifier::Alt),
+            (Some("\"ctrl\""), MenuModifier::Ctrl),
+            (Some("\"none\""), MenuModifier::None),
+            (Some("\"ALT\""), MenuModifier::Alt),
+            (Some("\"Ctrl\""), MenuModifier::Ctrl),
+            (None, MenuModifier::Alt),
+            (Some("\"shift\""), MenuModifier::Alt),
+            (Some("\"x\""), MenuModifier::Alt),
+            (Some("3"), MenuModifier::Alt),
+            (Some("true"), MenuModifier::Alt),
+        ] {
+            let mouse = value.map_or(String::new(), |v| format!("[mouse]\nmenu_modifier = {v}\n"));
+            let text = format!(
+                "[appearance]\nborder_style = \"tmux_style\"\n\n{mouse}\n[[sidebar]]\nedge = \"left\"\nsize = 30\n\n[[sidebar.panel]]\nplugin = \"placeholder\"\n"
+            );
+            let config = Config::parse(&text).unwrap_or_else(|e| panic!("{value:?}: {e}"));
+            assert_eq!(config.mouse.menu_modifier(), want, "{value:?}");
+            assert_eq!(
+                config.sidebar.len(),
+                1,
+                "{value:?}: the sidebar still loads"
+            );
+            assert_eq!(
+                config.appearance.border_style,
+                BorderStyle::TmuxStyle,
+                "{value:?}: the other tables still load"
+            );
+        }
     }
 
     #[test]
