@@ -268,14 +268,12 @@ pub enum ConnDescriptor {
 /// new tab" for a lone pane, which the server refuses when it is the session's
 /// only pane and otherwise only renumbers the tabs. Nothing is misdirected.
 ///
-/// 31 is view-menu's, built beside this one.
-///
-/// 31 -> 32: dragging the border between two View cells. Adds
+/// 30 -> 31: dragging the border between two View cells. Adds
 /// [`ClientMessage::ViewSetSplitRatio`], which sets one split of a View's tree
 /// by path: the relative `ViewResizeCell` cannot address a split that is no
 /// cell's nearest ancestor, and its whole-percent steps cannot follow the
 /// pointer. An older server cannot decode it and drops the connection.
-pub const PROTOCOL_VERSION: u32 = 32;
+pub const PROTOCOL_VERSION: u32 = 31;
 
 /// `text` as a paste to a pane whose bracketed-paste (2004) flag is `wrap`.
 ///
@@ -5056,7 +5054,7 @@ mod tests {
     /// `ViewCellsVerified`, and a peer on 27 has no mirror pin, so it would
     /// deliver mirrored `Input` to one pane, and a peer on 28 drops a
     /// `SessionSwitchPane`'s `hide_popup`, and a peer on 29 cannot decode
-    /// `PaneMenu` and drops a `RightClick`'s `force_menu`, and a peer on 31 or
+    /// `PaneMenu` and drops a `RightClick`'s `force_menu`, and a peer on 30 or
     /// below cannot decode `ViewSetSplitRatio`. The handshake has to refuse
     /// each pairing.
     /// A split ratio is checked against the cells on each side of the split,
@@ -5083,8 +5081,8 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_32_for_view_split_ratios() {
-        assert_eq!(PROTOCOL_VERSION, 32);
+    fn protocol_version_is_31_for_view_split_ratios() {
+        assert_eq!(PROTOCOL_VERSION, 31);
     }
 
     #[test]
