@@ -1448,6 +1448,36 @@ pub fn draw_tmux_tab_bar(
     }
 }
 
+/// The split whose drawn border holds `(x, y)`, for a press that starts a
+/// divider drag. `content` is [`HitRegions::content`].
+///
+/// A tmux divider is drawn over `first`'s last column or row, which is also
+/// that pane's content, so the band there is one cell of `first` and no cell
+/// of `second`. A zellij split is bordered by the two frame lines that face
+/// each other. A pane too small for a frame has no frame line, and the
+/// content check keeps its edge cells out of the band.
+pub fn divider_at<'a>(
+    splits: &'a [layout::SplitGeom],
+    style: &BorderStyle,
+    content: &[(PaneId, Rect)],
+    x: u16,
+    y: u16,
+) -> Option<&'a layout::SplitGeom> {
+    match style {
+        BorderStyle::TmuxStyle => layout::split_at(splits, (1, 0), x, y),
+        BorderStyle::ZellijStyle => {
+            let in_content = content
+                .iter()
+                .any(|(_, r)| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height);
+            if in_content {
+                None
+            } else {
+                layout::split_at(splits, (1, 1), x, y)
+            }
+        }
+    }
+}
+
 /// Draw simple divider lines between adjacent panes (tmux style).
 ///
 /// Public so the client-side View compositor separates its (borderless) tmux
@@ -4375,5 +4405,113 @@ mod tests {
         );
         assert_eq!(buf[0][0].c, BOX_TOP_LEFT);
         assert_eq!(buf[0][7].c, BOX_TOP_RIGHT);
+    }
+}
+
+#[cfg(test)]
+mod divider_band_tests {
+    use super::*;
+    use crate::server::layout::Direction;
+    use crate::server::session::TabActivity;
+
+    fn split(direction: Direction, first: LayoutNode, second: LayoutNode) -> LayoutNode {
+        LayoutNode::Split {
+            direction,
+            ratio: 0.5,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    fn filled(rect: Rect) -> Screen {
+        let mut screen = Screen::new(rect.width, rect.height, 0);
+        for row in screen.grid.iter_mut() {
+            for cell in row.iter_mut() {
+                cell.c = 'x';
+            }
+        }
+        screen
+    }
+
+    #[test]
+    fn every_band_cell_is_a_border_the_compositor_drew() {
+        let mut stacked_first = LayoutNode::new_stack(1);
+        assert!(stacked_first.add_to_stack(1, 4));
+        let trees = [
+            split(Direction::Vertical, stacked_first, LayoutNode::new_stack(2)),
+            split(
+                Direction::Vertical,
+                LayoutNode::new_stack(1),
+                LayoutNode::new_stack(2),
+            ),
+            split(
+                Direction::Vertical,
+                LayoutNode::new_stack(1),
+                split(
+                    Direction::Horizontal,
+                    LayoutNode::new_stack(2),
+                    LayoutNode::new_stack(3),
+                ),
+            ),
+        ];
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 29,
+        };
+        let status = StatusInfo {
+            mode: "NORMAL".to_string(),
+            session_name: "main".to_string(),
+            tabs: vec![("Tab 1".to_string(), true, TabActivity::None)],
+            layout_mode: "custom".to_string(),
+            search_info: None,
+        };
+        for style in [BorderStyle::TmuxStyle, BorderStyle::ZellijStyle] {
+            for tree in &trees {
+                let rects = layout::compute_layout(tree, area, 0);
+                let content: Vec<(PaneId, Rect)> = rects
+                    .iter()
+                    .map(|&(id, r)| (id, pane_content_rect(&style, r, is_multi_stack(tree, id))))
+                    .collect();
+                let screens: Vec<(PaneId, Screen)> =
+                    content.iter().map(|&(id, r)| (id, filled(r))).collect();
+                let by_id: HashMap<PaneId, &Screen> =
+                    screens.iter().map(|(id, s)| (*id, s)).collect();
+                let (cells, _) = composite(
+                    tree,
+                    &by_id,
+                    area,
+                    &style,
+                    &status,
+                    100,
+                    30,
+                    0,
+                    1,
+                    None,
+                    &HashMap::new(),
+                    &CompositorTheme::default(),
+                );
+                let splits = layout::compute_splits(tree, area, 0);
+                let mut band_cells = vec![0usize; splits.len()];
+                for y in 0..area.height {
+                    for x in 0..area.width {
+                        let Some(hit) = divider_at(&splits, &style, &content, x, y) else {
+                            continue;
+                        };
+                        let c = cells[y as usize][x as usize].c;
+                        assert!(
+                            c != 'x' && c != ' ',
+                            "{style:?} ({x},{y}) is in a band but shows {c:?}"
+                        );
+                        let i = splits.iter().position(|s| s.path == hit.path).unwrap();
+                        band_cells[i] += 1;
+                    }
+                }
+                for (split, n) in splits.iter().zip(&band_cells) {
+                    assert!(*n > 0, "{style:?} split {:?} has no band", split.path);
+                }
+            }
+        }
     }
 }

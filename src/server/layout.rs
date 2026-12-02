@@ -1143,8 +1143,150 @@ pub fn compute_layout(node: &LayoutNode, area: Rect, gap_size: u16) -> Vec<(Pane
         gap_size
     );
     let mut result = Vec::new();
-    compute_layout_inner(node, area, gap_size, &mut result);
+    compute_layout_inner(node, area, gap_size, &mut Vec::new(), &mut result, None);
     result
+}
+
+/// The route from the root to a `Split`: `false` takes `first`, `true` takes
+/// `second`.
+pub type SplitPath = Vec<bool>;
+
+/// A `Split` as [`compute_layout`] laid it out: its own area and the areas its
+/// two children were given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitGeom {
+    pub path: SplitPath,
+    pub direction: Direction,
+    pub area: Rect,
+    pub first: Rect,
+    pub second: Rect,
+}
+
+/// Every `Split` of `node`, in pre-order, from the same walk as
+/// [`compute_layout`].
+pub fn compute_splits(node: &LayoutNode, area: Rect, gap_size: u16) -> Vec<SplitGeom> {
+    let mut splits = Vec::new();
+    compute_layout_inner(
+        node,
+        area,
+        gap_size,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        Some(&mut splits),
+    );
+    splits
+}
+
+impl SplitGeom {
+    /// `(position along the axis, position across it, area start along the
+    /// axis, area extent along the axis)` for a point.
+    fn axis(&self, x: u16, y: u16) -> (u16, u16, u16, u16) {
+        match self.direction {
+            Direction::Vertical => (x, y, self.area.x, self.area.width),
+            Direction::Horizontal => (y, x, self.area.y, self.area.height),
+        }
+    }
+
+    /// The first cell of `second` along the axis, and the cell after `first`.
+    fn boundary(&self) -> (u16, u16) {
+        match self.direction {
+            Direction::Vertical => (self.first.x + self.first.width, self.second.x),
+            Direction::Horizontal => (self.first.y + self.first.height, self.second.y),
+        }
+    }
+
+    fn contains_across(&self, across: u16) -> bool {
+        let (start, len) = match self.direction {
+            Direction::Vertical => (self.area.y, self.area.height),
+            Direction::Horizontal => (self.area.x, self.area.width),
+        };
+        across >= start && across < start + len
+    }
+}
+
+/// The split whose band holds `(x, y)`. A band runs across the split's whole
+/// cross extent, from the last `inset.0` cells of `first` through any gap to
+/// the first `inset.1` cells of `second`. The first match in pre-order wins,
+/// so at a junction the outer split does.
+pub fn split_at(splits: &[SplitGeom], inset: (u16, u16), x: u16, y: u16) -> Option<&SplitGeom> {
+    splits.iter().find(|split| {
+        let (along, across, _, _) = split.axis(x, y);
+        let (end_first, start_second) = split.boundary();
+        let lo = end_first.saturating_sub(inset.0);
+        let hi = start_second.saturating_add(inset.1);
+        split.contains_across(across) && along >= lo && along < hi && lo < hi
+    })
+}
+
+/// Where along the axis `(x, y)` sits relative to the split's boundary: the
+/// cell `first` would end before.
+pub fn grab_offset(split: &SplitGeom, x: u16, y: u16) -> i32 {
+    let (along, _, _, _) = split.axis(x, y);
+    i32::from(along) - i32::from(split.boundary().0)
+}
+
+/// The ratio that puts the split's boundary `grab` cells before `(x, y)`,
+/// clamped as a keyboard resize is.
+pub fn ratio_for(split: &SplitGeom, gap_size: u16, grab: i32, x: u16, y: u16) -> f32 {
+    let (along, _, start, extent) = split.axis(x, y);
+    let usable = extent.saturating_sub(gap_size);
+    if usable == 0 {
+        return 0.5;
+    }
+    let first = (i32::from(along) - grab - i32::from(start)).max(0) as f32;
+    (first / f32::from(usable)).clamp(MIN_RATIO, MAX_RATIO)
+}
+
+/// Set the ratio of the `Split` at `path`, clamped. `false` when the path does
+/// not end on a `Split`.
+pub fn set_split_ratio(node: &mut LayoutNode, path: &[bool], ratio: f32) -> bool {
+    let mut node = node;
+    for &second_side in path {
+        match node {
+            LayoutNode::Split { first, second, .. } => {
+                node = if second_side { second } else { first };
+            }
+            LayoutNode::Stack { .. } => return false,
+        }
+    }
+    match node {
+        LayoutNode::Split { ratio: r, .. } => {
+            *r = ratio.clamp(MIN_RATIO, MAX_RATIO);
+            true
+        }
+        LayoutNode::Stack { .. } => false,
+    }
+}
+
+/// The node at `path`, if every step but the last lands on a `Split`.
+pub fn node_at<'a>(node: &'a LayoutNode, path: &[bool]) -> Option<&'a LayoutNode> {
+    let mut node = node;
+    for &second_side in path {
+        match node {
+            LayoutNode::Split { first, second, .. } => {
+                node = if second_side { second } else { first };
+            }
+            LayoutNode::Stack { .. } => return None,
+        }
+    }
+    Some(node)
+}
+
+/// The ratio of the `Split` at `path`, if the path ends on one.
+pub fn split_ratio(node: &LayoutNode, path: &[bool]) -> Option<f32> {
+    match node_at(node, path)? {
+        LayoutNode::Split { ratio, .. } => Some(*ratio),
+        LayoutNode::Stack { .. } => None,
+    }
+}
+
+/// The size along the split's axis that `ratio` gives its first child.
+pub fn split_first_size(split: &SplitGeom, ratio: f32, gap_size: u16) -> u16 {
+    let (first, _) = split_rect(split.area, &split.direction, ratio, gap_size);
+    match split.direction {
+        Direction::Vertical => first.width,
+        Direction::Horizontal => first.height,
+    }
 }
 
 /// The rect of EVERY pane in the layout: each pane of a stack gets its stack's
@@ -1190,7 +1332,9 @@ fn compute_layout_inner(
     node: &LayoutNode,
     area: Rect,
     gap_size: u16,
+    path: &mut SplitPath,
     out: &mut Vec<(PaneId, Rect)>,
+    mut splits: Option<&mut Vec<SplitGeom>>,
 ) {
     match node {
         LayoutNode::Stack { panes, active, .. } => {
@@ -1205,8 +1349,28 @@ fn compute_layout_inner(
             second,
         } => {
             let (first_area, second_area) = split_rect(area, direction, *ratio, gap_size);
-            compute_layout_inner(first, first_area, gap_size, out);
-            compute_layout_inner(second, second_area, gap_size, out);
+            if let Some(splits) = splits.as_deref_mut() {
+                splits.push(SplitGeom {
+                    path: path.clone(),
+                    direction: direction.clone(),
+                    area,
+                    first: first_area,
+                    second: second_area,
+                });
+            }
+            path.push(false);
+            compute_layout_inner(
+                first,
+                first_area,
+                gap_size,
+                path,
+                out,
+                splits.as_deref_mut(),
+            );
+            path.pop();
+            path.push(true);
+            compute_layout_inner(second, second_area, gap_size, path, out, splits);
+            path.pop();
         }
     }
 }
@@ -4510,5 +4674,209 @@ mod order_swap_tests {
         let order = [1, 2];
         let shown = mode.build_tree(&order, 1);
         assert!(swap_in_build_order(&mode, &order, 1, &shown, AREA, 1, 2).is_none());
+    }
+}
+
+#[cfg(test)]
+mod split_geometry_tests {
+    use super::*;
+
+    fn area(width: u16, height: u16) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    fn split(
+        direction: Direction,
+        ratio: f32,
+        first: LayoutNode,
+        second: LayoutNode,
+    ) -> LayoutNode {
+        LayoutNode::Split {
+            direction,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    fn two_side_by_side() -> LayoutNode {
+        split(
+            Direction::Vertical,
+            0.5,
+            LayoutNode::new_stack(1),
+            LayoutNode::new_stack(2),
+        )
+    }
+
+    /// a | (b over c)
+    fn nested() -> LayoutNode {
+        split(
+            Direction::Vertical,
+            0.5,
+            LayoutNode::new_stack(1),
+            split(
+                Direction::Horizontal,
+                0.5,
+                LayoutNode::new_stack(2),
+                LayoutNode::new_stack(3),
+            ),
+        )
+    }
+
+    fn rect_of(rects: &[(PaneId, Rect)], id: PaneId) -> Rect {
+        rects.iter().find(|(p, _)| *p == id).unwrap().1
+    }
+
+    #[test]
+    fn split_rects_are_the_areas_the_children_were_given() {
+        let mut stacked = nested();
+        assert!(stacked.add_to_stack(3, 4));
+        for gap in [0, 1] {
+            for tree in [two_side_by_side(), nested(), stacked.clone()] {
+                let rects = compute_layout(&tree, area(100, 29), gap);
+                let splits = compute_splits(&tree, area(100, 29), gap);
+                let root = &splits[0];
+                assert!(root.path.is_empty());
+                assert_eq!(root.area, area(100, 29));
+                assert_eq!(root.first, rect_of(&rects, 1));
+                if splits.len() == 1 {
+                    assert_eq!(root.second, rect_of(&rects, 2));
+                    continue;
+                }
+                let inner = &splits[1];
+                assert_eq!(inner.path, vec![true]);
+                assert_eq!(inner.area, root.second);
+                assert_eq!(inner.first, rect_of(&rects, 2));
+                let c = rects.iter().find(|(p, _)| *p == 3 || *p == 4).unwrap().1;
+                assert_eq!(inner.second, c);
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_stack_has_no_split() {
+        assert!(compute_splits(&LayoutNode::new_stack(1), area(100, 29), 0).is_empty());
+    }
+
+    #[test]
+    fn the_band_is_the_inset_cells_either_side_of_the_boundary() {
+        let tree = two_side_by_side();
+        let splits = compute_splits(&tree, area(100, 29), 0);
+        let boundary = splits[0].second.x;
+        assert_eq!(boundary, 50);
+        let tmux = (1, 0);
+        assert!(split_at(&splits, tmux, boundary - 1, 5).is_some());
+        assert!(split_at(&splits, tmux, boundary - 2, 5).is_none());
+        assert!(split_at(&splits, tmux, boundary, 5).is_none());
+        let zellij = (1, 1);
+        assert!(split_at(&splits, zellij, boundary - 1, 5).is_some());
+        assert!(split_at(&splits, zellij, boundary, 5).is_some());
+        assert!(split_at(&splits, zellij, boundary - 2, 5).is_none());
+        assert!(split_at(&splits, zellij, boundary + 1, 5).is_none());
+        assert!(split_at(&splits, zellij, boundary, 29).is_none());
+
+        let gapped = compute_splits(&tree, area(100, 29), 1);
+        let end_first = gapped[0].first.x + gapped[0].first.width;
+        assert_eq!(gapped[0].second.x, end_first + 1);
+        for x in end_first - 1..=end_first + 1 {
+            assert!(split_at(&gapped, zellij, x, 5).is_some(), "x={x}");
+        }
+        assert!(split_at(&gapped, zellij, end_first + 2, 5).is_none());
+    }
+
+    #[test]
+    fn the_outer_split_wins_at_a_junction() {
+        let tree = nested();
+        let splits = compute_splits(&tree, area(100, 29), 0);
+        let inner_row = splits[1].second.y;
+        let outer_col = splits[0].second.x;
+        let hit = split_at(&splits, (1, 1), outer_col, inner_row).unwrap();
+        assert!(hit.path.is_empty());
+        let hit = split_at(&splits, (1, 1), outer_col + 5, inner_row).unwrap();
+        assert_eq!(hit.path, vec![true]);
+        assert!(split_at(&splits, (1, 1), outer_col - 5, inner_row).is_none());
+    }
+
+    #[test]
+    fn the_grab_offset_is_measured_from_the_boundary() {
+        let splits = compute_splits(&two_side_by_side(), area(100, 29), 0);
+        assert_eq!(grab_offset(&splits[0], 49, 3), -1);
+        assert_eq!(grab_offset(&splits[0], 50, 3), 0);
+        let gapped = compute_splits(&two_side_by_side(), area(100, 29), 1);
+        let second = gapped[0].second.x;
+        assert_eq!(grab_offset(&gapped[0], second, 3), 1);
+    }
+
+    #[test]
+    fn the_ratio_puts_the_grabbed_cell_under_the_pointer() {
+        for gap in [0u16, 1] {
+            for extent in 10u16..=200 {
+                let usable = extent - gap;
+                for direction in [Direction::Vertical, Direction::Horizontal] {
+                    let whole = match direction {
+                        Direction::Vertical => area(extent, 7),
+                        Direction::Horizontal => area(7, extent),
+                    };
+                    let geom = SplitGeom {
+                        path: Vec::new(),
+                        direction: direction.clone(),
+                        area: whole,
+                        first: whole,
+                        second: whole,
+                    };
+                    for first_size in 0..=usable {
+                        let wanted = f32::from(first_size) / f32::from(usable);
+                        if !(MIN_RATIO..=MAX_RATIO).contains(&wanted)
+                            || first_size < MIN_PANE_SIZE
+                            || first_size > usable - MIN_PANE_SIZE
+                        {
+                            continue;
+                        }
+                        for grab in [-1i32, 0, 1] {
+                            let p = (i32::from(first_size) + grab) as u16;
+                            let (x, y) = match direction {
+                                Direction::Vertical => (p, 3),
+                                Direction::Horizontal => (3, p),
+                            };
+                            let ratio = ratio_for(&geom, gap, grab, x, y);
+                            let (first, _) = split_rect(whole, &direction, ratio, gap);
+                            let got = match direction {
+                                Direction::Vertical => first.width,
+                                Direction::Horizontal => first.height,
+                            };
+                            assert_eq!(
+                                got, first_size,
+                                "extent={extent} gap={gap} grab={grab} ratio={ratio}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_ratio_clamps_as_a_keyboard_resize_does() {
+        let splits = compute_splits(&two_side_by_side(), area(100, 29), 0);
+        assert_eq!(ratio_for(&splits[0], 0, -1, 0, 3), MIN_RATIO);
+        assert_eq!(ratio_for(&splits[0], 0, -1, 99, 3), MAX_RATIO);
+    }
+
+    #[test]
+    fn setting_a_ratio_changes_only_the_addressed_split() {
+        let mut tree = nested();
+        assert!(set_split_ratio(&mut tree, &[true], 0.3));
+        assert_eq!(split_ratio(&tree, &[true]), Some(0.3));
+        assert_eq!(split_ratio(&tree, &[]), Some(0.5));
+        assert!(set_split_ratio(&mut tree, &[], 2.0));
+        assert_eq!(split_ratio(&tree, &[]), Some(MAX_RATIO));
+        assert!(!set_split_ratio(&mut tree, &[false], 0.3));
+        assert!(!set_split_ratio(&mut tree, &[true, true, false], 0.3));
+        assert_eq!(split_ratio(&tree, &[false]), None);
     }
 }

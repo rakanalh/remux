@@ -66,7 +66,7 @@ Every pane stacked top to bottom, each the full width and an equal share of the 
 The moment you arrange panes by hand, the tab switches to Custom and Remux stops rearranging it. Any of these does it:
 
 - splitting a pane (`Ctrl-a p v`, `Ctrl-a p s`)
-- resizing (`Ctrl-a p R` then `h`/`j`/`k`/`l`)
+- resizing (`Ctrl-a p R` then `h`/`j`/`k`/`l`, or dragging the border between two panes)
 - moving a pane (`Alt-H`/`J`/`K`/`L`)
 - stacking or unstacking a pane
 
@@ -75,6 +75,8 @@ The moment you arrange panes by hand, the tab switches to Custom and Remux stops
 ![Custom layout](../../assets/screenshots/layout-custom.png)
 
 `Ctrl-a p R` is a sticky group: after the first resize the which-key menu stays open, so you can keep pressing `h`/`j`/`k`/`l` to resize by 5 cells at a time. Press `Esc` when you're done.
+
+You can also drag the border between two panes with the left mouse button. The border follows the pointer, and the two panes on either side of it are resized. In the tmux style the border is the divider line; in the zellij style it is either of the two frame lines that face each other. Where two borders meet, the longer, outer one is dragged. A click on a border does nothing: it does not focus a pane or switch the tab to Custom. The drag belongs to Remux even over an application that tracks the mouse, because the application cannot see the border. No drag starts while the tab is zoomed, in Monocle, under the popup terminal or a float zoom, or in Visual mode, where a drag selects text.
 
 ## Choose the default and the cycle
 
