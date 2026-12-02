@@ -2204,6 +2204,32 @@ mod tests {
     }
 
     #[test]
+    fn with_another_cell_floated_each_zoom_row_zooms_in_the_mode_it_names() {
+        use crate::client::context_menu::{view_cell_items, MenuAction, ViewCellOp};
+        let mut v = view_n(2, gridv(), 0);
+        v.zoom = Some(ZoomMode::Float);
+        v.zoom_mode = ZoomMode::Float;
+        let f = cell_menu_facts(&v, 1, |_| true).expect("facts");
+        assert!(!f.zoomed);
+        let items = view_cell_items(&f, &|_| None);
+        for item in items.iter().take(2) {
+            let MenuAction::ViewCell {
+                op: ViewCellOp::Zoom(mode),
+                ..
+            } = item.action
+            else {
+                panic!("not a zoom row: {item:?}");
+            };
+            let named = match item.label.as_str() {
+                "Float zoom" => ZoomMode::Float,
+                "Fullscreen zoom" => ZoomMode::Fullscreen,
+                other => panic!("unexpected row {other}"),
+            };
+            assert_eq!(mode, Some(named), "{}", item.label);
+        }
+    }
+
+    #[test]
     fn a_key_menu_anchors_at_the_cells_interior_in_either_style() {
         let v = view_n(2, gridv(), 1);
         let rect = cell_rects(&v, area(80, 24))[1].unwrap();

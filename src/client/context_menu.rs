@@ -714,18 +714,23 @@ pub fn view_cell_items(f: &ViewCellFacts, hint: &dyn Fn(&str) -> Option<String>)
     let zoom = |label: &str, action: &str, mode: Option<ZoomMode>| {
         row(label, action, ViewCellOp::Zoom(mode))
     };
-    let fullscreen = |action: &str, mode| zoom("Fullscreen zoom", action, mode).enabled(!f.monocle);
+    // A zoom row names its mode, never `None`: `f.zoom_mode` is the CURRENT
+    // mode while another cell is zoomed, and the server would resolve `None`
+    // to the configured one, so the label and the zoom could disagree.
+    let fullscreen = |action: &str| {
+        zoom("Fullscreen zoom", action, Some(ZoomMode::Fullscreen)).enabled(!f.monocle)
+    };
+    let float = |action: &str| zoom("Float zoom", action, Some(ZoomMode::Float));
     let mut items = if f.zoomed {
         vec![zoom("Unzoom", "PaneToggleZoom", None)]
     } else {
         match f.zoom_mode {
-            ZoomMode::Fullscreen => vec![
-                fullscreen("PaneToggleZoom", None),
-                zoom("Float zoom", "PaneToggleZoomFloat", Some(ZoomMode::Float)),
-            ],
+            ZoomMode::Fullscreen => {
+                vec![fullscreen("PaneToggleZoom"), float("PaneToggleZoomFloat")]
+            }
             ZoomMode::Float => vec![
-                zoom("Float zoom", "PaneToggleZoom", None),
-                fullscreen("PaneToggleZoomFullscreen", Some(ZoomMode::Fullscreen)),
+                float("PaneToggleZoom"),
+                fullscreen("PaneToggleZoomFullscreen"),
             ],
         }
     };
@@ -1238,7 +1243,7 @@ mod tests {
         assert_eq!(
             items.iter().map(op).collect::<Vec<_>>(),
             vec![
-                ViewCellOp::Zoom(None),
+                ViewCellOp::Zoom(Some(ZoomMode::Fullscreen)),
                 ViewCellOp::Zoom(Some(ZoomMode::Float)),
                 ViewCellOp::GotoTab,
                 ViewCellOp::Remove,
@@ -1256,7 +1261,7 @@ mod tests {
     fn a_view_cell_menu_puts_the_configured_zoom_first_and_unzooms_a_zoomed_cell() {
         let float = view_cell_items(&cell_facts(false, ZoomMode::Float, false), &no_hints);
         assert_eq!(labels(&float)[..2], ["Float zoom", "Fullscreen zoom"]);
-        assert_eq!(op(&float[0]), ViewCellOp::Zoom(None));
+        assert_eq!(op(&float[0]), ViewCellOp::Zoom(Some(ZoomMode::Float)));
         assert_eq!(op(&float[1]), ViewCellOp::Zoom(Some(ZoomMode::Fullscreen)));
         for mode in [ZoomMode::Float, ZoomMode::Fullscreen] {
             let zoomed = view_cell_items(&cell_facts(true, mode, false), &no_hints);

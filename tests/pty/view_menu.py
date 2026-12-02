@@ -542,6 +542,18 @@ def case_float_kept():
     v = r.view()
     check(v["zoomed"] and v["zoom_mode"] == "float" and r.focused_name() == "raw",
           f"float_kept: the raw cell is still floated (zoomed={v['zoomed']}, focused={r.focused_name()})")
+    # The rows of the shell cell are ordered by the float on screen, while the
+    # config says fullscreen: the first row must zoom in the mode it names.
+    r.right(at)
+    check(wait_menu(r.t), "float_kept: the menu opens on the shell cell again")
+    first = menu_rows(r.t)[0][0] if menu_rows(r.t) else None
+    check(first in ("Float zoom", "Fullscreen zoom"), f"float_kept: the first row is a zoom row ({first})")
+    r.t.send(b"\r", 1.2)
+    v = r.view()
+    want = {"Float zoom": "float", "Fullscreen zoom": "fullscreen"}.get(first)
+    check(v["zoomed"] and v["zoom_mode"] == want and r.focused_name() == "shell",
+          f"float_kept: picking {first!r} zooms the shell cell in that mode "
+          f"(zoomed={v['zoomed']}, mode={v['zoom_mode']}, focused={r.focused_name()})")
     r.finish()
 
 
