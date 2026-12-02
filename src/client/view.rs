@@ -572,7 +572,7 @@ fn view_tree(view: &ClientView) -> std::borrow::Cow<'_, LayoutNode> {
 
 /// Every split a border drag can move: none under a zoom, in an automatic
 /// Monocle, or with fewer than two cells.
-pub fn view_splits(view: &ClientView, area: Rect) -> Vec<SplitGeom> {
+fn view_splits(view: &ClientView, area: Rect) -> Vec<SplitGeom> {
     let monocle = view.custom_tree.is_none() && matches!(view.layout, LayoutMode::Monocle(_));
     if view.zoom.is_some() || monocle || view.cells.len() < 2 {
         return Vec::new();

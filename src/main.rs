@@ -2207,8 +2207,15 @@ impl ResizeDrag {
     }
 }
 
-/// Send a View drag's last ratio to the local server, if it asked for one.
-async fn send_view_ratio(mgr: &mut ConnectionManager, drag: &mut ResizeDrag) -> Result<()> {
+/// The split a View drag holds, if the View on screen still has it at the
+/// same path, with the same direction and the same cells on each side as at
+/// the press. `content` is the rect the View is drawn in.
+fn view_drag_split(
+    content: crate::server::layout::Rect,
+    views: &[crate::client::view::ClientView],
+    active_view: Option<usize>,
+    drag: &ResizeDrag,
+) -> Option<crate::server::layout::SplitGeom> {
     let (
         ResizeTarget::ViewSplit {
             view,
@@ -2216,49 +2223,10 @@ async fn send_view_ratio(mgr: &mut ConnectionManager, drag: &mut ResizeDrag) -> 
             direction,
             ..
         },
-        PressState::View {
-            ratio: Some(ratio), ..
-        },
+        PressState::View { sides, .. },
     ) = (&drag.gesture.target, &drag.press)
     else {
-        return Ok(());
-    };
-    mgr.send(
-        &ConnId::Local,
-        ClientMessage::ViewSetSplitRatio {
-            id: *view,
-            path: path.clone(),
-            direction: direction.clone(),
-            ratio: *ratio,
-        },
-    )
-    .await?;
-    drag.resizes_sent += 1;
-    Ok(())
-}
-
-/// Apply the pointer at `at` to a View split drag. `false` when the View on
-/// screen no longer has the split: another View was entered, or a `ViewList`
-/// re-laid this one. A ratio still owed then is dropped, because the split it
-/// was asked for may now sit at another path.
-fn move_view_drag(
-    content: crate::server::layout::Rect,
-    views: &[crate::client::view::ClientView],
-    active_view: Option<usize>,
-    drag: &mut ResizeDrag,
-    at: (u16, u16),
-) -> bool {
-    let ResizeTarget::ViewSplit {
-        view,
-        path,
-        direction,
-        grab,
-    } = &drag.gesture.target
-    else {
-        return true;
-    };
-    let PressState::View { ratio, sides } = &mut drag.press else {
-        return true;
+        return None;
     };
     let area = crate::server::layout::Rect {
         x: 0,
@@ -2266,11 +2234,81 @@ fn move_view_drag(
         width: content.width,
         height: content.height,
     };
-    let split = active_view
+    active_view
         .and_then(|av| views.get(av))
         .filter(|v| v.id == *view)
-        .filter(|v| crate::client::view::view_split_sides(v, path).as_ref() == Some(&*sides))
-        .and_then(|v| crate::client::view::view_split_by_path(v, area, path, direction));
+        .filter(|v| crate::client::view::view_split_sides(v, path).as_ref() == Some(sides))
+        .and_then(|v| crate::client::view::view_split_by_path(v, area, path, direction))
+}
+
+/// The message for the ratio a View drag still owes, if it owes one and the
+/// split is still the one it was asked for. A ratio for a split that has gone
+/// is dropped: the path may name another split by now.
+fn owed_view_ratio(
+    content: crate::server::layout::Rect,
+    views: &[crate::client::view::ClientView],
+    active_view: Option<usize>,
+    drag: &mut ResizeDrag,
+) -> Option<ClientMessage> {
+    let valid = view_drag_split(content, views, active_view, drag).is_some();
+    let (
+        ResizeTarget::ViewSplit {
+            view,
+            path,
+            direction,
+            ..
+        },
+        PressState::View { ratio, sides },
+    ) = (&drag.gesture.target, &mut drag.press)
+    else {
+        return None;
+    };
+    if !valid {
+        *ratio = None;
+    }
+    let ratio = (*ratio)?;
+    Some(ClientMessage::ViewSetSplitRatio {
+        id: *view,
+        path: path.clone(),
+        direction: direction.clone(),
+        first_cells: sides.0.clone(),
+        second_cells: sides.1.clone(),
+        ratio,
+    })
+}
+
+/// Send a View drag's owed ratio to the local server, whatever connection is
+/// in the foreground, because a View's layout is the local server's.
+async fn send_view_ratio(
+    mgr: &mut ConnectionManager,
+    content: crate::server::layout::Rect,
+    views: &[crate::client::view::ClientView],
+    active_view: Option<usize>,
+    drag: &mut ResizeDrag,
+) -> Result<()> {
+    if let Some(msg) = owed_view_ratio(content, views, active_view, drag) {
+        mgr.send(&ConnId::Local, msg).await?;
+        drag.resizes_sent += 1;
+    }
+    Ok(())
+}
+
+/// Apply the pointer at `at` to a View split drag. `false` when the View on
+/// screen no longer has the split: another View was entered, or a `ViewList`
+/// re-laid this one. A ratio still owed then is dropped.
+fn move_view_drag(
+    content: crate::server::layout::Rect,
+    views: &[crate::client::view::ClientView],
+    active_view: Option<usize>,
+    drag: &mut ResizeDrag,
+    at: (u16, u16),
+) -> bool {
+    let split = view_drag_split(content, views, active_view, drag);
+    let (ResizeTarget::ViewSplit { grab, .. }, PressState::View { ratio, .. }) =
+        (&drag.gesture.target, &mut drag.press)
+    else {
+        return true;
+    };
     let Some(split) = split else {
         *ratio = None;
         return false;
@@ -2367,7 +2405,7 @@ async fn move_resize_drag(
                 return Ok(false);
             }
             if drag.gesture.send_due(Instant::now()) {
-                send_view_ratio(mgr, drag).await?;
+                send_view_ratio(mgr, content, views, active_view, drag).await?;
             }
             return Ok(true);
         }
@@ -2421,7 +2459,9 @@ async fn tick_resize_drag(ctx: SidebarApply<'_>, drag: &mut ResizeDrag) -> Resul
         return Ok(());
     }
     if let ResizeTarget::ViewSplit { .. } = drag.gesture.target {
-        send_view_ratio(ctx.mgr, drag).await?;
+        let (tc, tr) = ctx.renderer.size();
+        let content = ctx.chrome.content_rect(tc, tr);
+        send_view_ratio(ctx.mgr, content, ctx.views, ctx.active_view, drag).await?;
     } else {
         send_drag_resize(
             &drag.conn,
@@ -2442,10 +2482,29 @@ async fn tick_resize_drag(ctx: SidebarApply<'_>, drag: &mut ResizeDrag) -> Resul
 /// motionless rule press's weights put back, and `sidebar.json` written if the
 /// state changed since the press.
 async fn finish_resize_drag(ctx: SidebarApply<'_>, drag: ResizeDrag, why: &str) -> Result<()> {
-    if let PressState::View { .. } = drag.press {
-        finish_view_drag(ctx.mgr, drag, why).await;
-        return Ok(());
-    }
+    let ResizeDrag {
+        gesture,
+        press,
+        conn,
+        mut resizes_sent,
+    } = drag;
+    let SidebarPress {
+        persisted,
+        weights,
+        panels,
+    } = match press {
+        PressState::Sidebar(p) => p,
+        press @ PressState::View { .. } => {
+            let drag = ResizeDrag {
+                gesture,
+                press,
+                conn,
+                resizes_sent,
+            };
+            finish_view_drag(ctx, drag, why).await;
+            return Ok(());
+        }
+    };
     let SidebarApply {
         renderer,
         chrome,
@@ -2455,12 +2514,6 @@ async fn finish_resize_drag(ctx: SidebarApply<'_>, drag: ResizeDrag, why: &str) 
         view_border_style,
         ..
     } = ctx;
-    let ResizeDrag {
-        gesture,
-        press,
-        conn,
-        mut resizes_sent,
-    } = drag;
     let (tc, tr) = renderer.size();
     let (target, owed) = gesture.finish();
     if owed {
@@ -2481,57 +2534,48 @@ async fn finish_resize_drag(ctx: SidebarApply<'_>, drag: ResizeDrag, why: &str) 
             Err(e) => log::warn!("sidebar drag: the final Resize to {conn:?} failed: {e:#}"),
         }
     }
-    match press {
-        PressState::Sidebar(SidebarPress {
-            persisted,
-            weights,
-            panels,
-        }) => {
-            if let (ResizeTarget::PanelRule { sidebar, .. }, Some(weights)) = (&target, weights) {
-                if chrome.panel_rects(tc, tr) == panels {
-                    chrome.restore_weights(*sidebar, &weights);
-                }
-            }
-            let saved =
-                crate::client::sidebar_state::SidebarState::from_chrome(chrome) != persisted;
-            if saved {
-                crate::client::sidebar_state::save(chrome);
-            }
-            let (size, weights) = target
-                .sidebar()
-                .and_then(|i| chrome.sidebars.get(i))
-                .map(|s| {
-                    (
-                        s.size,
-                        s.panels.iter().map(|p| p.weight).collect::<Vec<_>>(),
-                    )
-                })
-                .unwrap_or_default();
-            log::debug!(
-                "sidebar drag: end ({why}) size={size} weights={weights:?} saved={saved} \
-                 resizes_sent={resizes_sent}"
-            );
+    if let (ResizeTarget::PanelRule { sidebar, .. }, Some(weights)) = (&target, weights) {
+        if chrome.panel_rects(tc, tr) == panels {
+            chrome.restore_weights(*sidebar, &weights);
         }
-        PressState::View { .. } => {}
     }
+    let saved = crate::client::sidebar_state::SidebarState::from_chrome(chrome) != persisted;
+    if saved {
+        crate::client::sidebar_state::save(chrome);
+    }
+    let (size, weights) = target
+        .sidebar()
+        .and_then(|i| chrome.sidebars.get(i))
+        .map(|s| {
+            (
+                s.size,
+                s.panels.iter().map(|p| p.weight).collect::<Vec<_>>(),
+            )
+        })
+        .unwrap_or_default();
+    log::debug!(
+        "sidebar drag: end ({why}) size={size} weights={weights:?} saved={saved} \
+         resizes_sent={resizes_sent}"
+    );
     Ok(())
 }
 
 /// End a View split drag: the owed ratio goes to the local server. A press
 /// released without motion owes nothing, so a click on a border changes
 /// nothing.
-async fn finish_view_drag(mgr: &mut ConnectionManager, mut drag: ResizeDrag, why: &str) {
+async fn finish_view_drag(ctx: SidebarApply<'_>, mut drag: ResizeDrag, why: &str) {
     if drag.gesture.deadline().is_some() {
-        if let Err(e) = send_view_ratio(mgr, &mut drag).await {
+        let (tc, tr) = ctx.renderer.size();
+        let content = ctx.chrome.content_rect(tc, tr);
+        if let Err(e) =
+            send_view_ratio(ctx.mgr, content, ctx.views, ctx.active_view, &mut drag).await
+        {
             log::warn!("view drag: the final ratio failed: {e:#}");
         }
     }
-    let ratio = match drag.press {
-        PressState::View { ratio, .. } => ratio,
-        PressState::Sidebar(_) => None,
-    };
     log::debug!(
-        "view drag: end ({why}) ratio={ratio:?} sent={}",
+        "view drag: end ({why}) {:?} sent={}",
+        drag.gesture.target,
         drag.resizes_sent
     );
 }
@@ -14245,6 +14289,54 @@ mod tests {
                 None,
                 "the owed ratio must not reach another split"
             );
+        }
+
+        /// The tick and the release send through `owed_view_ratio`, with no
+        /// motion of their own, so a cell removed inside the interval reaches
+        /// them first.
+        #[test]
+        fn the_owed_send_rechecks_the_split() {
+            let mut views = [columns(3)];
+            let mut drag = press(&views[0], 35, 5);
+            assert!(move_view_drag(
+                CONTENT,
+                &views,
+                Some(0),
+                &mut drag,
+                (CONTENT.x + 40, 5)
+            ));
+            let msg = owed_view_ratio(CONTENT, &views, Some(0), &mut drag);
+            let Some(ClientMessage::ViewSetSplitRatio {
+                first_cells,
+                second_cells,
+                ..
+            }) = msg
+            else {
+                panic!("a ratio is owed: {msg:?}");
+            };
+            assert_eq!((first_cells, second_cells), (vec![1], vec![2, 3]));
+            views[0].cells.remove(0);
+            assert!(owed_view_ratio(CONTENT, &views, Some(0), &mut drag).is_none());
+            assert_eq!(asked(&drag), None);
+            views[0] = columns(3);
+            assert!(
+                owed_view_ratio(CONTENT, &views, Some(0), &mut drag).is_none(),
+                "a dropped ratio stays dropped"
+            );
+        }
+
+        #[test]
+        fn the_owed_send_is_dropped_on_another_view() {
+            let views = [columns(3)];
+            let mut drag = press(&views[0], 35, 5);
+            assert!(move_view_drag(
+                CONTENT,
+                &views,
+                Some(0),
+                &mut drag,
+                (CONTENT.x + 40, 5)
+            ));
+            assert!(owed_view_ratio(CONTENT, &views, None, &mut drag).is_none());
         }
 
         #[test]

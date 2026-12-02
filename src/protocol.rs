@@ -921,12 +921,15 @@ pub enum ClientMessage {
         amount: u16,
     },
     /// Set the ratio of the split at `path` in view `id`'s tree, ejecting an
-    /// automatic layout to a custom one. `direction` must be the split's, so a
-    /// path read off a tree that has since changed is refused.
+    /// automatic layout to a custom one. `direction` must be the split's, and
+    /// `first_cells` / `second_cells` the cells under its two children in any
+    /// order, so a path read off a tree that has since changed is refused.
     ViewSetSplitRatio {
         id: ViewId,
         path: Vec<bool>,
         direction: crate::server::layout::Direction,
+        first_cells: Vec<CellId>,
+        second_cells: Vec<CellId>,
         ratio: f32,
     },
     /// Move the cell `cell_id` in view `id` toward `dir` (swap with the spatial
@@ -4833,6 +4836,8 @@ mod tests {
                 id: 7,
                 path: vec![true, false],
                 direction: crate::server::layout::Direction::Horizontal,
+                first_cells: vec![3],
+                second_cells: vec![1, 2],
                 ratio: 0.25,
             },
             ClientMessage::ViewMoveCell {
@@ -5054,6 +5059,29 @@ mod tests {
     /// `PaneMenu` and drops a `RightClick`'s `force_menu`, and a peer on 31 or
     /// below cannot decode `ViewSetSplitRatio`. The handshake has to refuse
     /// each pairing.
+    /// A split ratio is checked against the cells on each side of the split,
+    /// so a message without them is not a request the server can verify.
+    #[test]
+    fn a_split_ratio_without_its_cells_does_not_decode() {
+        let bare = r#"{"ViewSetSplitRatio":{"id":1,"path":[],"direction":"Vertical","ratio":0.5}}"#;
+        assert!(serde_json::from_str::<ClientMessage>(bare).is_err());
+        let full = r#"{"ViewSetSplitRatio":{"id":1,"path":[true],"direction":"Vertical",
+            "first_cells":[2],"second_cells":[3,4],"ratio":0.5}}"#;
+        let Ok(ClientMessage::ViewSetSplitRatio {
+            path,
+            first_cells,
+            second_cells,
+            ..
+        }) = serde_json::from_str::<ClientMessage>(full)
+        else {
+            panic!("a full split ratio decodes");
+        };
+        assert_eq!(
+            (path, first_cells, second_cells),
+            (vec![true], vec![2], vec![3, 4])
+        );
+    }
+
     #[test]
     fn protocol_version_is_32_for_view_split_ratios() {
         assert_eq!(PROTOCOL_VERSION, 32);

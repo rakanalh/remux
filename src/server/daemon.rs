@@ -8279,11 +8279,19 @@ entries={} error={:?} truncated={}",
             id,
             path,
             direction,
+            first_cells,
+            second_cells,
             ratio,
         } => {
             let changed = {
                 let mut st = state.lock().await;
-                st.view_set_split_ratio(id, &path, direction.clone(), ratio)
+                st.view_set_split_ratio(
+                    id,
+                    &path,
+                    direction.clone(),
+                    (&first_cells, &second_cells),
+                    ratio,
+                )
             };
             if changed {
                 view_registry_changed_soon(state, panes, clients, config, dormant).await;

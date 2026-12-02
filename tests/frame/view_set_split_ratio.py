@@ -13,6 +13,8 @@ terminal and reads only the `ViewList`s it is pushed.
   refused      wrong direction, a path onto a leaf, a path past the tree, an
                unknown id, NaN: nothing before the sentinel, tree unchanged,
                server alive, a debug line per refusal in server.log
+  stale        the right path and direction with other cells on its sides:
+               refused the same way; the same cells in another order are not
   clamp        0.0 and 1.0 are stored as the ratio bounds
   middle       a Columns View of three cells, the inner split's path: accepted,
                and the root split's ratio is unchanged
@@ -29,7 +31,7 @@ from harness import Client, Server, name_of  # noqa: E402
 from rundirs import run_dir  # noqa: E402
 
 RUNDIR = run_dir("rmx-vsplit")
-CASES = ["auto_ejects", "set", "noop", "refused", "clamp", "middle", "persist"]
+CASES = ["auto_ejects", "set", "noop", "refused", "clamp", "middle", "stale", "persist"]
 MIN_RATIO, MAX_RATIO = 0.1, 0.9
 
 
@@ -44,20 +46,52 @@ def view_in(views, vid):
 def node_at(tree, path):
     node = tree
     for second in path:
-        split = node["Split"]
-        node = split["second" if second else "first"]
+        if "Split" not in node:
+            return None
+        node = node["Split"]["second" if second else "first"]
     return node
 
 
 def ratio_at(tree, path):
     node = node_at(tree, path)
-    assert "Split" in node, f"no split at {path}: {node}"
+    assert node and "Split" in node, f"no split at {path}: {node}"
     return node["Split"]["ratio"]
 
 
-def set_ratio(client, vid, path, direction, ratio):
-    client.send({"ViewSetSplitRatio": {
-        "id": vid, "path": path, "direction": direction, "ratio": ratio,
+def cells_under(node):
+    if "Stack" in node:
+        return list(node["Stack"]["panes"])
+    split = node["Split"]
+    return cells_under(split["first"]) + cells_under(split["second"])
+
+
+def columns_tree(ids):
+    """The tree an automatic Columns View is laid out from: each split holds
+    one cell first and the rest second."""
+    if len(ids) == 1:
+        return {"Stack": {"panes": [ids[0]]}}
+    return {"Split": {"direction": "Vertical", "first": {"Stack": {"panes": [ids[0]]}},
+                      "second": columns_tree(ids[1:])}}
+
+
+def sides(view, path):
+    """The cells under each child of the split at `path`, as a client that read
+    `view` sends them."""
+    tree = view["custom_tree"] or columns_tree([c["id"] for c in view["cells"]])
+    node = node_at(tree, path)
+    if not node or "Split" not in node:
+        return [], []
+    return cells_under(node["Split"]["first"]), cells_under(node["Split"]["second"])
+
+
+def set_ratio(r, vid, path, direction, ratio, cells=None):
+    """`cells` defaults to the View's current sides, read before the send."""
+    if cells is None:
+        name = r.names.get(vid)
+        cells = sides(r.current(vid, name), path) if name else ([], [])
+    r.a.send({"ViewSetSplitRatio": {
+        "id": vid, "path": path, "direction": direction,
+        "first_cells": cells[0], "second_cells": cells[1], "ratio": ratio,
     }})
 
 
@@ -92,6 +126,7 @@ class Rig:
         assert len(self.panes) == 3, f"expected three panes: {tree}"
         self.two = self.view("V2", self.panes[:2])
         self.three = self.view("V3", self.panes)
+        self.names = {self.two: "V2", self.three: "V3"}
         self.b.drain(0.8)
 
     def view(self, name, panes):
@@ -117,7 +152,7 @@ class Rig:
 def case_auto_ejects(r):
     before = r.current(r.two, "V2")
     assert before["custom_tree"] is None, before
-    set_ratio(r.a, r.two, [], "Vertical", 0.3)
+    set_ratio(r, r.two, [], "Vertical", 0.3)
     lists = view_lists(r.b.drain(1.0))
     assert lists, "B received no ViewList after an accepted set"
     view = view_in(lists[-1], r.two)
@@ -127,7 +162,7 @@ def case_auto_ejects(r):
 
 
 def case_set(r):
-    set_ratio(r.a, r.two, [], "Vertical", 0.65)
+    set_ratio(r, r.two, [], "Vertical", 0.65)
     lists = view_lists(r.b.drain(1.0))
     assert lists, "B received no ViewList"
     tree = view_in(lists[-1], r.two)["custom_tree"]
@@ -138,7 +173,7 @@ def case_set(r):
 def case_noop(r):
     tree = r.current(r.two, "V2")["custom_tree"]
     ratio = ratio_at(tree, [])
-    set_ratio(r.a, r.two, [], "Vertical", ratio)
+    set_ratio(r, r.two, [], "Vertical", ratio)
     lists = after_sentinel(r.a, r.b, r.two, "V2")
     assert len(lists) == 1, f"a no-op set was broadcast: {len(lists) - 1} extra ViewList(s)"
     assert view_in(lists[0], r.two)["custom_tree"] == tree
@@ -154,12 +189,13 @@ def case_refused(r):
         (r.two + 100, [], "Vertical", 0.4),
     ]
     for vid, path, direction, ratio in attempts:
-        set_ratio(r.a, vid, path, direction, ratio)
+        set_ratio(r, vid, path, direction, ratio)
     # JSON has no NaN; Python writes the bare token, which serde_json refuses
     # as a frame. The server must survive that too, on another connection.
     nan = Client(r.srv.sock)
     nan.hello()
     nan.send({"ViewSetSplitRatio": {"id": r.two, "path": [], "direction": "Vertical",
+                                    "first_cells": [], "second_cells": [],
                                     "ratio": float("nan")}})
     nan.close()
     lists = after_sentinel(r.a, r.b, r.two, "V2")
@@ -173,9 +209,33 @@ def case_refused(r):
     return "wrong direction, leaf path, long path, unknown id, NaN: no broadcast, logged"
 
 
+def case_stale(r):
+    """A ratio read off a tree another terminal has since changed: the path and
+    direction still name a split, but not the one with these cells."""
+    view = r.current(r.three, "V3")
+    tree = view["custom_tree"]
+    first, second = sides(view, [])
+    stale = [
+        (second, first),
+        (first, second[:1]),
+        (first + [second[0]], second[1:]),
+    ]
+    for cells in stale:
+        set_ratio(r, r.three, [], "Vertical", 0.45, cells=cells)
+    lists = after_sentinel(r.a, r.b, r.three, "V3")
+    assert len(lists) == 1, f"a stale set was broadcast: {len(lists) - 1} extra ViewList(s)"
+    assert view_in(lists[0], r.three)["custom_tree"] == tree
+    line = f"view {r.three}: split ratio 0.45 at [] (Vertical) not applied"
+    assert r.srv.log().count(line) >= len(stale), f"server.log lacks {line!r} x{len(stale)}"
+    set_ratio(r, r.three, [], "Vertical", 0.45, cells=(first, list(reversed(second))))
+    lists = view_lists(r.b.drain(1.0))
+    assert lists, "the same cells in another order were refused"
+    return "swapped, missing and moved cells are refused; their order does not matter"
+
+
 def case_clamp(r):
     for asked, stored in ((0.0, MIN_RATIO), (1.0, MAX_RATIO)):
-        set_ratio(r.a, r.two, [], "Vertical", asked)
+        set_ratio(r, r.two, [], "Vertical", asked)
         lists = view_lists(r.b.drain(1.0))
         assert lists, f"{asked}: no ViewList"
         got = ratio_at(view_in(lists[-1], r.two)["custom_tree"], [])
@@ -186,7 +246,7 @@ def case_clamp(r):
 def case_middle(r):
     view = r.current(r.three, "V3")
     assert view["custom_tree"] is None, view
-    set_ratio(r.a, r.three, [True], "Vertical", 0.7)
+    set_ratio(r, r.three, [True], "Vertical", 0.7)
     lists = view_lists(r.b.drain(1.0))
     assert lists, "B received no ViewList"
     tree = view_in(lists[-1], r.three)["custom_tree"]
@@ -198,7 +258,7 @@ def case_middle(r):
 
 
 def case_persist(r):
-    set_ratio(r.a, r.two, [], "Vertical", 0.42)
+    set_ratio(r, r.two, [], "Vertical", 0.42)
     r.a.drain(0.3)
     r.a.close()
     r.b.close()
