@@ -88,6 +88,11 @@ def release(x, y):
     return f"\x1b[<0;{x + 1};{y + 1}m"
 
 
+def hover(x, y):
+    """Motion with no button down, as any-motion tracking reports it."""
+    return f"\x1b[<35;{x + 1};{y + 1}M"
+
+
 def burst(events):
     """Events written back to back, in writes of at most 20. After one write of
     110 motion reports and a release (1262 bytes, all written), the client
@@ -280,6 +285,18 @@ def vanish_clamp():
     c.send(press(LEFT_EDGE, 5))
     c.send(burst(motion(x, 5) for x in range(LEFT_EDGE + 1, COLS)), 0.3)
     c.send(release(COLS - 1, 5), 1.2)
+    size = c.bar("left")["size"]
+    c.check(size == COLS - 28, f"left size {size}, wanted {COLS - 28}")
+    found = max(r[size:].count("idle 0") for r in c.t.cell_rows())
+    c.check(found == 3, f"{found} bottom panels drawn after the drag, wanted 3")
+    return c.finish()
+
+
+def vanish_jump():
+    """One motion straight past the vanish bound lands on the bound."""
+    c = Case("vanish_jump", cfg=CFG_VANISH)
+    c.send(press(LEFT_EDGE, 5))
+    c.send(motion(COLS - 1, 5) + release(COLS - 1, 5), 1.2)
     size = c.bar("left")["size"]
     c.check(size == COLS - 28, f"left size {size}, wanted {COLS - 28}")
     found = max(r[size:].count("idle 0") for r in c.t.cell_rows())
@@ -498,6 +515,61 @@ def mouse_drags(c):
     return c.t.log("server").count("MouseDrag")
 
 
+def content_drag_control(c, drags0):
+    """A real drag in the content must raise the `MouseDrag` count, or the
+    "nothing reached the server" assertion before it could never fail."""
+    c.send(press(70, 12))
+    c.send("".join(motion(x, 12) for x in range(71, 80)) + release(79, 12), 0.8)
+    c.check(mouse_drags(c) > drags0, "control: a content drag sent no MouseDrag")
+
+
+def lost_release_hover():
+    """Motion with no button down during a gesture means its release was lost:
+    the gesture ends there, saved, and the motion goes nowhere else."""
+    c = Case("lost_release_hover")
+    base = c.size()
+    c.send(press(LEFT_EDGE, 5))
+    c.send("".join(motion(x, 5) for x in range(LEFT_EDGE + 1, LEFT_EDGE + 6)), 0.3)
+    c.send(hover(LEFT_EDGE + 9, 5), 0.8)
+    ends = c.drag_end_lines()
+    c.check(len(ends) == 1 and "(lost release)" in ends[0], f"end lines {ends}")
+    c.check(c.bar("left")["size"] == 35, f"left size {c.bar('left')['size']}, wanted 35")
+    c.send(hover(LEFT_EDGE + 12, 5), 0.3)
+    c.check(c.bar("left")["size"] == 35, "a later hover moved the sidebar")
+    rows, cols = c.size()
+    c.check(cols == base[1] - 5, f"cols {base[1]} -> {cols}, wanted {base[1] - 5}")
+    return c.finish()
+
+
+def lost_release_press():
+    """A second press during a gesture ends it as a lost release."""
+    c = Case("lost_release_press")
+    c.send(press(LEFT_EDGE, 5))
+    c.send("".join(motion(x, 5) for x in range(LEFT_EDGE + 1, LEFT_EDGE + 5)), 0.3)
+    c.send(press(70, 12) + release(70, 12), 0.8)
+    ends = c.drag_end_lines()
+    c.check(len(ends) == 1 and "(lost release)" in ends[0], f"end lines {ends}")
+    c.check(c.bar("left")["size"] == 34, f"left size {c.bar('left')['size']}, wanted 34")
+    return c.finish()
+
+
+def config_reload():
+    """A config reload mid-gesture ends it at the last applied position."""
+    c = Case("config_reload")
+    c.send(press(LEFT_EDGE, 5))
+    c.send("".join(motion(x, 5) for x in range(LEFT_EDGE + 1, LEFT_EDGE + 7)), 0.3)
+    with open(f"{c.t.rundir}/config/remux/config.toml", "a") as fh:
+        fh.write("\n# touched mid-drag\n")
+    end = time.time() + 5
+    while not c.drag_end_lines() and time.time() < end:
+        c.t.pump(0.2)
+    ends = c.drag_end_lines()
+    c.check(len(ends) == 1 and "(config reload)" in ends[0], f"end lines {ends}")
+    c.check(c.bar("left")["size"] == 36, f"left size {c.bar('left')['size']}, wanted 36")
+    c.send(release(LEFT_EDGE + 6, 5), 0.5)
+    return c.finish()
+
+
 def end_on_resize():
     """A terminal resize mid-gesture ends it as a release at the last applied
     position, and the rest of the held gesture reaches no pane."""
@@ -513,6 +585,7 @@ def end_on_resize():
     c.check(len(c.drag_end_lines()) == 1, "the tail started another gesture")
     c.check(mouse_drags(c) == drags0, "the tail of the gesture reached the server as a MouseDrag")
     c.check(c.bar("left")["size"] == 36, "the tail moved the sidebar")
+    content_drag_control(c, drags0)
     return c.finish()
 
 
@@ -531,6 +604,7 @@ def end_on_prefix():
     c.check(len(c.drag_end_lines()) == 1, "the tail started another gesture")
     c.check(mouse_drags(c) == drags0, "the tail of the gesture reached the server as a MouseDrag")
     c.check(c.bar("left")["size"] == 34, "the tail moved the sidebar")
+    content_drag_control(c, drags0)
     return c.finish()
 
 
@@ -568,7 +642,8 @@ def view():
     c.send("".join(motion(x, 5) for x in range(LEFT_EDGE + 1, LEFT_EDGE + 9)) + release(LEFT_EDGE + 8, 5), 1.5)
     t.send("clear\r", 0.5)
     rows, cols = c.size()
-    c.check(cols < base[1], f"the cell did not narrow: {base} -> {(rows, cols)}")
+    # Two cells side by side share the 8 columns the sidebar took.
+    c.check(cols == base[1] - 4, f"cell stty {base} -> {(rows, cols)}, wanted {base[1] - 4} cols")
     c.check("View 1" in t.rows_text()[-1], "the View is no longer on screen")
     c.check(c.bar("left")["size"] == 38, f"left size {c.bar('left')['size']}")
     print(f"  view: cell stty {base} -> {(rows, cols)}")
@@ -584,6 +659,7 @@ CASES = {
         shrink_clamp,
         grow_clamp,
         vanish_clamp,
+        vanish_jump,
         save_on_release,
         coalesce,
         trailing,
@@ -597,6 +673,9 @@ CASES = {
         gate,
         end_on_resize,
         end_on_prefix,
+        lost_release_hover,
+        lost_release_press,
+        config_reload,
         view,
         keyboard_after,
     )
