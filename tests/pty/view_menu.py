@@ -552,10 +552,29 @@ def case_gate():
     r.t.send(b"m", 1.0)
     check(r.t.has("Session Manager"), "gate: fixture: the session manager is open")
     r.right(r.content("raw", 2, 30))
+    r.right(r.border("stub"))
+    r.right(r.content("raw", 2, 30), button=10)
     r.t.pump(1.0)
-    check(not menu_up(r.t), "gate: no menu over the session manager")
+    check(not menu_up(r.t), "gate: no menu over the session manager (content, border, Alt)")
     r.t.send(b"\x1b", 0.6)
+    check(not r.t.has("Session Manager"), "gate: fixture: the session manager is closed")
     r.raw_unchanged(before, "gate")
+    # The answer's own gate: the press is asked while nothing is open, and
+    # the palette opens before the paused server can answer.
+    r.t.pause_server()
+    try:
+        asked = time.time()
+        r.right(r.content("raw"), wait=0.2)
+        r.t.prefix(b":", 0.4)
+        took = time.time() - asked
+    finally:
+        r.t.resume_server()
+    check(took < 1.8, f"gate: fixture: the answer is released {took:.2f}s after the press")
+    r.t.pump(1.5)
+    check(not menu_up(r.t), "gate: an answer that arrives over the palette opens no menu")
+    check("a mode or an overlay owns the screen" in r.t.log("client"), "gate: the client logs why")
+    r.t.send(b"\x1b", 0.6)
+    check(not menu_up(r.t), "gate: nothing opens once the palette is gone")
     r.finish()
 
 
