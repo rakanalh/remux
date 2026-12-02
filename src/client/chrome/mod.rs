@@ -14,11 +14,11 @@ use anyhow::Result;
 // `MIN_CONTENT_COLS`/`MIN_CONTENT_ROWS` are deliberately NOT re-exported: this
 // is a binary crate, so a `pub use` nothing outside `geometry` imports trips
 // `unused_imports` under `-D warnings`.
-use geometry::{bar_hit, collapse_button, collapse_glyph, expand_glyph, strip_chip};
+use geometry::{bar_hit, collapse_button, collapse_glyph, drag_handle, expand_glyph, strip_chip};
 pub use geometry::{
     bar_rects, content_point, content_rect, effective_sizes, frame_for, inset_for, pane_area,
-    panel_rects, past_the_server_bar, status_bar_rect, BarHit, PanelGeom, SidebarEdge, SidebarGeom,
-    SidebarStyle,
+    panel_rects, past_the_server_bar, status_bar_rect, BarHit, DragHandle, PanelGeom, SidebarEdge,
+    SidebarGeom, SidebarStyle,
 };
 
 use crate::client::renderer::Renderer;
@@ -1031,44 +1031,8 @@ impl Chrome {
                 current.saturating_add(amount)
             } else {
                 current.saturating_sub(amount)
-            }
-            .max(self.min_size(i));
-
-            let old = self.sidebars[i].size;
-            let before = self.laid_out_panels(term_cols, term_rows);
-            self.sidebars[i].size = want;
-            let granted = effective_sizes(&self.geoms(), term_cols, term_rows)[i];
-            // Refuse only when the press moves NOTHING. Rewriting the stored
-            // size to a value the layout merely clamped would silently discard
-            // a width the user chose at a bigger terminal, with nothing moving
-            // on screen to explain it.
-            //
-            // The test is against `current`, not `want`: a partial grant is a
-            // real move. Asking for 83 against a ceiling of 80 from a current
-            // 78 gives 80, and refusing that because it is not 83 would wedge
-            // the sidebar at 78 forever -- `current` is re-read from
-            // `effective_sizes` every press, so the same refusal repeats. That
-            // trap opens wherever the distance to the ceiling is not a whole
-            // number of steps.
-            if granted == current {
-                self.sidebars[i].size = old;
-                return false;
-            }
-            // Store what was GRANTED, not what was asked: a partial grant must
-            // not leave an unreachable number in the config's place, and the
-            // vanish check below has to run against the size actually in force.
-            self.sidebars[i].size = granted;
-            // A size change is not local. `effective_sizes` shares one column
-            // budget between the verticals in declaration order, so growing
-            // this sidebar eats the NEXT one's -- and a vertical's growth also
-            // narrows `content.width`, which IS the bottom sidebar's bar, whose
-            // panels are then dropped on `min_cols`. Checking only this
-            // sidebar's granted size sees neither.
-            if !none_vanished(&before, &self.laid_out_panels(term_cols, term_rows)) {
-                self.sidebars[i].size = old;
-                return false;
-            }
-            return granted != old;
+            };
+            return self.set_sidebar_size(i, want, term_cols, term_rows);
         }
 
         // Along the stack axis: the focused panel's weight. `amount` is a cell
@@ -1095,6 +1059,285 @@ impl Chrome {
             return false;
         }
         true
+    }
+
+    /// Ask for sidebar `i` to be `want` cells, under the same rules for the
+    /// keyboard and the mouse. Returns `true` when the stored size changed.
+    pub fn set_sidebar_size(
+        &mut self,
+        i: usize,
+        want: u16,
+        term_cols: u16,
+        term_rows: u16,
+    ) -> bool {
+        if i >= self.sidebars.len() {
+            return false;
+        }
+        let current = effective_sizes(&self.geoms(), term_cols, term_rows)[i];
+        let want = want.max(self.min_size(i));
+        let old = self.sidebars[i].size;
+        let before = self.laid_out_panels(term_cols, term_rows);
+        self.sidebars[i].size = want;
+        let granted = effective_sizes(&self.geoms(), term_cols, term_rows)[i];
+        // Refuse only when the press moves NOTHING. Rewriting the stored
+        // size to a value the layout merely clamped would silently discard
+        // a width the user chose at a bigger terminal, with nothing moving
+        // on screen to explain it.
+        //
+        // The test is against `current`, not `want`: a partial grant is a
+        // real move. Asking for 83 against a ceiling of 80 from a current
+        // 78 gives 80, and refusing that because it is not 83 would wedge
+        // the sidebar at 78 forever -- `current` is re-read from
+        // `effective_sizes` every press, so the same refusal repeats. That
+        // trap opens wherever the distance to the ceiling is not a whole
+        // number of steps.
+        if granted == current {
+            self.sidebars[i].size = old;
+            return false;
+        }
+        // Store what was GRANTED, not what was asked: a partial grant must
+        // not leave an unreachable number in the config's place, and the
+        // vanish check below has to run against the size actually in force.
+        self.sidebars[i].size = granted;
+        // A size change is not local. `effective_sizes` shares one column
+        // budget between the verticals in declaration order, so growing
+        // this sidebar eats the NEXT one's -- and a vertical's growth also
+        // narrows `content.width`, which IS the bottom sidebar's bar, whose
+        // panels are then dropped on `min_cols`. Checking only this
+        // sidebar's granted size sees neither.
+        if !none_vanished(&before, &self.laid_out_panels(term_cols, term_rows)) {
+            self.sidebars[i].size = old;
+            return false;
+        }
+        granted != old
+    }
+
+    /// The drag handle under a screen point. See [`geometry::drag_handle`].
+    pub fn drag_handle(
+        &self,
+        term_cols: u16,
+        term_rows: u16,
+        x: u16,
+        y: u16,
+    ) -> Option<DragHandle> {
+        drag_handle(
+            &self.geoms(),
+            term_cols,
+            term_rows,
+            &self.border_style,
+            x,
+            y,
+        )
+    }
+
+    /// Size sidebar `i` so its inner frame line sits under the pointer at
+    /// `(x, y)`. Absolute, so a dropped or coalesced motion event cannot make
+    /// the size drift from the pointer. Returns `true` when the size changed.
+    pub fn drag_edge_to(
+        &mut self,
+        i: usize,
+        x: u16,
+        y: u16,
+        term_cols: u16,
+        term_rows: u16,
+    ) -> bool {
+        let Some(bar) = self
+            .bar_rects(term_cols, term_rows)
+            .into_iter()
+            .find(|(s, _)| *s == i)
+            .map(|(_, r)| r)
+        else {
+            return false;
+        };
+        let want = match self.sidebars[i].edge {
+            SidebarEdge::Left => (x + 1).saturating_sub(bar.x),
+            SidebarEdge::Right => (bar.x + bar.width).saturating_sub(x),
+            SidebarEdge::Bottom => (bar.y + bar.height).saturating_sub(y),
+        };
+        let want = want.min(self.size_ceiling(i, term_cols, term_rows));
+        self.set_sidebar_size(i, want, term_cols, term_rows)
+    }
+
+    /// The largest size sidebar `i` can take without the layout force-hiding
+    /// another sidebar. A drag asks for this at most, because a trial size
+    /// past it makes `effective_sizes` log a force-hide on every motion event
+    /// before the no-vanish check refuses it.
+    fn size_ceiling(&self, i: usize, term_cols: u16, term_rows: u16) -> u16 {
+        let sizes = effective_sizes(&self.geoms(), term_cols, term_rows);
+        let vertical = |e: SidebarEdge| !matches!(e, SidebarEdge::Bottom);
+        let edge = self.sidebars[i].edge;
+        let others: u16 = self
+            .sidebars
+            .iter()
+            .zip(&sizes)
+            .enumerate()
+            .filter(|(j, (s, _))| *j != i && vertical(s.edge) == vertical(edge))
+            .map(|(_, (_, size))| *size)
+            .sum();
+        let (extent, floor) = if vertical(edge) {
+            (term_cols, geometry::MIN_CONTENT_COLS)
+        } else {
+            (term_rows, geometry::MIN_CONTENT_ROWS)
+        };
+        extent.saturating_sub(floor).saturating_sub(others)
+    }
+
+    /// The rect of every laid-out panel of `sidebar`, by panel index.
+    fn sidebar_panel_rects(
+        &self,
+        sidebar: usize,
+        term_cols: u16,
+        term_rows: u16,
+    ) -> Vec<(usize, Rect)> {
+        self.panel_rects(term_cols, term_rows)
+            .into_iter()
+            .filter(|(s, _, _)| *s == sidebar)
+            .map(|(_, p, r)| (p, r))
+            .collect()
+    }
+
+    /// Rewrite `sidebar`'s weights as cell counts, so that a drag can move a
+    /// rule by one cell: with weights 1 and 1 no split between halves is
+    /// expressible. A laid-out panel's weight becomes its extent along the
+    /// stack axis; a dropped panel keeps its share of the total. Nothing moves
+    /// on screen.
+    ///
+    /// Returns the weights it replaced, or `None` (and changes nothing) when
+    /// the sidebar has fewer than two laid-out panels or the rewrite would move
+    /// a panel. Rounding a dropped panel's share can change which panel the
+    /// layout drops, which is why the result is compared, not assumed.
+    pub fn rescale_weights_to_cells(
+        &mut self,
+        sidebar: usize,
+        term_cols: u16,
+        term_rows: u16,
+    ) -> Option<Vec<u16>> {
+        let sb = self.sidebars.get(sidebar)?;
+        let vertical = !matches!(sb.edge, SidebarEdge::Bottom);
+        let laid_out = self.sidebar_panel_rects(sidebar, term_cols, term_rows);
+        if laid_out.len() < 2 {
+            return None;
+        }
+        let old: Vec<u16> = sb.panels.iter().map(|p| p.weight).collect();
+        let extent = |r: &Rect| if vertical { r.height } else { r.width };
+        let total_cells: u32 = laid_out.iter().map(|(_, r)| extent(r) as u32).sum();
+        let total_weight: u32 = laid_out.iter().map(|(p, _)| old[*p].max(1) as u32).sum();
+        let rects_before = self.panel_rects(term_cols, term_rows);
+        for (p, panel) in self.sidebars[sidebar].panels.iter_mut().enumerate() {
+            panel.weight = match laid_out.iter().find(|(lp, _)| *lp == p) {
+                Some((_, r)) => extent(r).max(1),
+                None => {
+                    let share =
+                        (old[p].max(1) as u32 * total_cells + total_weight / 2) / total_weight;
+                    share.clamp(1, u16::MAX as u32) as u16
+                }
+            };
+        }
+        if self.panel_rects(term_cols, term_rows) != rects_before {
+            self.restore_weights(sidebar, &old);
+            return None;
+        }
+        Some(old)
+    }
+
+    /// Put back weights [`Chrome::rescale_weights_to_cells`] replaced.
+    pub fn restore_weights(&mut self, sidebar: usize, weights: &[u16]) {
+        if let Some(sb) = self.sidebars.get_mut(sidebar) {
+            for (panel, w) in sb.panels.iter_mut().zip(weights) {
+                panel.weight = *w;
+            }
+        }
+    }
+
+    /// Set the weights of two neighbouring panels, refusing (and restoring)
+    /// when any laid-out panel would vanish. Returns `true` when a weight
+    /// changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_panel_split(
+        &mut self,
+        sidebar: usize,
+        before: usize,
+        after: usize,
+        a: u16,
+        b: u16,
+        term_cols: u16,
+        term_rows: u16,
+    ) -> bool {
+        let Some(sb) = self.sidebars.get(sidebar) else {
+            return false;
+        };
+        let (Some(old_a), Some(old_b)) = (
+            sb.panels.get(before).map(|p| p.weight),
+            sb.panels.get(after).map(|p| p.weight),
+        ) else {
+            return false;
+        };
+        let (a, b) = (a.max(1), b.max(1));
+        if (a, b) == (old_a, old_b) {
+            return false;
+        }
+        let laid_out = self.laid_out_panels(term_cols, term_rows);
+        self.sidebars[sidebar].panels[before].weight = a;
+        self.sidebars[sidebar].panels[after].weight = b;
+        if !none_vanished(&laid_out, &self.laid_out_panels(term_cols, term_rows)) {
+            self.sidebars[sidebar].panels[before].weight = old_a;
+            self.sidebars[sidebar].panels[after].weight = old_b;
+            return false;
+        }
+        true
+    }
+
+    /// Move the rule between panels `before` and `after` to the pointer at
+    /// `(x, y)`, after [`Chrome::rescale_weights_to_cells`] made weights cell
+    /// counts. Each panel keeps at least its minimum on the stack axis, so a
+    /// drag past it stops at the minimum instead of being refused far from it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drag_rule_to(
+        &mut self,
+        sidebar: usize,
+        before: usize,
+        after: usize,
+        x: u16,
+        y: u16,
+        term_cols: u16,
+        term_rows: u16,
+    ) -> bool {
+        let Some(sb) = self.sidebars.get(sidebar) else {
+            return false;
+        };
+        let vertical = !matches!(sb.edge, SidebarEdge::Bottom);
+        let rects = self.sidebar_panel_rects(sidebar, term_cols, term_rows);
+        let rect_of = |p: usize| rects.iter().find(|(q, _)| *q == p).map(|(_, r)| *r);
+        let (Some(ra), Some(rb)) = (rect_of(before), rect_of(after)) else {
+            return false;
+        };
+        let min_of = |p: usize| {
+            let (cols, rows) = sb.panels[p].plugin.min_size();
+            if vertical { rows } else { cols }.max(1)
+        };
+        let (a, b, start, pointer) = if vertical {
+            (ra.height, rb.height, ra.y, y)
+        } else {
+            (ra.width, rb.width, ra.x, x)
+        };
+        let (min_a, min_b) = (min_of(before), min_of(after));
+        let span = a + b;
+        if span < min_a + min_b {
+            return false;
+        }
+        let new_a = pointer.saturating_sub(start).clamp(min_a, span - min_b);
+        if new_a == a {
+            return false;
+        }
+        self.set_panel_split(
+            sidebar,
+            before,
+            after,
+            new_a,
+            span - new_a,
+            term_cols,
+            term_rows,
+        )
     }
 
     /// The `(sidebar, panel)` pairs currently laid out, for the no-vanish check.
@@ -3185,5 +3428,231 @@ mod resize_tests {
             Some(SidebarEdge::Left),
             "the strip"
         );
+    }
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+    use crate::config::sidebar::{PanelConfig, SidebarConfig};
+    use crate::server::layout::FocusDirection::{Down, Up};
+
+    fn bar(edge: SidebarEdge, size: u16, weights: &[u16]) -> SidebarConfig {
+        SidebarConfig {
+            edge,
+            size,
+            visible: true,
+            style: Default::default(),
+            collapse_to_strip: false,
+            panel: weights
+                .iter()
+                .map(|w| PanelConfig {
+                    editor: None,
+                    icons: None,
+                    command: None,
+                    plugin: "placeholder".into(),
+                    weight: *w,
+                })
+                .collect(),
+        }
+    }
+
+    fn rects_of(c: &Chrome, sidebar: usize) -> Vec<(usize, Rect)> {
+        c.sidebar_panel_rects(sidebar, 100, 30)
+    }
+
+    fn weights(c: &Chrome, sidebar: usize) -> Vec<u16> {
+        c.sidebars[sidebar]
+            .panels
+            .iter()
+            .map(|p| p.weight)
+            .collect()
+    }
+
+    #[test]
+    fn set_sidebar_size_grants_and_stores_the_granted_value() {
+        let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[1])]);
+        assert!(c.set_sidebar_size(0, 40, 100, 30));
+        assert_eq!(c.sidebars[0].size, 40);
+        assert_eq!(c.content_rect(100, 30).width, 60);
+        assert!(c.set_sidebar_size(0, 200, 100, 30));
+        assert_eq!(
+            c.sidebars[0].size, 80,
+            "the layout grants 80, and 80 is stored"
+        );
+        assert!(!c.set_sidebar_size(0, 200, 100, 30), "no move is no change");
+    }
+
+    #[test]
+    fn set_sidebar_size_clamps_to_the_minimum() {
+        let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[1])]);
+        let min = c.min_size(0);
+        assert!(min > 1);
+        assert!(c.set_sidebar_size(0, 1, 100, 30));
+        assert_eq!(c.sidebars[0].size, min);
+        assert_eq!(c.panel_rects(100, 30).len(), 1);
+    }
+
+    #[test]
+    fn set_sidebar_size_refuses_a_size_that_drops_a_panel() {
+        let mut c = Chrome::from_config(&[
+            bar(SidebarEdge::Left, 30, &[1]),
+            bar(SidebarEdge::Bottom, 8, &[1, 1, 1]),
+        ]);
+        assert_eq!(c.panel_rects(100, 30).len(), 4);
+        assert!(c.set_sidebar_size(0, 70, 100, 30));
+        assert_eq!(c.panel_rects(100, 30).len(), 4);
+        assert!(!c.set_sidebar_size(0, 75, 100, 30));
+        assert_eq!(c.sidebars[0].size, 70, "a refusal keeps the last good size");
+        assert_eq!(c.panel_rects(100, 30).len(), 4);
+    }
+
+    #[test]
+    fn an_edge_drag_sizes_the_sidebar_from_the_pointer() {
+        let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[1])]);
+        assert!(c.drag_edge_to(0, 39, 3, 100, 30));
+        assert_eq!(c.sidebars[0].size, 40);
+        assert_eq!(
+            c.drag_handle(100, 30, 39, 3),
+            Some(DragHandle::Edge { sidebar: 0 })
+        );
+
+        let mut c = Chrome::from_config(&[bar(SidebarEdge::Right, 20, &[1])]);
+        assert!(c.drag_edge_to(0, 70, 3, 100, 30));
+        assert_eq!(c.sidebars[0].size, 30);
+        assert_eq!(
+            c.drag_handle(100, 30, 70, 3),
+            Some(DragHandle::Edge { sidebar: 0 })
+        );
+
+        let mut c = Chrome::from_config(&[bar(SidebarEdge::Bottom, 8, &[1])]);
+        assert!(c.drag_edge_to(0, 50, 15, 100, 30));
+        assert_eq!(c.sidebars[0].size, 14);
+        assert_eq!(
+            c.drag_handle(100, 30, 50, 15),
+            Some(DragHandle::Edge { sidebar: 0 })
+        );
+    }
+
+    #[test]
+    fn an_edge_drag_stops_before_it_would_force_hide_another_sidebar() {
+        let mut c = Chrome::from_config(&[
+            bar(SidebarEdge::Left, 30, &[1]),
+            bar(SidebarEdge::Right, 20, &[1]),
+        ]);
+        assert!(c.drag_edge_to(0, 99, 3, 100, 30));
+        assert_eq!(c.sidebars[0].size, 60);
+        assert_eq!(effective_sizes(&c.geoms(), 100, 30), vec![60, 20]);
+    }
+
+    #[test]
+    fn rescaling_weights_to_cells_moves_nothing() {
+        for ws in [&[1u16, 1][..], &[1, 2, 1], &[3, 1]] {
+            let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, ws)]);
+            let before = c.panel_rects(100, 30);
+            let old = c.rescale_weights_to_cells(0, 100, 30).expect("rescaled");
+            assert_eq!(old, ws.to_vec());
+            assert_eq!(c.panel_rects(100, 30), before, "{ws:?}");
+            let cells: Vec<u16> = before.iter().map(|(_, _, r)| r.height).collect();
+            assert_eq!(weights(&c, 0), cells, "{ws:?}");
+        }
+    }
+
+    #[test]
+    fn rescaling_keeps_a_dropped_panel_dropped() {
+        let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[20, 1, 20])]);
+        let before = c.panel_rects(100, 30);
+        assert_eq!(
+            before.iter().map(|(_, p, _)| *p).collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        assert!(c.rescale_weights_to_cells(0, 100, 30).is_some());
+        assert_eq!(c.panel_rects(100, 30), before);
+        assert!(c.sidebars[0].panels[1].weight >= 1);
+    }
+
+    #[test]
+    fn a_single_laid_out_panel_is_not_rescaled() {
+        let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[1])]);
+        assert_eq!(c.rescale_weights_to_cells(0, 100, 30), None);
+        assert_eq!(weights(&c, 0), vec![1]);
+    }
+
+    #[test]
+    fn a_rule_drag_moves_only_the_shared_boundary() {
+        let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[1, 1, 1])]);
+        c.rescale_weights_to_cells(0, 100, 30).expect("rescaled");
+        let before = rects_of(&c, 0);
+        let rule_y = before[0].1.y + before[0].1.height;
+        assert_eq!(
+            c.drag_handle(100, 30, 5, rule_y),
+            Some(DragHandle::Rule {
+                sidebar: 0,
+                before: 0,
+                after: 1
+            })
+        );
+        assert!(c.drag_rule_to(0, 0, 1, 5, rule_y + 2, 100, 30));
+        let after = rects_of(&c, 0);
+        assert_eq!(after[0].1.height, before[0].1.height + 2);
+        assert_eq!(after[1].1.y, before[1].1.y + 2);
+        assert_eq!(after[1].1.height, before[1].1.height - 2);
+        assert_eq!(after[2], before[2], "a third panel does not move");
+        assert_eq!(c.sidebars[0].size, 30);
+        assert_eq!(
+            c.drag_handle(100, 30, 5, rule_y + 2),
+            Some(DragHandle::Rule {
+                sidebar: 0,
+                before: 0,
+                after: 1
+            }),
+            "the rule is under the pointer"
+        );
+    }
+
+    #[test]
+    fn a_rule_drag_past_a_minimum_stops_at_it() {
+        let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[1, 1])]);
+        c.rescale_weights_to_cells(0, 100, 30).expect("rescaled");
+        assert!(c.drag_rule_to(0, 0, 1, 5, 200, 100, 30));
+        let after = rects_of(&c, 0);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[1].1.height, 2, "the placeholder's minimum");
+        assert!(c.drag_rule_to(0, 0, 1, 5, 0, 100, 30));
+        let after = rects_of(&c, 0);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].1.height, 2);
+    }
+
+    #[test]
+    fn a_split_that_drops_a_panel_is_refused() {
+        let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[1, 1])]);
+        c.rescale_weights_to_cells(0, 100, 30).expect("rescaled");
+        let w = weights(&c, 0);
+        let span = w[0] + w[1];
+        assert!(!c.set_panel_split(0, 0, 1, span - 1, 1, 100, 30));
+        assert_eq!(weights(&c, 0), w);
+        assert_eq!(rects_of(&c, 0).len(), 2);
+    }
+
+    #[test]
+    fn after_a_rescale_a_shrinking_key_moves_a_rule_by_one_cell() {
+        let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[1, 1])]);
+        c.rescale_weights_to_cells(0, 100, 30).expect("rescaled");
+        assert!(c.focus_edge(SidebarEdge::Left, 100, 30));
+        let before = rects_of(&c, 0)[0].1.height;
+        assert!(c.resize_focused(Up, 1, 100, 30));
+        assert_eq!(rects_of(&c, 0)[0].1.height, before - 1);
+        assert_eq!(rects_of(&c, 0).len(), 2);
+    }
+
+    #[test]
+    fn after_a_rescale_a_growing_key_on_the_first_panel_is_absorbed_by_rounding() {
+        let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[1, 1])]);
+        c.rescale_weights_to_cells(0, 100, 30).expect("rescaled");
+        assert!(c.focus_edge(SidebarEdge::Left, 100, 30));
+        let before = rects_of(&c, 0);
+        assert!(c.resize_focused(Down, 1, 100, 30));
+        assert_eq!(rects_of(&c, 0), before);
     }
 }

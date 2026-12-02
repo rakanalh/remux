@@ -3,6 +3,7 @@ pub mod chrome;
 pub mod cli_common;
 pub mod command_palette;
 pub mod context_menu;
+pub mod drag;
 pub mod editor;
 pub mod hook_cli;
 pub mod input;
