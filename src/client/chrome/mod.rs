@@ -1159,7 +1159,17 @@ impl Chrome {
             SidebarEdge::Bottom => (bar.y + bar.height).saturating_sub(y),
         };
         let want = want.min(self.size_ceiling(i, term_cols, term_rows));
-        self.set_sidebar_size(i, want, term_cols, term_rows)
+        if self.set_sidebar_size(i, want, term_cols, term_rows) {
+            return true;
+        }
+        // Refused: either nothing would move, or a panel would vanish. For a
+        // growing drag the sidebar stops at the largest size that keeps every
+        // panel, so that one long motion event lands on the bound instead of
+        // leaving the sidebar where the previous event put it.
+        let current = effective_sizes(&self.geoms(), term_cols, term_rows)[i];
+        ((current + 1)..want)
+            .rev()
+            .any(|w| self.set_sidebar_size(i, w, term_cols, term_rows))
     }
 
     /// The largest size sidebar `i` can take without the layout force-hiding
@@ -3615,6 +3625,17 @@ mod drag_tests {
         for x in 30..140 {
             c.drag_edge_to(0, x, 5, 140, 40);
         }
+        assert_eq!(c.sidebars[0].size, 112);
+        assert_eq!(c.panel_rects(140, 40).len(), 4);
+    }
+
+    #[test]
+    fn one_long_edge_motion_stops_at_the_last_size_that_keeps_every_panel() {
+        let mut c = Chrome::from_config(&[
+            bar(SidebarEdge::Left, 30, &[1]),
+            bar(SidebarEdge::Bottom, 8, &[1, 1, 1]),
+        ]);
+        assert!(c.drag_edge_to(0, 139, 5, 140, 40));
         assert_eq!(c.sidebars[0].size, 112);
         assert_eq!(c.panel_rects(140, 40).len(), 4);
     }
