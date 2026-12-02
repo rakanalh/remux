@@ -174,14 +174,25 @@ def opens_menu_and_nothing_reaches(r, case, kind, label, release_kind=None):
     release itself, and a release sent after the menu opened would never test
     the server's rule for it."""
     before = read(r.stub)
+    releases = releases_seen(r)
     (x, y) = r.at
     rk = release_kind or kind
     r.t.send(f"\x1b[<{BUTTON[kind]};{x};{y}M\x1b[<{BUTTON[rk]};{x};{y}m".encode(), 0.3)
     up = wait_for(lambda: menu_up(r.t), r.t, 3.0)
     check(case, up, f"{label}: the menu is on screen")
+    wait_for(lambda: releases_seen(r) > releases, r.t, 3.0)
+    check(case, releases_seen(r) == releases + 1,
+          f"{label}: the server handled the release ({releases} -> {releases_seen(r)})")
     r.t.send(b"\x1b", 0.5)
     check(case, not menu_up(r.t), f"{label}: Esc closes the menu")
     r.unchanged(case, before, label)
+
+
+def releases_seen(r):
+    """The button releases the server has handled for this client. A forced
+    release the client never sent would leave the release rule untested."""
+    return sum(1 for line in r.t.log("server").splitlines()
+               if "server: MouseClick" in line and "release=true" in line)
 
 
 # -- mouse cases ---------------------------------------------------------------
@@ -199,6 +210,23 @@ def case_alt_release_bare(r):
     opens_menu_and_nothing_reaches(r, "alt_release_bare", "alt", "Alt+press, bare release",
                                    release_kind="plain")
     r.click_reaches("alt_release_bare", "plain", "a plain click afterwards")
+
+
+def case_human(r):
+    """The order a person produces: press, the menu opens, then the release.
+    The open menu takes the release, so the server never sees it; a plain
+    click afterwards must still reach the stub as exactly one pair."""
+    case = "human"
+    before = read(r.stub)
+    press(r.t, "alt", r.at)
+    up = wait_for(lambda: menu_up(r.t), r.t, 3.0)
+    check(case, up, "Alt+press: the menu is on screen")
+    release(r.t, "alt", r.at)
+    check(case, menu_up(r.t), "the release leaves the menu open")
+    r.t.send(b"\x1b", 0.5)
+    check(case, not menu_up(r.t), "Esc closes the menu")
+    r.unchanged(case, before, "press, menu, release")
+    r.click_reaches(case, "plain", "a plain click afterwards")
 
 
 def case_ctrl(r):
@@ -360,7 +388,8 @@ def case_key_view(r):
 
 
 MOUSE = {"plain": ("alt", case_plain), "alt": ("alt", case_alt),
-         "alt_release_bare": ("alt", case_alt_release_bare), "ctrl": ("ctrl", case_ctrl),
+         "alt_release_bare": ("alt", case_alt_release_bare), "human": ("alt", case_human),
+         "ctrl": ("ctrl", case_ctrl),
          "none": ("none", case_none), "bad_value": ("bad", case_bad_value)}
 # Run in this order on one rig. key_over_app works in the stub's tab; key_anchor
 # and key_pick each open a fresh tab of their own.

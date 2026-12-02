@@ -113,15 +113,23 @@ def focused_pane(tree):
     return found
 
 
-class Rig:
-    """One server in `style`, one session of two side-by-side panes: a shell on
-    the left and the stub on the right, which has the focus."""
+OTHER = {"zellij_style": "tmux_style", "tmux_style": "zellij_style"}
 
-    def __init__(self, style):
-        self.style = style
-        self.dir = f"{RUNDIR}/{style}"
+
+class Rig:
+    """One server whose config says `config_style`, one session of two
+    side-by-side panes: a shell on the left and the stub on the right, which
+    has the focus. With `toggle` the session is flipped to the other style by
+    `ToggleStyle` before anything else, so the session and the config DISAGREE,
+    which is the state a toggle or a config edit and `remux restart` leaves.
+    `style` is the session's, the one the frame is drawn in."""
+
+    def __init__(self, config_style, toggle=False):
+        self.style = OTHER[config_style] if toggle else config_style
+        self.name = f"{config_style}{'-toggled' if toggle else ''}"
+        self.dir = f"{RUNDIR}/{self.name}"
         self.srv = Server(self.dir).start(
-            config=f'[appearance]\nborder_style = "{style}"\n'
+            config=f'[appearance]\nborder_style = "{config_style}"\n'
         )
         self.c = Client(self.srv.sock)
         self.c.hello()
@@ -131,6 +139,9 @@ class Rig:
         self.c.send({"Attach": {"session_name": "main"}})
         self.c.send({"Resize": {"cols": COLS, "rows": ROWS}})
         self.pump(0.6)
+        if toggle:
+            self.c.send({"Command": "ToggleStyle"})
+            self.pump(0.4)
         self.c.send({"Command": "PaneSplitVertical"})
         self.pump(0.6)
         self.stub_pane = self.focused()
@@ -345,12 +356,35 @@ def case_key(r):
     got = menus(r.msgs())
     want = r.content_origin()
     check(len(got) == 1 and got[0]["target"].get("Pane", {}).get("pane_id") == r.stub_pane,
-          f"key ({r.style}): a ContextMenu for the focused pane ({got})")
+          f"key ({r.name}): a ContextMenu for the focused pane ({got})")
     check(bool(got) and (got[0]["x"], got[0]["y"]) == want,
-          f"key ({r.style}): anchored at the content top-left {want}, stub cols={r.stub_cols}")
-    assert_unchanged(r, before, f"key ({r.style})")
+          f"key ({r.name}): anchored at the content top-left {want}, stub cols={r.stub_cols}")
+    assert_unchanged(r, before, f"key ({r.name})")
     r.c.send({"ModeChanged": {"mode": "NORMAL"}})
     r.msgs(0.3)
+
+
+def case_origin(r):
+    """A press on the content's top-left cell, as `stty size` places it, is
+    reported to the stub as (1, 1); one cell up-left of it is the zellij frame,
+    which opens the menu and forwards nothing."""
+    x, y = r.content_origin()
+    before = strip(read(r.stub_file))
+    r.right(x, y, False, force=False)
+    r.right(x, y, True, force=False)
+    got = r.msgs()
+    r.barrier(r.stub_pane, r.stub_file)
+    new = strip(read(r.stub_file))[len(before):]
+    check(not menus(got), f"origin ({r.name}): no menu on the first content cell ({menus(got)})")
+    check(new == b"\x1b[<2;1;1M\x1b[<2;1;1m",
+          f"origin ({r.name}): the first content cell reports as (1, 1) ({new!r})")
+    if r.style == "zellij_style":
+        before = read(r.stub_file)
+        r.right(x - 1, y - 1, False, force=False)
+        r.right(x - 1, y - 1, True, force=False)
+        got = menus(r.msgs())
+        check(len(got) == 1, f"origin ({r.name}): the frame corner opens the menu ({got})")
+        assert_unchanged(r, before, f"origin ({r.name}): the frame corner")
 
 
 def case_key_refused(r):
@@ -358,6 +392,10 @@ def case_key_refused(r):
     r.c.send({"Command": "PaneMenu"})
     got = menus(r.msgs())
     check(not got, f"key_refused: no ContextMenu in VISUAL ({got})")
+    r.c.send({"ModeChanged": {"mode": "SEARCH"}})
+    r.c.send({"Command": "PaneMenu"})
+    got = menus(r.msgs())
+    check(not got, f"key_refused: no ContextMenu in SEARCH ({got})")
     r.c.send({"ModeChanged": {"mode": "COMMAND"}})
     r.c.send({"PopupSize": {"cols": 40, "rows": 10}})
     r.c.send({"Command": {"PopupToggle": None}})
@@ -383,6 +421,7 @@ CASES = {
     "border": case_border,
     "key": case_key,
     "key_refused": case_key_refused,
+    "origin": case_origin,
 }
 
 
@@ -391,9 +430,11 @@ def main():
     for n in names:
         if n not in CASES:
             raise SystemExit(f"unknown case {n}; known: {', '.join(CASES)}")
-    for style in ("zellij_style", "tmux_style"):
-        print(f"== {style}")
-        r = Rig(style)
+    for config_style, toggle in (("zellij_style", False), ("tmux_style", False),
+                                 ("zellij_style", True), ("tmux_style", True)):
+        r = Rig(config_style, toggle)
+        style = r.name
+        print(f"== {style} (session draws {r.style})")
         try:
             check(r.stub_cols is not None, f"the stub pane reported its size ({r.stub_rows}x{r.stub_cols})")
             order = ["plain"] + [n for n in names if n != "plain"] + ["plain"]
