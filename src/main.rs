@@ -4925,8 +4925,10 @@ async fn handle_view_command(
             }
             Ok(true)
         }
-        // Consumed so it never reaches the masked foreground server, whose
-        // focused pane is not the cell on screen.
+        // Defence in depth: the server would answer with a menu for the masked
+        // foreground session's focused pane, which is not the cell on screen,
+        // and the client's own `ContextMenu` gate already refuses to open one
+        // over a View. Consumed, so the command is never sent.
         RemuxCommand::PaneMenu => {
             hide_whichkey!();
             repaint!();
@@ -5350,8 +5352,9 @@ async fn run_client_loop(
 
     // `Some` while the right button is down on something that got the press,
     // so its release is forwarded and a release with no such press is not. It
-    // holds the press's `force_menu`, which the release repeats: letting go of
-    // the modifier before the button must not change what the release means.
+    // holds the press's `force_menu`, which the release repeats so that the
+    // wire carries one value per gesture. The server decides a release by the
+    // press it remembered, not by this flag.
     let mut right_down: Option<bool> = None;
     // Repaint the View on screen, if any. A failed repaint is logged: the
     // callers are notice changes, which must never end the client.
