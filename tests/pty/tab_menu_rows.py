@@ -572,6 +572,14 @@ def case_key_trigger(r):
     gone = wait_for(lambda: not menu_up(r.t) and not marker_cols(r.t, rm), r.t, 4.0)
     check(case, gone, "the menu is closed and the focused (right) pane is cleared")
     check(case, bool(marker_cols(r.t, lm)), "the left pane is not")
+    r.t.prefix(b"p", 0.3)
+    r.t.send(b" ", 0.6)
+    check(case, wait_for(lambda: menu_up(r.t), r.t, 3.0), "Prefix p Space opens the menu again")
+    check(case, pick(r.t, "Copy mode"), "Copy mode is picked")
+    entered = wait_for(lambda: bar_mode(r.t) == "VISUAL", r.t, 3.0)
+    check(case, entered, f"Copy mode from the key enters Visual ({bar(r.t).strip()!r})")
+    r.t.send(b"\x1b", 0.6)
+    check(case, wait_for(lambda: bar_mode(r.t) == "NORMAL", r.t, 3.0), "Esc returns to Normal")
 
 
 CASES = {
