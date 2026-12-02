@@ -559,12 +559,15 @@ fn layout_frame(view: &ClientView, area: Rect) -> (std::borrow::Cow<'_, LayoutNo
         inner.y = inner.y.saturating_add(strip.height);
         inner.height = inner.height.saturating_sub(strip.height);
     }
-    // Persistent manual arrangement wins; otherwise recompute automatically.
-    let tree = match &view.custom_tree {
+    (view_tree(view), inner)
+}
+
+/// The persistent manual arrangement if there is one, else the automatic tree.
+fn view_tree(view: &ClientView) -> std::borrow::Cow<'_, LayoutNode> {
+    match &view.custom_tree {
         Some(t) => std::borrow::Cow::Borrowed(t),
         None => std::borrow::Cow::Owned(view.auto_tree()),
-    };
-    (tree, inner)
+    }
 }
 
 /// Every split a border drag can move: none under a zoom, in an automatic
@@ -629,6 +632,21 @@ pub fn view_split_by_path(
     view_splits(view, area)
         .into_iter()
         .find(|s| s.path == path && s.direction == *direction)
+}
+
+/// The cells on each side of the split at `path`. A drag keeps them from its
+/// press: a tree re-laid by another terminal can put a different split at the
+/// same path with the same direction, and only its cells tell the two apart.
+pub fn view_split_sides(view: &ClientView, path: &[bool]) -> Option<(Vec<u64>, Vec<u64>)> {
+    let side = |node: &LayoutNode| {
+        let mut ids = layout::all_pane_ids(node);
+        ids.sort_unstable();
+        ids
+    };
+    match layout::node_at(&view_tree(view), path)? {
+        LayoutNode::Split { first, second, .. } => Some((side(first), side(second))),
+        LayoutNode::Stack { .. } => None,
+    }
 }
 
 /// The ratio a border drag at `(x, y)` asks for, `grab` cells off the boundary
@@ -4199,5 +4217,15 @@ mod tests {
         let grab = layout::grab_offset(&s, 29, 5);
         let r = view_split_ratio(&s, grab, 36, 5);
         assert!((r * f32::from(s.area.width) - f32::from(s.first.width + 7)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_splits_sides_name_the_cells_under_it() {
+        let mut v = view_n(3, columnsv(), 0);
+        assert_eq!(view_split_sides(&v, &[]), Some((vec![1], vec![2, 3])));
+        assert_eq!(view_split_sides(&v, &[true]), Some((vec![2], vec![3])));
+        assert_eq!(view_split_sides(&v, &[false]), None);
+        v.cells.remove(0);
+        assert_eq!(view_split_sides(&v, &[]), Some((vec![2], vec![3])));
     }
 }
