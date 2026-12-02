@@ -349,6 +349,22 @@ def along():
     return r.finish()
 
 
+def back():
+    """Out five columns and released back on the press column with no motion
+    there: the release's own position is applied, so the cells end where they
+    began. Once a ratio was sent the View stays custom, at the same sizes."""
+    r = Rig("back")
+    before = r.sizes()
+    n0 = r.ratios()
+    x = r.vband(0)
+    r.send(press(x, 5))
+    r.send("".join(motion(xx, 5) for xx in range(x + 1, x + 6)) + release(x, 5), 1.2)
+    r.check(r.wait_sizes(before), f"back: cells {before} -> {r.sizes()}")
+    sent = r.ratios() - n0
+    r.check(sent >= 2, f"back: {sent} ViewSetSplitRatio, wanted the way out and the release")
+    return r.finish()
+
+
 def coalesce():
     r = Rig("coalesce")
     before = r.sizes()
@@ -654,6 +670,7 @@ CASES = {
     "middle": middle,
     "click_only": click_only,
     "along": along,
+    "back": back,
     "coalesce": coalesce,
     "trailing": trailing,
     "no_focus": no_focus,
