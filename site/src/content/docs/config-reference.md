@@ -100,6 +100,16 @@ How `PaneToggleZoom` zooms the focused pane. Server-side, needs `remux restart`.
 
 `fullscreen` fills the tab with the pane. `float` draws it in a framed, centred box over a layout that keeps its shape. `width` and `height` size the float as a percentage of the area the tab's layout fills (the window minus sidebars and the status bar), clamped to 20 to 100 like the popup's. They have no effect in `fullscreen` mode. `PaneToggleZoomFloat` always float-zooms and `PaneToggleZoomFullscreen` always fills the tab, whatever `mode` is.
 
+## `[mouse]`
+
+Read by the client, and again when the config file changes, so it applies to every server the client views.
+
+| Option | Type | Default |
+|---|---|---|
+| `menu_modifier` | `"alt"` \| `"ctrl"` \| `"none"` | `"alt"` |
+
+Hold `menu_modifier` with a right click to open the [pane menu](/remux/keybindings/#context-menu) even when the pane's application tracks the mouse. A plain right click still goes to the application, and neither half of a modified click reaches it. `"none"` turns the override off. Any other value, `"shift"` included, logs a warning and uses `"alt"`: terminals keep Shift+click for their own selection. Some terminals keep Alt+click or Ctrl+right-click for themselves and never report them; choose the other modifier, or open the menu with `Prefix p Space`.
+
 ## `[layouts]`
 
 Which automatic layouts `LayoutNext` (`Alt-Space`, `Ctrl-a Space`) cycles through, for tabs and Views. Server-side, needs `remux restart`. The cycle order is fixed: bsp, master, monocle, grid, columns, rows.
