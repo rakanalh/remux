@@ -107,6 +107,10 @@ pub type ViewEntry = (ViewId, String, Vec<(CellId, ConnId, PaneId)>);
 /// the server can already be told to go to (`Attach`, `SessionSwitchTab`,
 /// `SessionSwitchPane`), so "that node's current focus" stays the server's
 /// answer rather than a client-side guess at it.
+///
+/// `Pane.hide_popup` is how the jump is made, not where it goes: it asks the
+/// server to hide the tab's visible popup and focus the pane, where every
+/// other jump lands on the popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JumpTarget {
     Session {
@@ -123,6 +127,7 @@ pub enum JumpTarget {
         session: String,
         tab_index: usize,
         pane_id: PaneId,
+        hide_popup: bool,
     },
 }
 
@@ -144,6 +149,27 @@ impl JumpTarget {
             | JumpTarget::Pane { session, .. } => session,
         }
     }
+}
+
+/// Where `pane_id` lives in a session tree: the session and the index of the
+/// first tab, in tree order, whose panes hold it. Dormant sessions and popup
+/// panes are in no tree, so either is `None`.
+pub fn locate_pane(
+    folders: &[FolderTreeEntry],
+    unfiled: &[SessionTreeEntry],
+    pane_id: PaneId,
+) -> Option<(String, usize)> {
+    folders
+        .iter()
+        .flat_map(|f| f.sessions.iter())
+        .chain(unfiled.iter())
+        .find_map(|s| {
+            let tab_index = s
+                .tabs
+                .iter()
+                .position(|t| t.panes.iter().any(|p| p.id == pane_id))?;
+            Some((s.name.clone(), tab_index))
+        })
 }
 
 /// A single row in the flattened session manager tree.
@@ -408,6 +434,7 @@ impl TreeModel {
                 session: session.clone(),
                 tab_index: *tab_index,
                 pane_id: *pane_id,
+                hide_popup: false,
             }),
             // View rows are not session jumps: entering a view is its own
             // action, which the overlay emits from its own Enter handling.
@@ -1322,6 +1349,72 @@ mod tests {
     use super::*;
     use crate::protocol::{PaneTreeEntry, TabTreeEntry};
 
+    fn tab_of(id: u64, panes: &[u64]) -> TabTreeEntry {
+        TabTreeEntry {
+            id,
+            name: format!("Tab {id}"),
+            panes: panes
+                .iter()
+                .map(|&p| PaneTreeEntry {
+                    id: p,
+                    name: format!("pane {p}"),
+                    is_focused: false,
+                    cwd: None,
+                })
+                .collect(),
+            is_active: false,
+        }
+    }
+
+    fn session_of(name: &str, tabs: Vec<TabTreeEntry>) -> SessionTreeEntry {
+        SessionTreeEntry {
+            name: name.to_string(),
+            tabs,
+            client_count: 0,
+            is_current: false,
+        }
+    }
+
+    fn at(session: &str, tab_index: usize) -> Option<(String, usize)> {
+        Some((session.to_string(), tab_index))
+    }
+
+    #[test]
+    fn locate_pane_finds_the_tab_by_position_in_an_unfiled_session() {
+        let unfiled = vec![session_of(
+            "beta",
+            vec![tab_of(5, &[1, 2]), tab_of(9, &[3, 4])],
+        )];
+        assert_eq!(locate_pane(&[], &unfiled, 4), at("beta", 1));
+    }
+
+    #[test]
+    fn locate_pane_finds_a_pane_in_a_foldered_session() {
+        let folders = vec![FolderTreeEntry {
+            name: "work".to_string(),
+            sessions: vec![session_of("alpha", vec![tab_of(1, &[7])])],
+        }];
+        let unfiled = vec![session_of("beta", vec![tab_of(2, &[8])])];
+        assert_eq!(locate_pane(&folders, &unfiled, 7), at("alpha", 0));
+    }
+
+    #[test]
+    fn locate_pane_tells_same_shaped_sessions_apart_by_pane_id() {
+        let unfiled = vec![
+            session_of("alpha", vec![tab_of(1, &[1]), tab_of(2, &[2])]),
+            session_of("beta", vec![tab_of(3, &[3]), tab_of(4, &[4])]),
+        ];
+        assert_eq!(locate_pane(&[], &unfiled, 4), at("beta", 1));
+        assert_eq!(locate_pane(&[], &unfiled, 2), at("alpha", 1));
+    }
+
+    #[test]
+    fn locate_pane_is_none_for_an_unknown_pane_or_an_empty_tree() {
+        let unfiled = vec![session_of("beta", vec![tab_of(1, &[1, 2])])];
+        assert_eq!(locate_pane(&[], &unfiled, 99), None);
+        assert_eq!(locate_pane(&[], &[], 1), None);
+    }
+
     fn remote(name: &str) -> ConnId {
         ConnId::Remote(name.to_string())
     }
@@ -1677,7 +1770,8 @@ mod tests {
                 conn: ConnId::Local,
                 session: "alpha".to_string(),
                 tab_index: 0,
-                pane_id: 11
+                pane_id: 11,
+                hide_popup: false,
             }),
             "a pane row names the pane, not merely its session"
         );
@@ -1695,7 +1789,8 @@ mod tests {
                 conn: remote("pi"),
                 session: "beta".to_string(),
                 tab_index: 0,
-                pane_id: 20
+                pane_id: 20,
+                hide_popup: false,
             })
         );
     }

@@ -476,6 +476,7 @@ fn build_default_tree() -> HashMap<TreeKey, KeyNode> {
                 ('a', leaf("add pane", "ViewAddPane")),
                 ('r', leaf("rename view", "ViewRename")),
                 ('x', leaf("remove cell", "ViewRemovePane")),
+                ('g', leaf("go to tab", "ViewGotoTab")),
                 (' ', leaf("layout next", "ViewLayoutNext")),
                 ('q', leaf("close view", "ViewClose")),
                 ('d', leaf("delete view", "ViewDelete")),
@@ -2580,6 +2581,22 @@ mod tests {
     }
 
     #[test]
+    fn default_tree_binds_w_g_to_view_goto_tab() {
+        let tree = KeybindingTree::default();
+        match tree.lookup(&tree_path("wg")).unwrap() {
+            KeyNode::Leaf { action, label, .. } => {
+                assert_eq!(action, &vec!["ViewGotoTab".to_string()]);
+                assert_eq!(label, "go to tab");
+                assert_eq!(
+                    resolve_action(&action[0]),
+                    Some(Action::Client(ClientAction::ViewGotoTab))
+                );
+            }
+            other => panic!("expected leaf for 'w g', got {other:?}"),
+        }
+    }
+
+    #[test]
     fn mirror_toggle_is_a_registered_client_action() {
         assert_eq!(
             resolve_action("MirrorToggle"),
@@ -3742,7 +3759,7 @@ mod tests {
         assert!(command_names().iter().any(|(n, _)| *n == "EnterSearchMode"));
     }
 
-    /// The nine client-only actions are reachable from the palette, and the
+    /// The fourteen client-only actions are reachable from the palette, and the
     /// resolver reports them as client actions rather than commands.
     #[test]
     fn client_actions_are_listed_and_client_kinded() {
@@ -3756,6 +3773,7 @@ mod tests {
             ("ViewAddPane", ClientAction::ViewAddPane),
             ("ViewRename", ClientAction::ViewRename),
             ("ViewRemovePane", ClientAction::ViewRemovePane),
+            ("ViewGotoTab", ClientAction::ViewGotoTab),
             ("ViewLayoutNext", ClientAction::ViewLayoutNext),
             ("ViewClose", ClientAction::ViewClose),
             ("ViewDelete", ClientAction::ViewDelete),

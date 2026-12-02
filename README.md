@@ -578,6 +578,7 @@ Views are virtual tabs whose cells alias existing panes (see [Views](#views-cros
 | `a` | Add the focused pane to a view (opens the view picker) |
 | `r` | Rename the current view |
 | `x` | Remove the focused cell from the current view |
+| `g` | Go to the focused cell's own tab and pane, on its machine |
 | `Space` | Cycle the view's layout |
 | `q` | Leave the view (it stays available to every terminal) |
 | `d` | Delete the view (for everyone) |
@@ -754,6 +755,7 @@ Every command below is a `RemuxCommand` recognised by the config parser and the 
 | `ViewAddPane` | — | Add the focused pane to a view (opens the view picker). |
 | `ViewRename` | `<name>` | Rename the current view. |
 | `ViewRemovePane` | — | Remove (eject) the focused cell from the current view. |
+| `ViewGotoTab` | — | Leave the view for the focused cell's pane, in its own session and tab on its own machine; a visible popup on that tab is hidden. A cell that cannot be reached (not restored, closed, its remote not connected) keeps the view and says why on its bar. |
 | `ViewLayoutNext` | — | Cycle the current view's layout. |
 | `ViewClose` | — | Leave the current view; it stays available to every terminal. |
 | `ViewDelete` | — | Delete the current view for everyone. |

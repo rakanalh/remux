@@ -506,6 +506,8 @@ pub enum InputAction {
     ViewAddPaneOpen,
     /// Remove the focused cell from the active view.
     ViewRemovePane,
+    /// Go to the focused cell's own pane, in its session and tab.
+    ViewGotoTab,
     /// Repaint the whole screen and re-send the terminal modes.
     Redraw,
     /// Turn mirror mode on or off. The main loop decides which, because only
@@ -676,6 +678,9 @@ pub struct InputHandler {
     /// mirroring. Written only by the main loop's `arm_mirror` and
     /// `end_mirror`, outside tests.
     pub mirror: bool,
+    /// The notice on the View bar, drawn only on the View it names. Written
+    /// by the main loop's `show_view_notice`, cleared there.
+    pub view_notice: Option<crate::client::view::ViewNotice>,
 }
 
 /// Inline text input overlay state used for rename operations.
@@ -1959,6 +1964,7 @@ impl InputHandler {
             context_menu: None,
             rename_explicit: None,
             mirror: false,
+            view_notice: None,
         }
     }
 
@@ -2537,6 +2543,10 @@ impl InputHandler {
             ClientAction::ViewRemovePane => {
                 self.mode = Mode::Normal;
                 InputAction::ViewRemovePane
+            }
+            ClientAction::ViewGotoTab => {
+                self.mode = Mode::Normal;
+                InputAction::ViewGotoTab
             }
             ClientAction::ViewLayoutNext => {
                 self.mode = Mode::Normal;
@@ -7241,6 +7251,7 @@ mod tests {
                 session: "far".to_string(),
                 tab_index: 0,
                 pane_id: 1,
+                hide_popup: false,
             })
         );
         assert!(handler.agent_switch.is_none());

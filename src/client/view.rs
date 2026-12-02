@@ -32,7 +32,7 @@ use crate::client::registry::ConnId;
 use crate::config::theme::CompositorTheme;
 use crate::config::{BorderStyle, ZoomMode};
 use crate::protocol::{
-    CellColor, CellPending, ConnDescriptor, PaneId, RenderCell, ViewId, ViewInfo,
+    CellColor, CellId, CellPending, ConnDescriptor, PaneId, RenderCell, ViewId, ViewInfo,
 };
 use crate::server::compositor::{
     build_top_border_content, draw_right_segments, draw_tmux_dividers, draw_tmux_tab_bar,
@@ -1433,14 +1433,101 @@ fn put_str(
     x
 }
 
+/// Why "go to tab" cannot leave the View for its focused cell, with what the
+/// refusal's notice and log line name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GotoRefusal {
+    NoCell,
+    Pending {
+        kind: CellPending,
+        cell: CellId,
+        conn: ConnId,
+    },
+    Exited {
+        conn: ConnId,
+        pane_id: PaneId,
+    },
+    NotConnected(ConnId),
+}
+
+/// The cell "go to tab" acts on: the focused cell of `view`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GotoCell {
+    pub cell: CellId,
+    pub conn: ConnId,
+    pub pane_id: PaneId,
+}
+
+/// Whether "go to tab" may ask `view`'s focused cell's server where its pane
+/// lives. Every refusal is decided here, before anything is sent, in the order
+/// the variants are listed: a pending cell is pending whatever its connection
+/// says. A session-visible cell is not refused: its tab is where the user would
+/// want to go.
+pub fn goto_cell_target(
+    view: &ClientView,
+    remote_connected: impl Fn(&str) -> bool,
+) -> Result<GotoCell, GotoRefusal> {
+    let cell = view.cells.get(view.focused).ok_or(GotoRefusal::NoCell)?;
+    if let Some(kind) = cell.pending {
+        return Err(GotoRefusal::Pending {
+            kind,
+            cell: cell.id,
+            conn: cell.conn.clone(),
+        });
+    }
+    if cell.exited {
+        return Err(GotoRefusal::Exited {
+            conn: cell.conn.clone(),
+            pane_id: cell.pane_id,
+        });
+    }
+    let remote_down = matches!(&cell.conn, ConnId::Remote(name) if !remote_connected(name));
+    if cell.disconnected || cell.unavailable.is_some() || remote_down {
+        return Err(GotoRefusal::NotConnected(cell.conn.clone()));
+    }
+    Ok(GotoCell {
+        cell: cell.id,
+        conn: cell.conn.clone(),
+        pane_id: cell.pane_id,
+    })
+}
+
+/// The fewest columns a notice keeps before the layout name is dropped for it.
+pub const NOTICE_MIN_COLS: usize = 8;
+
+/// How long a [`ViewNotice`] stays on the bar when nothing clears it sooner.
+pub const VIEW_NOTICE_TTL: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// A short message on one View's client-drawn bar, until `until`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewNotice {
+    pub view: ViewId,
+    pub text: String,
+    pub until: std::time::Instant,
+}
+
+fn fit_with_ellipsis(text: &str, room: usize) -> String {
+    if text.chars().count() <= room {
+        return text.to_string();
+    }
+    if room == 0 {
+        return String::new();
+    }
+    let mut out: String = text.chars().take(room - 1).collect();
+    out.push('\u{2026}');
+    out
+}
+
 /// The view's status bar as one row `cols` wide, laid out by
 /// [`draw_status_bar`]. For the client's own full-width bar; see
 /// `chrome::geometry::status_bar_owned`.
+#[allow(clippy::too_many_arguments)]
 pub fn status_bar_row(
     mode: &str,
     view_name: &str,
     cell_title: Option<&str>,
     layout_name: &str,
+    notice: Option<&str>,
     cols: u16,
     theme: &CompositorTheme,
 ) -> Vec<RenderCell> {
@@ -1458,6 +1545,7 @@ pub fn status_bar_row(
         view_name,
         cell_title,
         layout_name,
+        notice,
         theme,
     );
     buf.pop().unwrap_or_default()
@@ -1471,6 +1559,11 @@ pub fn status_bar_row(
 ///
 /// Takes an already-resolved [`CompositorTheme`] so the colors match the normal
 /// bar exactly (built from the same `ThemeConfig`).
+///
+/// A `notice` takes the place of the view name and cell title, cut with `…`
+/// to the columns left between the mode and the layout name; the layout name
+/// goes first when fewer than [`NOTICE_MIN_COLS`] would be left.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_status_bar(
     buf: &mut [Vec<RenderCell>],
     area: Rect,
@@ -1478,6 +1571,7 @@ pub fn draw_status_bar(
     view_name: &str,
     cell_title: Option<&str>,
     layout_name: &str,
+    notice: Option<&str>,
     theme: &CompositorTheme,
 ) {
     let cols = area.width as usize;
@@ -1513,6 +1607,29 @@ pub fn draw_status_bar(
         &mode_bg,
         true,
     );
+    if let Some(notice) = notice {
+        let mut segments = status_right_segments(None, layout_name, theme);
+        let right: usize = segments.iter().map(|s| s.text.chars().count()).sum();
+        // One spare column: `draw_right_segments` drops a right side that
+        // touches the left content.
+        let mut room = cols.saturating_sub(x + right + 1);
+        if room < NOTICE_MIN_COLS {
+            segments.clear();
+            room = cols.saturating_sub(x);
+        }
+        let text = fit_with_ellipsis(&format!(" {notice} "), room);
+        x = put_str(
+            row,
+            x,
+            cols,
+            &text,
+            &theme.status_bar_fg,
+            &theme.status_bar_bg,
+            true,
+        );
+        draw_right_segments(row, cols, x, &segments);
+        return;
+    }
     x = put_str(
         row,
         x,
@@ -1747,6 +1864,121 @@ mod tests {
     fn view_n(n: usize, layout: LayoutMode, focused: usize) -> ClientView {
         let cells: Vec<ViewCell> = (1..=n as PaneId).map(|id| cell_with(id, None)).collect();
         view_of(cells, layout, focused)
+    }
+
+    // -- Go to tab ------------------------------------------------------------
+
+    fn goto(view: &ClientView, connected: bool) -> Result<GotoCell, GotoRefusal> {
+        goto_cell_target(view, |_| connected)
+    }
+
+    fn one_cell(edit: impl FnOnce(&mut ViewCell)) -> ClientView {
+        let mut cell = cell_with(7, None);
+        cell.id = 3;
+        edit(&mut cell);
+        view_of(vec![cell], gridv(), 0)
+    }
+
+    fn mini() -> ConnId {
+        ConnId::Remote("mini".to_string())
+    }
+
+    #[test]
+    fn goto_refuses_a_view_with_no_cell() {
+        assert_eq!(
+            goto(&view_of(vec![], gridv(), 0), true),
+            Err(GotoRefusal::NoCell)
+        );
+    }
+
+    #[test]
+    fn goto_refuses_a_pending_cell_of_either_kind() {
+        for pending in [CellPending::Dormant, CellPending::Unverified] {
+            let v = one_cell(|c| c.pending = Some(pending));
+            assert_eq!(
+                goto(&v, true),
+                Err(GotoRefusal::Pending {
+                    kind: pending,
+                    cell: 3,
+                    conn: ConnId::Local
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn goto_refuses_an_exited_cell() {
+        let v = one_cell(|c| c.exited = true);
+        assert_eq!(
+            goto(&v, true),
+            Err(GotoRefusal::Exited {
+                conn: ConnId::Local,
+                pane_id: 7
+            })
+        );
+    }
+
+    #[test]
+    fn goto_refuses_a_cell_it_cannot_reach() {
+        let disconnected = one_cell(|c| c.disconnected = true);
+        assert_eq!(
+            goto(&disconnected, true),
+            Err(GotoRefusal::NotConnected(ConnId::Local))
+        );
+        let unavailable = one_cell(|c| c.unavailable = Some("not connected: mini".into()));
+        assert_eq!(
+            goto(&unavailable, true),
+            Err(GotoRefusal::NotConnected(ConnId::Local))
+        );
+        let remote = one_cell(|c| c.conn = mini());
+        assert_eq!(goto(&remote, false), Err(GotoRefusal::NotConnected(mini())));
+    }
+
+    #[test]
+    fn goto_accepts_healthy_local_remote_and_session_visible_cells() {
+        let local = one_cell(|_| {});
+        let want = |conn| GotoCell {
+            cell: 3,
+            conn,
+            pane_id: 7,
+        };
+        assert_eq!(
+            goto(&local, false),
+            Ok(want(ConnId::Local)),
+            "a local cell needs no remote"
+        );
+        let remote = one_cell(|c| c.conn = mini());
+        assert_eq!(goto(&remote, true), Ok(want(mini())));
+        let mut snap = snap_filled(2, 2, 'x');
+        snap.session_visible = true;
+        let visible = one_cell(|c| c.snapshot = Some(snap));
+        assert!(visible.cells[0].is_session_visible());
+        assert_eq!(goto(&visible, true), Ok(want(ConnId::Local)));
+    }
+
+    #[test]
+    fn goto_reports_pending_before_the_connection() {
+        let v = one_cell(|c| {
+            c.conn = mini();
+            c.pending = Some(CellPending::Unverified);
+            c.disconnected = true;
+            c.exited = true;
+        });
+        assert_eq!(
+            goto(&v, false),
+            Err(GotoRefusal::Pending {
+                kind: CellPending::Unverified,
+                cell: 3,
+                conn: mini()
+            })
+        );
+    }
+
+    #[test]
+    fn goto_acts_on_the_focused_cell() {
+        let mut v = view_of(vec![cell_with(1, None), cell_with(2, None)], gridv(), 1);
+        v.cells[0].exited = true;
+        assert_eq!(goto(&v, true).map(|g| g.pane_id), Ok(2));
     }
 
     // -- Mouse/visual mapping into a cell's content --------------------------
@@ -3407,6 +3639,7 @@ mod tests {
             "MyView",
             Some("alpha / Tab 1"),
             "grid",
+            None,
             &theme,
         );
         let bar: String = buf[a.height as usize - 1].iter().map(|c| c.c).collect();
@@ -3422,10 +3655,97 @@ mod tests {
         let a = area(40, 10);
         let mut buf = vec![vec![RenderCell::default(); a.width as usize]; a.height as usize];
         let theme = CompositorTheme::default();
-        draw_status_bar(&mut buf, a, "NORMAL", "Empty", None, "grid", &theme);
+        draw_status_bar(&mut buf, a, "NORMAL", "Empty", None, "grid", None, &theme);
         let bar: String = buf[a.height as usize - 1].iter().map(|c| c.c).collect();
         assert!(bar.contains("Empty"));
         assert!(bar.contains("grid"));
+    }
+
+    fn bar_text(row: &[RenderCell]) -> String {
+        row.iter().map(|c| c.c).collect()
+    }
+
+    #[test]
+    fn a_notice_sits_between_the_mode_and_the_layout_name() {
+        let theme = CompositorTheme::default();
+        let row = status_bar_row(
+            "NORMAL",
+            "MyView",
+            Some("alpha / Tab 1"),
+            "grid",
+            Some("go to tab: pane closed"),
+            80,
+            &theme,
+        );
+        let bar = bar_text(&row);
+        let mode = bar.find("[NORMAL]").expect("mode");
+        let notice = bar.find("go to tab: pane closed").expect("notice");
+        let layout = bar.rfind("grid").expect("layout");
+        assert!(mode < notice && notice < layout, "{bar:?}");
+        assert!(
+            !bar.contains("MyView"),
+            "the notice replaces the name: {bar:?}"
+        );
+        assert!(!bar.contains("alpha / Tab 1"), "and the title: {bar:?}");
+        let at = bar[..notice].chars().count();
+        assert!(row[at].bold, "the notice is bold");
+        assert_eq!(row[at].bg, theme.status_bar_bg);
+    }
+
+    #[test]
+    fn a_long_notice_is_cut_and_never_overwrites_the_mode() {
+        let theme = CompositorTheme::default();
+        let long = "go to tab: ".to_string() + &"x".repeat(200);
+        let row = status_bar_row("NORMAL", "V", None, "grid", Some(&long), 40, &theme);
+        let bar = bar_text(&row);
+        assert!(bar.starts_with(" [NORMAL] "), "{bar:?}");
+        assert!(bar.contains('\u{2026}'), "cut with an ellipsis: {bar:?}");
+        assert!(bar.trim_end().ends_with("grid"), "{bar:?}");
+        assert_eq!(row.len(), 40);
+    }
+
+    #[test]
+    fn a_narrow_bar_drops_the_layout_name_for_the_notice() {
+        let theme = CompositorTheme::default();
+        // " [NORMAL] " is 10 columns and " grid " 6, so 22 columns leave the
+        // notice 5 beside the layout name: fewer than NOTICE_MIN_COLS.
+        let row = status_bar_row(
+            "NORMAL",
+            "V",
+            None,
+            "grid",
+            Some("go to tab: busy"),
+            22,
+            &theme,
+        );
+        let bar = bar_text(&row);
+        assert!(!bar.contains("grid"), "{bar:?}");
+        assert!(bar.contains(" go to tab"), "{bar:?}");
+        assert!(bar.ends_with('\u{2026}'), "{bar:?}");
+    }
+
+    #[test]
+    fn no_notice_draws_the_bar_as_before() {
+        let theme = CompositorTheme::default();
+        let row = status_bar_row(
+            "NORMAL",
+            "MyView",
+            Some("alpha / Tab 1"),
+            "grid",
+            None,
+            80,
+            &theme,
+        );
+        let bar = bar_text(&row);
+        assert!(
+            bar.contains("MyView") && bar.contains("alpha / Tab 1"),
+            "{bar:?}"
+        );
+        assert!(bar.trim_end().ends_with("grid"), "{bar:?}");
+        assert!(
+            row[" [NORMAL] ".len()..].iter().all(|c| !c.bold),
+            "nothing past the mode label is bold without a notice"
+        );
     }
 
     // -- Border-style parity with a normal tab -------------------------------

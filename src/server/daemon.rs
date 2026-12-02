@@ -10618,6 +10618,7 @@ async fn handle_command(
             session,
             tab_index,
             pane_id,
+            hide_popup,
         } => {
             if refuse_missing_session(client_id, &session, state, clients).await {
                 log::info!("SessionSwitchPane: session '{session}' not found; the client stays");
@@ -10634,6 +10635,7 @@ async fn handle_command(
                 prev_frames,
             )
             .await;
+            let mut popup_hidden = false;
             {
                 let mut st = state.lock().await;
                 if let Err(e) = st.goto_tab(&session, tab_index) {
@@ -10655,7 +10657,18 @@ async fn handle_command(
                         // The tab's visible popup owns input, and hiding it
                         // returns input to `focused_pane`. Moving that here would
                         // send the user somewhere else when the popup closes, so
-                        // the switch lands on the tab and its popup only.
+                        // the switch lands on the tab and its popup only,
+                        // unless the requester asked for the popup to be hidden.
+                        // Hiding here, under the same lock as the focus move, is
+                        // what keeps another client's `PopupToggle` from landing
+                        // between the two.
+                        if tab.popup_visible && hide_popup {
+                            tab.popup_visible = false;
+                            popup_hidden = true;
+                            log::debug!(
+                                "SessionSwitchPane: popup of tab {tab_index} of '{session}' hidden"
+                            );
+                        }
                         if tab.popup_visible {
                             log::debug!(
                                 "SessionSwitchPane: tab {tab_index} of '{session}' has its popup up, pane {pane_id} is not focused"
@@ -10687,17 +10700,41 @@ async fn handle_command(
             // Invalidate all attached clients' baselines to force a fresh full
             // render.
             invalidate_session_baselines(&session, clients, prev_frames).await;
-            send_full_render_to_client(
-                client_id,
-                &session,
-                state,
-                panes,
-                clients,
-                config,
-                prev_frames,
-                RenderCtx::default(),
-            )
-            .await;
+            // The popup was the tab's, so it is gone for every client of the
+            // session and their input now reaches the layout; a bystander still
+            // painting it would be typing blind.
+            if popup_hidden {
+                // The requester must see where it landed even when it is
+                // scrolled in that pane, which the broadcast skips.
+                let skipped =
+                    broadcast_full_render(&session, state, panes, clients, config, prev_frames)
+                        .await;
+                if skipped.contains(&client_id) {
+                    send_full_render_to_client(
+                        client_id,
+                        &session,
+                        state,
+                        panes,
+                        clients,
+                        config,
+                        prev_frames,
+                        RenderCtx::default(),
+                    )
+                    .await;
+                }
+            } else {
+                send_full_render_to_client(
+                    client_id,
+                    &session,
+                    state,
+                    panes,
+                    clients,
+                    config,
+                    prev_frames,
+                    RenderCtx::default(),
+                )
+                .await;
+            }
         }
         RemuxCommand::TabCloseByIndex {
             session: target_session,
@@ -16826,6 +16863,8 @@ async fn send_full_render_to_client(
     pf.insert(client_id, stored);
 }
 
+/// Returns the clients it left out because the pane that owns their input is
+/// scrolled, so a caller that must reach one of them can send it its own frame.
 async fn broadcast_full_render(
     session_name: &str,
     state: &Arc<Mutex<ServerState>>,
@@ -16833,7 +16872,7 @@ async fn broadcast_full_render(
     clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
     config: &Arc<Config>,
     prev_frames: &PrevFrameCache,
-) {
+) -> Vec<u64> {
     let (cols, rows, mode, pin, selection, si, client_count, naming, theme) = {
         let cls = clients.lock().await;
         let attached: Vec<_> = cls
@@ -16841,7 +16880,7 @@ async fn broadcast_full_render(
             .filter(|c| c.session_name.as_deref() == Some(session_name))
             .collect();
         if attached.is_empty() {
-            return;
+            return Vec::new();
         }
         let count = attached.len();
         let cols = attached.iter().map(|c| c.cols).min().unwrap_or(80);
@@ -16993,6 +17032,7 @@ async fn broadcast_full_render(
     };
 
     let mut per_client: Vec<(u64, bool)> = Vec::new();
+    let mut skipped: Vec<u64> = Vec::new();
     let targets: Vec<(u64, mpsc::UnboundedSender<ServerMessage>, bool, bool)> = {
         let mut cls = clients.lock().await;
         let mut shared = Vec::new();
@@ -17002,6 +17042,7 @@ async fn broadcast_full_render(
             }
             sweep_mirror_pin(*id, c, at);
             if input_target.is_some_and(|fp| clamped_scroll(c, fp) != 0) {
+                skipped.push(*id);
                 continue;
             }
             let force_full = c.needs_full_render;
@@ -17084,6 +17125,7 @@ async fn broadcast_full_render(
         )
         .await;
     }
+    skipped
 }
 
 /// Refresh the name of every pane in the session's active tab that the user
@@ -22282,6 +22324,7 @@ mod popup_tests {
             session: "main".to_string(),
             tab_index: 0,
             pane_id: left,
+            hide_popup: false,
         };
 
         // Each action does move the focus while no popup is up, so a pass below
@@ -22327,6 +22370,183 @@ mod popup_tests {
             "input is back on the middle pane"
         );
         drop(st);
+        rig.finish().await;
+    }
+
+    fn switch_pane(pane_id: PaneId, hide_popup: bool) -> RemuxCommand {
+        RemuxCommand::SessionSwitchPane {
+            session: "main".to_string(),
+            tab_index: 0,
+            pane_id,
+            hide_popup,
+        }
+    }
+
+    fn frames_in(rx: &mut mpsc::UnboundedReceiver<ServerMessage>) -> usize {
+        let mut frames = 0;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(
+                msg,
+                ServerMessage::FullRender { .. } | ServerMessage::RenderDiff { .. }
+            ) {
+                frames += 1;
+            }
+        }
+        frames
+    }
+
+    /// Tab 0 split into `(left, middle)`, middle focused, with its popup up.
+    async fn two_panes_popup_up(rig: &Rig, cwd: &std::path::Path) -> (PaneId, PaneId, PaneId) {
+        let left = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
+        let middle = rig.split(cwd).await;
+        rig.command(RemuxCommand::PopupToggle(None)).await;
+        let popup = rig.popup_of(0).await.expect("popup");
+        assert!(rig.state.lock().await.sessions["main"].tabs[0].popup_visible);
+        (left, middle, popup)
+    }
+
+    #[tokio::test]
+    async fn a_switch_with_hide_popup_hides_the_popup_and_focuses_the_pane() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
+        let (left, _, popup) = two_panes_popup_up(&rig, dir.path()).await;
+
+        rig.command(switch_pane(left, true)).await;
+        let st = rig.state.lock().await;
+        let tab = &st.sessions["main"].tabs[0];
+        assert!(!tab.popup_visible);
+        assert_eq!(tab.popup_pane, Some(popup), "hidden, not taken");
+        assert_eq!(tab.focused_pane, left);
+        assert_eq!(tab.input_target(), left);
+        drop(st);
+        assert!(
+            rig.panes.lock().await.contains_key(&popup),
+            "the popup's pty is kept"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_switch_without_hide_popup_still_lands_on_the_popup() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
+        let (left, middle, popup) = two_panes_popup_up(&rig, dir.path()).await;
+
+        rig.command(switch_pane(left, false)).await;
+        let st = rig.state.lock().await;
+        let tab = &st.sessions["main"].tabs[0];
+        assert!(tab.popup_visible);
+        assert_eq!(tab.popup_pane, Some(popup));
+        assert_eq!(tab.focused_pane, middle);
+        drop(st);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_hide_popup_switch_to_a_pane_not_in_the_tab_hides_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
+        let (_, middle, popup) = two_panes_popup_up(&rig, dir.path()).await;
+
+        rig.command(switch_pane(popup + 1000, true)).await;
+        let st = rig.state.lock().await;
+        let tab = &st.sessions["main"].tabs[0];
+        assert!(tab.popup_visible);
+        assert_eq!(tab.focused_pane, middle);
+        drop(st);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn hiding_the_popup_sends_every_client_of_the_session_one_frame() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
+        let mut other = rig.add_client(2, 100, 30, Some((50, 10))).await;
+        let (left, middle, _) = two_panes_popup_up(&rig, dir.path()).await;
+        rig.drain_until_quiet().await;
+        frames_in(&mut other);
+
+        rig.command(switch_pane(middle, false)).await;
+        assert_eq!(
+            frames_in(&mut rig.rx),
+            1,
+            "the control: the requester's frame"
+        );
+        assert_eq!(frames_in(&mut other), 0, "the control: no bystander frame");
+
+        rig.command(switch_pane(left, true)).await;
+        assert_eq!(frames_in(&mut rig.rx), 1, "the requester gets one frame");
+        assert_eq!(frames_in(&mut other), 1, "the bystander is told");
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn hiding_the_popup_still_sends_a_frame_to_a_requester_scrolled_in_the_target_pane() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
+        let (left, _, _) = two_panes_popup_up(&rig, dir.path()).await;
+        {
+            let mut ps = rig.panes.lock().await;
+            let lines: String = (0..80).map(|i| format!("line {i}\r\n")).collect();
+            ps.get_mut(&left)
+                .unwrap()
+                .screen
+                .process_output(lines.as_bytes());
+        }
+        rig.clients
+            .lock()
+            .await
+            .get_mut(&CLIENT)
+            .unwrap()
+            .set_scroll(left, 3);
+        rig.drain_until_quiet().await;
+
+        rig.command(switch_pane(left, true)).await;
+        assert_eq!(
+            rig.state.lock().await.sessions["main"].tabs[0].focused_pane,
+            left
+        );
+        assert_eq!(
+            frames_in(&mut rig.rx),
+            1,
+            "the scrolled requester sees the hide"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_pin_ended_by_the_popup_stays_ended_after_the_hide_and_can_be_rearmed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
+        let left = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
+        let middle = rig.split(dir.path()).await;
+        rig.message(set_mirror(true, 1)).await;
+        assert_eq!(rig.mirror_states(), vec![(true, 1)]);
+        rig.command(RemuxCommand::PopupToggle(None)).await;
+        assert_eq!(
+            rig.mirror_states(),
+            vec![(false, 1)],
+            "the popup ends the pin"
+        );
+
+        rig.command(switch_pane(left, true)).await;
+        assert_eq!(rig.clients.lock().await[&CLIENT].mirror, None);
+        assert_eq!(rig.mirror_states(), vec![], "nothing revived");
+
+        rig.typed_into().await;
+        rig.message(set_mirror(true, 2)).await;
+        assert_eq!(rig.mirror_states(), vec![(true, 2)]);
+        rig.message(ClientMessage::Input {
+            data: b"x".to_vec(),
+        })
+        .await;
+        let mut tab = vec![left, middle];
+        tab.sort_unstable();
+        assert_eq!(
+            rig.typed_into().await,
+            tab,
+            "the tab's panes, never the popup"
+        );
         rig.finish().await;
     }
 
@@ -23454,6 +23674,7 @@ mod popup_tests {
                         session: "other".to_string(),
                         tab_index: 0,
                         pane_id,
+                        hide_popup: false,
                     })
                     .await
                 }
@@ -25083,6 +25304,7 @@ mod popup_tests {
             session: "main".to_string(),
             tab_index: 0,
             pane_id: left,
+            hide_popup: false,
         })
         .await;
 
@@ -25106,6 +25328,7 @@ mod popup_tests {
             session: "main".to_string(),
             tab_index: 0,
             pane_id: middle,
+            hide_popup: false,
         })
         .await;
 

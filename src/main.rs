@@ -1416,11 +1416,15 @@ async fn switch_to_target(
             tab_index: *tab_index,
         }),
         JumpTarget::Pane {
-            tab_index, pane_id, ..
+            tab_index,
+            pane_id,
+            hide_popup,
+            ..
         } => Some(RemuxCommand::SessionSwitchPane {
             session: session.clone(),
             tab_index: *tab_index,
             pane_id: *pane_id,
+            hide_popup: *hide_popup,
         }),
     };
     if let Some(cmd) = narrow {
@@ -1438,6 +1442,39 @@ async fn switch_to_target(
     }
     record_switch(current_attached, previous_attached, server, session);
     Ok(())
+}
+
+/// What the session tree from `src` makes of a waiting "go to tab".
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GotoResolve {
+    /// The View or its focused cell changed since the key: drop it quietly.
+    ViewChanged,
+    NotInTab,
+    /// Jump there, hiding the tab's popup.
+    Jump(JumpTarget),
+}
+
+/// Resolve `pending` against a session tree that came from its connection.
+/// `focused` is the View on screen and its focused cell, `(view id, cell id)`.
+fn resolve_view_goto(
+    pending: &PendingGoto,
+    focused: Option<(ViewId, crate::protocol::CellId)>,
+    folders: &[crate::protocol::FolderTreeEntry],
+    unfiled: &[crate::protocol::SessionTreeEntry],
+) -> GotoResolve {
+    if focused != Some((pending.view, pending.cell)) {
+        return GotoResolve::ViewChanged;
+    }
+    match crate::client::tree_model::locate_pane(folders, unfiled, pending.pane_id) {
+        None => GotoResolve::NotInTab,
+        Some((session, tab_index)) => GotoResolve::Jump(JumpTarget::Pane {
+            conn: pending.conn.clone(),
+            session,
+            tab_index,
+            pane_id: pending.pane_id,
+            hide_popup: true,
+        }),
+    }
 }
 
 /// Go to `target`, which a menu or a tree named, once it is known to exist.
@@ -1516,7 +1553,11 @@ async fn request_jump(
         }
     }
     mgr.send(&conn, ClientMessage::ListSessions).await?;
-    *attach_check = Some(AttachCheck::Jump { target, then });
+    *attach_check = Some(AttachCheck::Jump {
+        target,
+        then,
+        origin_view: *active_view_id,
+    });
     Ok(false)
 }
 
@@ -2593,6 +2634,10 @@ enum AttachCheck {
     Jump {
         target: JumpTarget,
         then: Option<RemuxCommand>,
+        /// The View on screen when the jump was asked for. The reply can
+        /// arrive after the user left it or entered another, and then the jump
+        /// is stale and must not pull them out of what they are looking at.
+        origin_view: Option<ViewId>,
     },
     /// A jump on the foreground server, already attached and recorded. A refusal
     /// leaves the client on the session it was on, so the names go back to what
@@ -2642,6 +2687,33 @@ impl AttachCheck {
 /// Re-attach the session behind a closed View, and ask for the session list that
 /// shows whether the name was still good. Without a known session there is
 /// nothing to re-attach, and a pending local fallback will attach by itself.
+/// What a waiting jump does with the `SessionList` from its target server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JumpSettle {
+    /// The View on screen is not the one the jump was asked from.
+    ViewChanged,
+    SessionGone,
+    Switch,
+}
+
+/// The View is compared before the session: a jump the user has moved on
+/// from is dropped quietly even when its session is also gone, because its
+/// notice would land on a View it was never asked from.
+fn settle_jump(
+    session: &str,
+    origin_view: Option<ViewId>,
+    active_view_id: Option<ViewId>,
+    live: &[String],
+) -> JumpSettle {
+    if origin_view != active_view_id {
+        JumpSettle::ViewChanged
+    } else if live.iter().any(|s| s == session) {
+        JumpSettle::Switch
+    } else {
+        JumpSettle::SessionGone
+    }
+}
+
 async fn reattach_after_view(
     mgr: &mut ConnectionManager,
     current_attached: &Option<(ConnId, String)>,
@@ -3225,6 +3297,136 @@ fn toggled_border_style(style: &crate::config::BorderStyle) -> crate::config::Bo
     }
 }
 
+/// Put `text` on `view`'s bar for [`VIEW_NOTICE_TTL`], replacing any notice
+/// already showing. With no View on screen there is no client-drawn bar, so
+/// nothing is set. Returns whether it was, for the caller to repaint.
+///
+/// [`VIEW_NOTICE_TTL`]: crate::client::view::VIEW_NOTICE_TTL
+fn show_view_notice(
+    input: &mut InputHandler,
+    view: Option<&crate::client::view::ClientView>,
+    text: impl Into<String>,
+) -> bool {
+    let Some(view) = view else {
+        return false;
+    };
+    input.view_notice = Some(crate::client::view::ViewNotice {
+        view: view.id,
+        text: text.into(),
+        until: Instant::now() + crate::client::view::VIEW_NOTICE_TTL,
+    });
+    true
+}
+
+/// How long "go to tab" waits for the cell's server to send its session tree.
+const GOTO_TREE_WAIT: Duration = Duration::from_secs(3);
+
+/// A "go to tab" waiting for the session tree of the cell's own connection.
+#[derive(Debug, Clone)]
+struct PendingGoto {
+    view: ViewId,
+    cell: crate::protocol::CellId,
+    conn: ConnId,
+    pane_id: crate::protocol::PaneId,
+    asked: Instant,
+}
+
+/// How a connection is named in a notice.
+fn conn_label(conn: &ConnId) -> String {
+    match conn {
+        ConnId::Local => "local".to_string(),
+        ConnId::Remote(name) => name.clone(),
+    }
+}
+
+fn not_connected_notice(conn: &ConnId) -> String {
+    match conn {
+        ConnId::Local => "go to tab: local server not connected".to_string(),
+        ConnId::Remote(name) => format!("go to tab: remote {name} not connected"),
+    }
+}
+
+/// Ask `cell`'s own connection where its pane lives, for a "go to tab" from
+/// `view`, the View on screen; the tree's arrival does the rest
+/// ([`resolve_view_goto`]). A failed send shows the `not connected` notice
+/// and never ends the client. The caller repaints the View.
+async fn ask_view_goto(
+    mgr: &mut ConnectionManager,
+    input: &mut InputHandler,
+    view: &crate::client::view::ClientView,
+    cell: crate::client::view::GotoCell,
+    pending_goto: &mut Option<PendingGoto>,
+) {
+    if let Err(e) = mgr.send(&cell.conn, ClientMessage::ListSessionTree).await {
+        log::warn!(
+            "view goto: asking {:?} for the tree failed: {e:#}",
+            cell.conn
+        );
+        *pending_goto = None;
+        show_view_notice(input, Some(view), not_connected_notice(&cell.conn));
+        return;
+    }
+    log::debug!(
+        "view goto: asked {:?} for the tree, pane {}",
+        cell.conn,
+        cell.pane_id
+    );
+    *pending_goto = Some(PendingGoto {
+        view: view.id,
+        cell: cell.cell,
+        conn: cell.conn,
+        pane_id: cell.pane_id,
+        asked: Instant::now(),
+    });
+}
+
+/// "Go to tab" on the focused cell of `view`, the View on screen: refuse it
+/// with a notice, or [`ask_view_goto`]. The caller repaints the View.
+async fn begin_view_goto(
+    mgr: &mut ConnectionManager,
+    input: &mut InputHandler,
+    view: Option<&crate::client::view::ClientView>,
+    pending_goto: &mut Option<PendingGoto>,
+) {
+    use crate::client::view::{goto_cell_target, GotoRefusal};
+    use crate::protocol::CellPending;
+    let Some(view) = view else {
+        log::debug!("view goto: refused, not in a view");
+        return;
+    };
+    let target = goto_cell_target(view, |name| {
+        mgr.remote_state(name) == RemoteState::Connected
+    });
+    let notice = match target {
+        Ok(cell) => {
+            ask_view_goto(mgr, input, view, cell, pending_goto).await;
+            return;
+        }
+        Err(GotoRefusal::NoCell) => {
+            log::warn!("view goto: refused, the view has no cell");
+            "go to tab: this view has no cells".to_string()
+        }
+        Err(GotoRefusal::Pending { kind, cell, conn }) => {
+            log::warn!("view goto: refused, cell {cell} is pending ({kind:?})");
+            match kind {
+                CellPending::Dormant => "go to tab: session not restored".to_string(),
+                CellPending::Unverified => {
+                    format!("go to tab: {} not checked yet", conn_label(&conn))
+                }
+            }
+        }
+        Err(GotoRefusal::Exited { conn, pane_id }) => {
+            log::warn!("view goto: refused, pane {pane_id} on {conn:?} has exited");
+            "go to tab: pane closed".to_string()
+        }
+        Err(GotoRefusal::NotConnected(conn)) => {
+            log::warn!("view goto: refused, {conn:?} is not connected");
+            not_connected_notice(&conn)
+        }
+    };
+    show_view_notice(input, Some(view), notice);
+}
+
 /// Composite the given active View into a full-screen frame and paint it,
 /// re-laying any active overlay on top. Used by every code path that changes
 /// what a live view shows (a fresh `PaneContent` snapshot, focus movement,
@@ -3286,6 +3488,11 @@ fn paint_view(
         Mode::Search => "SEARCH",
         Mode::SessionManager => "SESSION_MANAGER",
     };
+    let notice = input
+        .view_notice
+        .as_ref()
+        .filter(|n| n.view == view.id)
+        .map(|n| n.text.as_str());
     let mut composed =
         crate::client::view::composite(view, area, compositor_theme, mode, border_style);
     let cell_title = view
@@ -3306,6 +3513,7 @@ fn paint_view(
         &view_name,
         cell_title,
         view.layout_name(),
+        notice,
         compositor_theme,
     );
     // Show the terminal cursor at the focused cell's source cursor position (if
@@ -3334,6 +3542,7 @@ fn paint_view(
             &view_name,
             cell_title,
             view.layout_name(),
+            notice,
             cols,
             compositor_theme,
         )
@@ -5040,6 +5249,7 @@ async fn run_client_loop(
     // `pending_panes` when the tree arrives, and complete the add once the user
     // picks a target view in the picker overlay.
     let mut pending_view_add = false;
+    let mut pending_goto: Option<PendingGoto> = None;
     // Panes waiting to be added to a view once the user picks a target in the
     // picker. The `w a` path resolves exactly one (the focused pane, via a tree
     // round-trip); the session-manager "add to view" path fills it directly with
@@ -5113,6 +5323,29 @@ async fn run_client_loop(
     // Whether the right button went down on something that got the press, so
     // its release is forwarded and a release with no such press is not.
     let mut right_down = false;
+    // Repaint the View on screen, if any. A failed repaint is logged: the
+    // callers are notice changes, which must never end the client.
+    macro_rules! repaint_active_view {
+        () => {
+            if let Some(av) = active_view {
+                if let Err(e) = paint_view(
+                    &mut renderer,
+                    &chrome,
+                    &views[av],
+                    &input,
+                    &whichkey,
+                    &theme,
+                    &compositor_theme,
+                    &view_border_style,
+                    &which_key_position,
+                    viewport_top,
+                    focused_pane_rect.as_ref(),
+                ) {
+                    log::warn!("view: repainting the View failed: {e}");
+                }
+            }
+        };
+    }
     // What a key or a click did to the open context menu: repaint, close, or
     // close and run the chosen row. A macro because it reads a dozen of this
     // loop's locals, which a function would take as a dozen parameters.
@@ -5324,6 +5557,19 @@ async fn run_client_loop(
             )
             .await;
         }
+        if pending_goto
+            .as_ref()
+            .is_some_and(|p| Some(p.view) != active_view_id)
+        {
+            pending_goto = None;
+        }
+        if input
+            .view_notice
+            .as_ref()
+            .is_some_and(|n| Some(n.view) != active_view_id)
+        {
+            input.view_notice = None;
+        }
         for n in notifier.tick(std::time::Instant::now()) {
             crate::client::notify::deliver(&n, notifier.config());
         }
@@ -5347,7 +5593,31 @@ async fn run_client_loop(
         let verify_wait = verifier
             .next_deadline()
             .map(|due| due.saturating_duration_since(Instant::now()));
+        let notice_wait = input
+            .view_notice
+            .as_ref()
+            .map(|n| n.until.saturating_duration_since(Instant::now()));
+        let goto_wait = pending_goto
+            .as_ref()
+            .map(|p| (p.asked + GOTO_TREE_WAIT).saturating_duration_since(Instant::now()));
         tokio::select! {
+            // A "go to tab" whose cell's server sent no tree in time. A tree
+            // that arrives later finds nothing waiting.
+            _ = tokio::time::sleep(goto_wait.unwrap_or_default()), if goto_wait.is_some() => {
+                if let Some(p) = pending_goto.take() {
+                    log::warn!("view goto: dropped, no answer in time");
+                    let text = format!("go to tab: no answer from {}", conn_label(&p.conn));
+                    if show_view_notice(&mut input, active_view.map(|av| &views[av]), text) {
+                        repaint_active_view!();
+                    }
+                }
+            }
+            // A View notice that has lived its time. It must go without
+            // waiting for any other event to repaint the bar.
+            _ = tokio::time::sleep(notice_wait.unwrap_or_default()), if notice_wait.is_some() => {
+                input.view_notice = None;
+                repaint_active_view!();
+            }
             // A remote that has not answered a tree request in time. The pass
             // asks it again, or drops it so that it is redialled.
             _ = tokio::time::sleep(verify_wait.unwrap_or_default()), if verify_wait.is_some() => {
@@ -5367,6 +5637,11 @@ async fn run_client_loop(
                     Some(Ok(crossterm::event::Event::Key(key)))
                         if key.kind == KeyEventKind::Press =>
                     {
+                        // Any key ends a notice before it is handled, so a key
+                        // that refuses again shows a fresh one.
+                        if input.view_notice.take().is_some() {
+                            repaint_active_view!();
+                        }
                         // An open context menu is modal and owns every key. It
                         // sits ahead of the sidebar key gate below, which would
                         // otherwise hand j/k/Enter/Esc to a focused panel.
@@ -6928,7 +7203,7 @@ async fn run_client_loop(
                                             &mut current_attached,
                                             &mut previous_attached,
                                             &mut attach_check,
-                                            JumpTarget::Pane { conn: server, session, tab_index, pane_id },
+                                            JumpTarget::Pane { conn: server, session, tab_index, pane_id, hide_popup: false },
                                             None,
                                         ).await?;
                                     }
@@ -7862,6 +8137,30 @@ async fn run_client_loop(
                                     .await?;
                                 }
                             }
+                            InputAction::ViewGotoTab => {
+                                if whichkey.visible {
+                                    whichkey.hide();
+                                    renderer.clear_overlay()?;
+                                }
+                                // The prefix told the server COMMAND, and a View
+                                // hides its bar until the View is left.
+                                if let Err(e) = mgr
+                                    .send_foreground(ClientMessage::ModeChanged {
+                                        mode: "NORMAL".to_string(),
+                                    })
+                                    .await
+                                {
+                                    log::warn!("view goto: telling the server the mode failed: {e}");
+                                }
+                                begin_view_goto(
+                                    mgr,
+                                    &mut input,
+                                    active_view.map(|av| &views[av]),
+                                    &mut pending_goto,
+                                )
+                                .await;
+                                repaint_active_view!();
+                            }
                             InputAction::MirrorExit => {
                                 end_mirror("esc", &mut input, &mut mirror_scope, &mut mirror_seqs, mgr).await;
                                 if let Some(av) = active_view {
@@ -8046,6 +8345,11 @@ async fn run_client_loop(
                         }
                     }
                     Some(Ok(crossterm::event::Event::Mouse(mouse))) => {
+                        if matches!(mouse.kind, MouseEventKind::Down(_))
+                            && input.view_notice.take().is_some()
+                        {
+                            repaint_active_view!();
+                        }
                         // An open context menu is over everything, the popup
                         // included, so it is asked first. A press outside it
                         // closes it and then acts as if the menu had not been
@@ -9156,6 +9460,14 @@ async fn run_client_loop(
                         // generation on. A superseded transport's `Closed` says
                         // nothing about the remote's current connection.
                         let current = mgr.is_current_generation(&src, generation);
+                        if current {
+                            if let Some(p) = pending_goto.take_if(|p| p.conn == src) {
+                                log::warn!("view goto: dropped, {:?} closed", p.conn);
+                                if show_view_notice(&mut input, active_view.map(|av| &views[av]), not_connected_notice(&p.conn)) {
+                                    repaint_active_view!();
+                                }
+                            }
+                        }
                         if current
                             && matches!(&mirror_scope, Some(MirrorScope::Tab { conn }) if *conn == src)
                         {
@@ -9490,8 +9802,11 @@ async fn run_client_loop(
                                     );
                                 }
                             }
-                            Some(AttachCheck::Jump { target, then }) => {
-                                if live.iter().any(|s| s == target.session()) {
+                            Some(AttachCheck::Jump { target, then, origin_view }) => match settle_jump(target.session(), origin_view, active_view_id, &live) {
+                                JumpSettle::ViewChanged => {
+                                    log::info!("jump to {target:?}: dropped, the view changed");
+                                }
+                                JumpSettle::Switch => {
                                     let conn = target.conn().clone();
                                     chrome.leave_sidebar();
                                     switch_to_target(
@@ -9511,10 +9826,15 @@ async fn run_client_loop(
                                     if let Some(cmd) = then {
                                         mgr.send(&conn, ClientMessage::Command(cmd)).await?;
                                     }
-                                } else {
-                                    log::info!("jump to {target:?}: dropped, the session is gone");
                                 }
-                            }
+                                JumpSettle::SessionGone => {
+                                    log::info!("jump to {target:?}: dropped, the session is gone");
+                                    let text = format!("jump: session {} is gone", target.session());
+                                    if show_view_notice(&mut input, active_view.map(|av| &views[av]), text) {
+                                        repaint_active_view!();
+                                    }
+                                }
+                            },
                             Some(AttachCheck::Jumped { conn, session, before }) => {
                                 let refused = !live.contains(&session)
                                     && current_attached
@@ -9999,6 +10319,59 @@ async fn run_client_loop(
                             }
                             // Consumed: don't let a later tree re-resolve it.
                             pending_view_add = false;
+                        }
+                        // Any tree from the cell's own connection answers a
+                        // waiting "go to tab", a push as much as the reply.
+                        if let Some(p) = pending_goto.take_if(|p| p.conn == src) {
+                            let focused = active_view
+                                .map(|av| &views[av])
+                                .and_then(|v| v.cells.get(v.focused).map(|c| (v.id, c.id)));
+                            match resolve_view_goto(&p, focused, &folders, &unfiled) {
+                                GotoResolve::ViewChanged => {
+                                    log::warn!("view goto: dropped, the view changed");
+                                }
+                                GotoResolve::NotInTab => {
+                                    log::warn!("view goto: dropped, pane {} is in no tab", p.pane_id);
+                                    if show_view_notice(&mut input, active_view.map(|av| &views[av]), "go to tab: pane is not in a tab") {
+                                        repaint_active_view!();
+                                    }
+                                }
+                                GotoResolve::Jump(target) => {
+                                    if let JumpTarget::Pane { session, tab_index, .. } = &target {
+                                        log::debug!(
+                                            "view goto: pane {} is in session={session:?} tab_index={tab_index} on {src:?}",
+                                            p.pane_id
+                                        );
+                                    }
+                                    if attach_check.as_ref().is_some_and(AttachCheck::owes_attach) {
+                                        log::debug!("jump to {target:?}: dropped, an attach is still being settled");
+                                        if show_view_notice(&mut input, active_view.map(|av| &views[av]), "go to tab: busy, try again") {
+                                            repaint_active_view!();
+                                        }
+                                    } else if let Err(e) = request_jump(
+                                        mgr,
+                                        &mut renderer,
+                                        &mut chrome,
+                                        &views,
+                                        &mut active_view,
+                                        &mut active_view_id,
+                                        &mut mouse_grab,
+                                        &mut last_local_session,
+                                        &mut current_attached,
+                                        &mut previous_attached,
+                                        &mut attach_check,
+                                        target,
+                                        None,
+                                    )
+                                    .await
+                                    {
+                                        log::warn!("view goto: the jump failed: {e:#}");
+                                        if show_view_notice(&mut input, active_view.map(|av| &views[av]), not_connected_notice(&src)) {
+                                            repaint_active_view!();
+                                        }
+                                    }
+                                }
+                            }
                         }
                         // The agent switcher marks the pane the user is in, by
                         // the same walk that feeds the agents panel's mark.
@@ -10983,6 +11356,80 @@ async fn run_client_loop(
 
 #[cfg(test)]
 mod tests {
+    mod view_goto {
+        use super::super::*;
+        use crate::protocol::{PaneTreeEntry, SessionTreeEntry, TabTreeEntry};
+
+        fn pending(conn: ConnId) -> PendingGoto {
+            PendingGoto {
+                view: 4,
+                cell: 9,
+                conn,
+                pane_id: 21,
+                asked: Instant::now(),
+            }
+        }
+
+        fn tree() -> Vec<SessionTreeEntry> {
+            let tab = |id: u64, panes: &[u64]| TabTreeEntry {
+                id,
+                name: format!("Tab {id}"),
+                panes: panes
+                    .iter()
+                    .map(|&p| PaneTreeEntry {
+                        id: p,
+                        name: String::new(),
+                        is_focused: false,
+                        cwd: None,
+                    })
+                    .collect(),
+                is_active: false,
+            };
+            vec![SessionTreeEntry {
+                name: "beta".to_string(),
+                tabs: vec![tab(1, &[20]), tab(2, &[21, 22])],
+                client_count: 0,
+                is_current: false,
+            }]
+        }
+
+        #[test]
+        fn a_tree_for_a_view_or_cell_that_changed_is_dropped() {
+            let p = pending(ConnId::Local);
+            for focused in [None, Some((5, 9)), Some((4, 8))] {
+                assert_eq!(
+                    resolve_view_goto(&p, focused, &[], &tree()),
+                    GotoResolve::ViewChanged
+                );
+            }
+        }
+
+        #[test]
+        fn a_pane_in_no_tab_is_refused() {
+            let mut p = pending(ConnId::Local);
+            p.pane_id = 99;
+            assert_eq!(
+                resolve_view_goto(&p, Some((4, 9)), &[], &tree()),
+                GotoResolve::NotInTab
+            );
+        }
+
+        #[test]
+        fn the_jump_names_the_panes_tab_on_the_cells_connection_and_hides_a_popup() {
+            let mini = ConnId::Remote("mini".to_string());
+            assert_eq!(
+                resolve_view_goto(&pending(mini.clone()), Some((4, 9)), &[], &tree()),
+                GotoResolve::Jump(JumpTarget::Pane {
+                    conn: mini,
+                    session: "beta".to_string(),
+                    tab_index: 1,
+                    pane_id: 21,
+                    hide_popup: true,
+                })
+            );
+        }
+    }
+
     /// Under a live mirror pin every `Input` this client sends reaches every
     /// pane of the tab, so each producer of one has to be a deliberate choice.
     /// The four are a typed key, `SendKey` from a single action, `SendKey`
@@ -11293,7 +11740,12 @@ mod tests {
                 conn: conn.clone(),
                 session: session.clone(),
             };
-            assert!(!AttachCheck::Jump { target, then: None }.owes_attach());
+            assert!(!AttachCheck::Jump {
+                target,
+                then: None,
+                origin_view: None
+            }
+            .owes_attach());
             let before = Box::new(SessionNames {
                 current: None,
                 previous: None,
@@ -11308,6 +11760,40 @@ mod tests {
         }
 
         #[test]
+        fn a_waiting_jump_is_dropped_when_the_view_on_screen_changed() {
+            let live = vec!["beta".to_string()];
+            assert_eq!(
+                settle_jump("beta", Some(4), Some(4), &live),
+                JumpSettle::Switch
+            );
+            assert_eq!(settle_jump("beta", None, None, &live), JumpSettle::Switch);
+            assert_eq!(
+                settle_jump("gone", Some(4), Some(4), &live),
+                JumpSettle::SessionGone
+            );
+            assert_eq!(
+                settle_jump("beta", Some(4), Some(5), &live),
+                JumpSettle::ViewChanged,
+                "another View"
+            );
+            assert_eq!(
+                settle_jump("beta", Some(4), None, &live),
+                JumpSettle::ViewChanged,
+                "the View was left"
+            );
+            assert_eq!(
+                settle_jump("beta", None, Some(5), &live),
+                JumpSettle::ViewChanged,
+                "a View was entered"
+            );
+            assert_eq!(
+                settle_jump("gone", Some(4), Some(5), &live),
+                JumpSettle::ViewChanged,
+                "the view wins"
+            );
+        }
+
+        #[test]
         fn a_deferred_jump_is_settled_by_its_target_server() {
             let far = ConnId::Remote("far".to_string());
             let target = JumpTarget::Tab {
@@ -11315,7 +11801,11 @@ mod tests {
                 session: "r1".to_string(),
                 tab_index: 1,
             };
-            let mut check = Some(AttachCheck::Jump { target, then: None });
+            let mut check = Some(AttachCheck::Jump {
+                target,
+                then: None,
+                origin_view: None,
+            });
             assert_eq!(check.as_ref().map(AttachCheck::conn), Some(&far));
             let mut creating = None;
             forget_pending_on(&far, &mut check, &mut creating);
