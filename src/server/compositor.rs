@@ -4435,7 +4435,10 @@ mod divider_band_tests {
 
     #[test]
     fn every_band_cell_is_a_border_the_compositor_drew() {
+        let mut stacked_first = LayoutNode::new_stack(1);
+        assert!(stacked_first.add_to_stack(1, 4));
         let trees = [
+            split(Direction::Vertical, stacked_first, LayoutNode::new_stack(2)),
             split(
                 Direction::Vertical,
                 LayoutNode::new_stack(1),
@@ -4469,7 +4472,7 @@ mod divider_band_tests {
                 let rects = layout::compute_layout(tree, area, 0);
                 let content: Vec<(PaneId, Rect)> = rects
                     .iter()
-                    .map(|&(id, r)| (id, pane_content_rect(&style, r, false)))
+                    .map(|&(id, r)| (id, pane_content_rect(&style, r, is_multi_stack(tree, id))))
                     .collect();
                 let screens: Vec<(PaneId, Screen)> =
                     content.iter().map(|&(id, r)| (id, filled(r))).collect();

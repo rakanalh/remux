@@ -1143,14 +1143,7 @@ pub fn compute_layout(node: &LayoutNode, area: Rect, gap_size: u16) -> Vec<(Pane
         gap_size
     );
     let mut result = Vec::new();
-    compute_layout_inner(
-        node,
-        area,
-        gap_size,
-        &mut Vec::new(),
-        &mut result,
-        &mut Vec::new(),
-    );
+    compute_layout_inner(node, area, gap_size, &mut Vec::new(), &mut result, None);
     result
 }
 
@@ -1179,7 +1172,7 @@ pub fn compute_splits(node: &LayoutNode, area: Rect, gap_size: u16) -> Vec<Split
         gap_size,
         &mut Vec::new(),
         &mut Vec::new(),
-        &mut splits,
+        Some(&mut splits),
     );
     splits
 }
@@ -1265,8 +1258,8 @@ pub fn set_split_ratio(node: &mut LayoutNode, path: &[bool], ratio: f32) -> bool
     }
 }
 
-/// The ratio of the `Split` at `path`, if the path ends on one.
-pub fn split_ratio(node: &LayoutNode, path: &[bool]) -> Option<f32> {
+/// The node at `path`, if every step but the last lands on a `Split`.
+pub fn node_at<'a>(node: &'a LayoutNode, path: &[bool]) -> Option<&'a LayoutNode> {
     let mut node = node;
     for &second_side in path {
         match node {
@@ -1276,9 +1269,23 @@ pub fn split_ratio(node: &LayoutNode, path: &[bool]) -> Option<f32> {
             LayoutNode::Stack { .. } => return None,
         }
     }
-    match node {
+    Some(node)
+}
+
+/// The ratio of the `Split` at `path`, if the path ends on one.
+pub fn split_ratio(node: &LayoutNode, path: &[bool]) -> Option<f32> {
+    match node_at(node, path)? {
         LayoutNode::Split { ratio, .. } => Some(*ratio),
         LayoutNode::Stack { .. } => None,
+    }
+}
+
+/// The size along the split's axis that `ratio` gives its first child.
+pub fn split_first_size(split: &SplitGeom, ratio: f32, gap_size: u16) -> u16 {
+    let (first, _) = split_rect(split.area, &split.direction, ratio, gap_size);
+    match split.direction {
+        Direction::Vertical => first.width,
+        Direction::Horizontal => first.height,
     }
 }
 
@@ -1327,7 +1334,7 @@ fn compute_layout_inner(
     gap_size: u16,
     path: &mut SplitPath,
     out: &mut Vec<(PaneId, Rect)>,
-    splits: &mut Vec<SplitGeom>,
+    mut splits: Option<&mut Vec<SplitGeom>>,
 ) {
     match node {
         LayoutNode::Stack { panes, active, .. } => {
@@ -1342,15 +1349,24 @@ fn compute_layout_inner(
             second,
         } => {
             let (first_area, second_area) = split_rect(area, direction, *ratio, gap_size);
-            splits.push(SplitGeom {
-                path: path.clone(),
-                direction: direction.clone(),
-                area,
-                first: first_area,
-                second: second_area,
-            });
+            if let Some(splits) = splits.as_deref_mut() {
+                splits.push(SplitGeom {
+                    path: path.clone(),
+                    direction: direction.clone(),
+                    area,
+                    first: first_area,
+                    second: second_area,
+                });
+            }
             path.push(false);
-            compute_layout_inner(first, first_area, gap_size, path, out, splits);
+            compute_layout_inner(
+                first,
+                first_area,
+                gap_size,
+                path,
+                out,
+                splits.as_deref_mut(),
+            );
             path.pop();
             path.push(true);
             compute_layout_inner(second, second_area, gap_size, path, out, splits);

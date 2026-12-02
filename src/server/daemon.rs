@@ -5725,6 +5725,37 @@ struct DragSession {
     end_col: u16,
 }
 
+/// The split a divider press grabbed, as it was at the press. A drag applies
+/// only while the active tab still has this split with the same panes on each
+/// side, so a layout another client reshaped mid-drag is never resized.
+#[derive(Clone, Debug)]
+struct PaneDragTarget {
+    session: String,
+    tab_id: session::TabId,
+    path: layout::SplitPath,
+    direction: layout::Direction,
+    sides: (Vec<PaneId>, Vec<PaneId>),
+    grab: i32,
+}
+
+/// A divider drag in progress, from the press on a split's border until its
+/// release.
+#[derive(Debug)]
+struct PaneResizeDrag {
+    target: PaneDragTarget,
+    generation: u64,
+    last_applied: Option<tokio::time::Instant>,
+    pending: Option<(u16, u16)>,
+    trailing_armed: bool,
+    applied: u32,
+    ejected: bool,
+    ratio: Option<f32>,
+    /// The split went away mid-drag. The rest of the gesture is swallowed
+    /// rather than handed to selection or to an application, which never saw
+    /// its press.
+    dead: bool,
+}
+
 /// A connected client with metadata about which session it is attached to.
 struct ClientConnection {
     session_name: Option<String>,
@@ -5846,6 +5877,7 @@ struct ClientConnection {
     /// pointer is by then: a release the application never saw a press for,
     /// or a press with no release, would leave its button state wrong.
     right_press: Option<PaneId>,
+    resize_drag: Option<PaneResizeDrag>,
     /// The tab this client's mirror mode is pinned to, from
     /// [`ClientMessage::SetMirror`]. Tab ids are server-global, so a pin can
     /// never name a tab other than the one armed. See [`mirror_live`].
@@ -6369,6 +6401,7 @@ impl RemuxServer {
                     tab_style: None,
                     popup_want: None,
                     right_press: None,
+                    resize_drag: None,
                     mirror: None,
                     mirror_seq: 0,
                     mirror_armed: 0,
@@ -7479,6 +7512,19 @@ async fn handle_client_message(
                 handle_pane_mouse_click(client_id, pid, x, y, release, state, panes, clients).await
             }
             None => {
+                let held = clients
+                    .lock()
+                    .await
+                    .get_mut(&client_id)
+                    .and_then(|c| c.resize_drag.take());
+                if let Some(g) = held {
+                    end_pane_drag(&g, state, panes, config, dormant).await;
+                    // The application under a divider never saw the press, so
+                    // it must not see the release either.
+                    if release {
+                        return Ok(());
+                    }
+                }
                 handle_mouse_click(
                     client_id,
                     x,
@@ -7533,6 +7579,22 @@ async fn handle_client_message(
                 .await
             }
             None => {
+                if pane_drag_motion(
+                    client_id,
+                    end_x,
+                    end_y,
+                    is_final,
+                    state,
+                    panes,
+                    clients,
+                    config,
+                    prev_frames,
+                    dormant,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
                 handle_mouse_drag(
                     client_id,
                     start_x,
@@ -8270,6 +8332,7 @@ async fn handle_attach(
             if client.session_name.as_deref() != Some(session_name) {
                 end_mirror_pin(client_id, client, client.mirror, "attach");
             }
+            client.resize_drag = None;
             let left = client
                 .session_name
                 .replace(session_name.to_string())
@@ -8370,6 +8433,7 @@ async fn handle_detach(
         let mut cls = clients.lock().await;
         cls.get_mut(&client_id).and_then(|client| {
             end_mirror_pin(client_id, client, client.mirror, "detach");
+            client.resize_drag = None;
             client.session_name.take()
         })
     };
@@ -10359,10 +10423,7 @@ async fn handle_command(
                     Some(t) => t,
                     None => return Ok(()),
                 };
-                // Eject to Custom mode on manual resize
-                if tab.layout_mode.is_automatic() {
-                    tab.layout_mode = LayoutMode::Custom(CustomLayout);
-                }
+                eject_to_custom(tab);
                 tab.layout.resize(tab.focused_pane, direction, delta);
             }
             resize_session_panes(&session_name, state, panes, clients, config).await?;
@@ -13811,6 +13872,37 @@ async fn handle_mouse_button(
         .await;
     }
 
+    if !release
+        && mode == "NORMAL"
+        && !popup_local
+        && !matches!(target, ClickTarget::Tab(_) | ClickTarget::StackLabel(_))
+    {
+        if let Some(grabbed) =
+            divider_press_target(&session_name, &hit_regions.content, x, y, state, clients).await
+        {
+            log::debug!(
+                "server: pane drag start tab={} path={:?} direction={:?}",
+                grabbed.tab_id,
+                grabbed.path,
+                grabbed.direction
+            );
+            if let Some(c) = clients.lock().await.get_mut(&client_id) {
+                c.resize_drag = Some(PaneResizeDrag {
+                    target: grabbed,
+                    generation: PANE_DRAG_GENERATION.fetch_add(1, Ordering::Relaxed),
+                    last_applied: None,
+                    pending: None,
+                    trailing_armed: false,
+                    applied: 0,
+                    ejected: false,
+                    ratio: None,
+                    dead: false,
+                });
+            }
+            return Ok(());
+        }
+    }
+
     // A press that is not the popup's own dismisses it, then lands as if the
     // popup had never been there. The client keeps the popup's interior and
     // frame to itself, so a press that reaches here with `popup: false` is
@@ -14374,6 +14466,353 @@ fn saved_custom_is_restorable(saved: &Option<LayoutNode>, pane_order: &[PaneId])
     let mut live_ids = pane_order.to_vec();
     live_ids.sort_unstable();
     saved_ids == live_ids
+}
+
+/// A manual resize ejects an automatic layout to Custom, or the next rebuild
+/// would undo it. Returns whether it ejected.
+fn eject_to_custom(tab: &mut session::Tab) -> bool {
+    let ejected = tab.layout_mode.is_automatic();
+    if ejected {
+        tab.layout_mode = LayoutMode::Custom(CustomLayout);
+    }
+    ejected
+}
+
+/// The area a tab's layout is laid out in for a frame of `cols` x `rows`: all
+/// of it but the status bar row.
+fn layout_area(cols: u16, rows: u16) -> Rect {
+    Rect {
+        x: 0,
+        y: 0,
+        width: cols,
+        height: rows.saturating_sub(1),
+    }
+}
+
+/// How often a divider drag resizes the panes at most. Each resize is a PTY
+/// resize and a redraw in every pane on both sides of the split.
+const RESIZE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(40);
+
+static PANE_DRAG_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The split whose border is under `(x, y)` in `session_name`'s active tab, if
+/// a press there may start a divider drag: no zoom and no popup is up.
+async fn divider_press_target(
+    session_name: &str,
+    content: &[(PaneId, Rect)],
+    x: u16,
+    y: u16,
+    state: &Arc<Mutex<ServerState>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+) -> Option<PaneDragTarget> {
+    let (cols, rows) = session_render_size(session_name, clients).await;
+    let st = state.lock().await;
+    let sess = st.sessions.get(session_name)?;
+    let tab = sess.tabs.get(sess.active_tab)?;
+    if tab.zoomed_pane.is_some() || tab.visible_popup().is_some() {
+        return None;
+    }
+    let splits = layout::compute_splits(&tab.layout, layout_area(cols, rows), 0);
+    let split = crate::server::compositor::divider_at(&splits, &sess.border_style, content, x, y)?;
+    Some(PaneDragTarget {
+        session: session_name.to_string(),
+        tab_id: tab.id,
+        path: split.path.clone(),
+        direction: split.direction.clone(),
+        sides: split_sides(&tab.layout, &split.path)?,
+        grab: layout::grab_offset(split, x, y),
+    })
+}
+
+fn split_sides(node: &LayoutNode, path: &[bool]) -> Option<(Vec<PaneId>, Vec<PaneId>)> {
+    match layout::node_at(node, path)? {
+        LayoutNode::Split { first, second, .. } => {
+            Some((layout::all_pane_ids(first), layout::all_pane_ids(second)))
+        }
+        LayoutNode::Stack { .. } => None,
+    }
+}
+
+enum PaneDragApplied {
+    Changed { ratio: f32, ejected: bool },
+    Unchanged,
+    Gone,
+}
+
+/// Move the grabbed split's boundary under `(x, y)`, then resize and redraw.
+/// Checks the split again first, under the same `state` lock that changes it.
+#[allow(clippy::too_many_arguments)]
+async fn apply_pane_drag(
+    client_id: u64,
+    target: &PaneDragTarget,
+    x: u16,
+    y: u16,
+    state: &Arc<Mutex<ServerState>>,
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+    config: &Arc<Config>,
+    prev_frames: &PrevFrameCache,
+) -> Result<PaneDragApplied> {
+    let (cols, rows) = session_render_size(&target.session, clients).await;
+    let applied = {
+        let mut st = state.lock().await;
+        let Some(tab) = st
+            .sessions
+            .get_mut(&target.session)
+            .and_then(|s| s.tabs.get_mut(s.active_tab))
+        else {
+            return Ok(PaneDragApplied::Gone);
+        };
+        let splits = layout::compute_splits(&tab.layout, layout_area(cols, rows), 0);
+        let split = splits.iter().find(|s| s.path == target.path);
+        let alive = tab.id == target.tab_id
+            && tab.zoomed_pane.is_none()
+            && tab.visible_popup().is_none()
+            && split.is_some_and(|s| s.direction == target.direction)
+            && split_sides(&tab.layout, &target.path).as_ref() == Some(&target.sides);
+        let Some(split) = split.filter(|_| alive) else {
+            return Ok(PaneDragApplied::Gone);
+        };
+        let ratio = layout::ratio_for(split, 0, target.grab, x, y);
+        let current = layout::split_ratio(&tab.layout, &target.path).unwrap_or(ratio);
+        if layout::split_first_size(split, ratio, 0) == layout::split_first_size(split, current, 0)
+        {
+            PaneDragApplied::Unchanged
+        } else {
+            let ejected = eject_to_custom(tab);
+            layout::set_split_ratio(&mut tab.layout, &target.path, ratio);
+            PaneDragApplied::Changed { ratio, ejected }
+        }
+    };
+    if let PaneDragApplied::Changed { ejected, .. } = applied {
+        if ejected {
+            mark_session_tree_dirty();
+        }
+        resize_session_panes(&target.session, state, panes, clients, config).await?;
+        broadcast_full_render(&target.session, state, panes, clients, config, prev_frames).await;
+        repaint_scrolled_requester(client_id, state, panes, clients, config, prev_frames).await;
+    }
+    Ok(applied)
+}
+
+/// Fold an apply's outcome into the gesture it belongs to, if that gesture is
+/// still the client's.
+async fn record_pane_drag(
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+    client_id: u64,
+    generation: u64,
+    applied: &PaneDragApplied,
+) {
+    let mut cls = clients.lock().await;
+    let Some(g) = cls
+        .get_mut(&client_id)
+        .and_then(|c| c.resize_drag.as_mut())
+        .filter(|g| g.generation == generation)
+    else {
+        return;
+    };
+    note_pane_drag(g, applied);
+}
+
+fn note_pane_drag(g: &mut PaneResizeDrag, applied: &PaneDragApplied) {
+    match *applied {
+        PaneDragApplied::Changed { ratio, ejected } => {
+            g.applied += 1;
+            g.ejected |= ejected;
+            g.ratio = Some(ratio);
+        }
+        PaneDragApplied::Unchanged => {}
+        PaneDragApplied::Gone => g.dead = true,
+    }
+}
+
+/// End a divider drag: log it, and save once if it changed the layout. Runs
+/// with no lock held, because the save takes `state` and then `panes`.
+async fn end_pane_drag(
+    g: &PaneResizeDrag,
+    state: &Arc<Mutex<ServerState>>,
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    config: &Arc<Config>,
+    dormant: &DormantStore,
+) {
+    log::debug!(
+        "server: pane drag end tab={} ratio={:?} applied={} ejected={}",
+        g.target.tab_id,
+        g.ratio,
+        g.applied,
+        g.ejected
+    );
+    if g.applied > 0 {
+        save_if_enabled(state, panes, config, dormant).await;
+    }
+}
+
+enum PaneDragStep {
+    Ignore,
+    Apply(PaneDragTarget, u64),
+    Arm(tokio::time::Instant, u64),
+    Final(PaneResizeDrag),
+}
+
+/// A `MouseDrag` while this client holds a divider drag. Returns `false` when
+/// it holds none and the drag is the ordinary kind.
+#[allow(clippy::too_many_arguments)]
+async fn pane_drag_motion(
+    client_id: u64,
+    x: u16,
+    y: u16,
+    is_final: bool,
+    state: &Arc<Mutex<ServerState>>,
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+    config: &Arc<Config>,
+    prev_frames: &PrevFrameCache,
+    dormant: &DormantStore,
+) -> Result<bool> {
+    let now = tokio::time::Instant::now();
+    let step = {
+        let mut cls = clients.lock().await;
+        let Some(client) = cls.get_mut(&client_id) else {
+            return Ok(false);
+        };
+        let Some(g) = client.resize_drag.as_mut() else {
+            return Ok(false);
+        };
+        if is_final {
+            match client.resize_drag.take() {
+                Some(g) => PaneDragStep::Final(g),
+                None => PaneDragStep::Ignore,
+            }
+        } else if g.dead {
+            PaneDragStep::Ignore
+        } else if g
+            .last_applied
+            .is_none_or(|t| now.duration_since(t) >= RESIZE_INTERVAL)
+        {
+            g.last_applied = Some(now);
+            g.pending = None;
+            PaneDragStep::Apply(g.target.clone(), g.generation)
+        } else {
+            g.pending = Some((x, y));
+            if g.trailing_armed {
+                PaneDragStep::Ignore
+            } else {
+                g.trailing_armed = true;
+                let at = g.last_applied.map_or(now, |t| t + RESIZE_INTERVAL);
+                PaneDragStep::Arm(at, g.generation)
+            }
+        }
+    };
+    match step {
+        PaneDragStep::Ignore => {}
+        PaneDragStep::Apply(target, generation) => {
+            let applied = apply_pane_drag(
+                client_id,
+                &target,
+                x,
+                y,
+                state,
+                panes,
+                clients,
+                config,
+                prev_frames,
+            )
+            .await?;
+            record_pane_drag(clients, client_id, generation, &applied).await;
+        }
+        PaneDragStep::Arm(at, generation) => {
+            let (state, panes, clients, config, prev_frames) = (
+                Arc::clone(state),
+                Arc::clone(panes),
+                Arc::clone(clients),
+                Arc::clone(config),
+                Arc::clone(prev_frames),
+            );
+            tokio::spawn(async move {
+                tokio::time::sleep_until(at).await;
+                pane_drag_trailing(
+                    client_id,
+                    generation,
+                    &state,
+                    &panes,
+                    &clients,
+                    &config,
+                    &prev_frames,
+                )
+                .await;
+            });
+        }
+        PaneDragStep::Final(mut g) => {
+            if !g.dead {
+                let applied = apply_pane_drag(
+                    client_id,
+                    &g.target,
+                    x,
+                    y,
+                    state,
+                    panes,
+                    clients,
+                    config,
+                    prev_frames,
+                )
+                .await?;
+                note_pane_drag(&mut g, &applied);
+            }
+            end_pane_drag(&g, state, panes, config, dormant).await;
+        }
+    }
+    Ok(true)
+}
+
+/// The trailing apply of a divider drag: the last position that arrived
+/// inside the interval, once the interval is over. A gesture that ended or
+/// was replaced in the meantime has another generation, and nothing happens.
+async fn pane_drag_trailing(
+    client_id: u64,
+    generation: u64,
+    state: &Arc<Mutex<ServerState>>,
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+    config: &Arc<Config>,
+    prev_frames: &PrevFrameCache,
+) {
+    let job = {
+        let mut cls = clients.lock().await;
+        let Some(g) = cls
+            .get_mut(&client_id)
+            .and_then(|c| c.resize_drag.as_mut())
+            .filter(|g| g.generation == generation)
+        else {
+            return;
+        };
+        g.trailing_armed = false;
+        match g.pending.take() {
+            Some(at) if !g.dead => {
+                g.last_applied = Some(tokio::time::Instant::now());
+                Some((g.target.clone(), at))
+            }
+            _ => None,
+        }
+    };
+    let Some((target, (x, y))) = job else {
+        return;
+    };
+    match apply_pane_drag(
+        client_id,
+        &target,
+        x,
+        y,
+        state,
+        panes,
+        clients,
+        config,
+        prev_frames,
+    )
+    .await
+    {
+        Ok(applied) => record_pane_drag(clients, client_id, generation, &applied).await,
+        Err(e) => log::error!("server: pane drag trailing apply failed: {e}"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -17446,13 +17885,7 @@ async fn build_composite(
         }
     };
 
-    let content_rows = rows.saturating_sub(1);
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: cols,
-        height: content_rows,
-    };
+    let area = layout_area(cols, rows);
 
     let ps = panes.lock().await;
     let mut pane_screens: HashMap<PaneId, &Screen> = HashMap::new();
@@ -21775,6 +22208,7 @@ mod popup_tests {
             closer: None,
             popup_want: want,
             right_press: None,
+            resize_drag: None,
             mirror: None,
             mirror_seq: 0,
             mirror_armed: 0,
@@ -26105,6 +26539,239 @@ mod popup_tests {
         assert_eq!(
             rig.screen_size(middle).await,
             (interior.width, interior.height)
+        );
+        rig.finish().await;
+    }
+
+    // -- Divider drag -----------------------------------------------------------
+
+    fn left_click(x: u16, y: u16, release: bool) -> ClientMessage {
+        ClientMessage::MouseClick {
+            x,
+            y,
+            pane_id: None,
+            release,
+            popup: false,
+        }
+    }
+
+    fn left_drag(from: (u16, u16), to: (u16, u16), is_final: bool) -> ClientMessage {
+        ClientMessage::MouseDrag {
+            start_x: from.0,
+            start_y: from.1,
+            end_x: to.0,
+            end_y: to.1,
+            is_final,
+            pane_id: None,
+            popup: false,
+        }
+    }
+
+    /// Two panes side by side, zellij style: the facing frame columns are 49
+    /// and 50.
+    async fn two_panes(rig: &Rig, cwd: &std::path::Path) -> (PaneId, PaneId) {
+        let left = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
+        let right = rig.split(cwd).await;
+        resize_session_panes("main", &rig.state, &rig.panes, &rig.clients, &rig.config)
+            .await
+            .expect("resize");
+        (left, right)
+    }
+
+    async fn left_width(rig: &Rig) -> u16 {
+        let st = rig.state.lock().await;
+        let tab = &st.sessions["main"].tabs[0];
+        layout::compute_layout(&tab.layout, layout_area(100, 30), 0)[0]
+            .1
+            .width
+    }
+
+    async fn tab_facts(rig: &Rig) -> (Option<f32>, bool, PaneId) {
+        let st = rig.state.lock().await;
+        let tab = &st.sessions["main"].tabs[0];
+        (
+            layout::split_ratio(&tab.layout, &[]),
+            tab.layout_mode.is_automatic(),
+            tab.focused_pane,
+        )
+    }
+
+    async fn holds_drag(rig: &Rig) -> bool {
+        rig.clients.lock().await[&CLIENT].resize_drag.is_some()
+    }
+
+    #[tokio::test]
+    async fn pane_drag_moves_the_divider_under_the_pointer_and_ejects() {
+        for grabbed in [49u16, 50] {
+            let dir = tempfile::tempdir().expect("dir");
+            let rig = Rig::new(100, 30, None, dir.path()).await;
+            let (_left, right) = two_panes(&rig, dir.path()).await;
+            assert_eq!(left_width(&rig).await, 50);
+
+            rig.message(left_click(grabbed, 5, false)).await;
+            assert!(holds_drag(&rig).await, "grabbed {grabbed}");
+            rig.message(left_drag((grabbed, 5), (grabbed + 10, 5), true))
+                .await;
+
+            assert_eq!(left_width(&rig).await, 60, "grabbed {grabbed}");
+            let (_, automatic, focused) = tab_facts(&rig).await;
+            assert!(!automatic, "ejected to Custom");
+            assert_eq!(focused, right, "a divider press does not focus");
+            assert!(!holds_drag(&rig).await);
+            rig.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pane_drag_click_changes_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, None, dir.path()).await;
+        two_panes(&rig, dir.path()).await;
+        let before = tab_facts(&rig).await;
+
+        rig.message(left_click(50, 5, false)).await;
+        rig.message(left_click(50, 5, true)).await;
+
+        assert_eq!(tab_facts(&rig).await, before);
+        assert!(before.1, "still automatic");
+        assert!(!holds_drag(&rig).await);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pane_drag_back_to_the_same_cell_does_not_eject() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, None, dir.path()).await;
+        two_panes(&rig, dir.path()).await;
+        let before = tab_facts(&rig).await;
+
+        rig.message(left_click(50, 5, false)).await;
+        rig.message(left_drag((50, 5), (50, 6), true)).await;
+
+        assert_eq!(tab_facts(&rig).await, before);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pane_drag_needs_a_border_cell() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, None, dir.path()).await;
+        two_panes(&rig, dir.path()).await;
+        for x in [48u16, 51] {
+            rig.message(left_click(x, 5, false)).await;
+            assert!(!holds_drag(&rig).await, "x={x}");
+            rig.message(left_drag((x, 5), (x + 10, 5), true)).await;
+        }
+        assert_eq!(left_width(&rig).await, 50);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pane_drag_follows_the_sessions_border_style_not_the_configs() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, None, dir.path()).await;
+        two_panes(&rig, dir.path()).await;
+        rig.command(RemuxCommand::ToggleStyle).await;
+
+        rig.message(left_click(50, 5, false)).await;
+        assert!(
+            !holds_drag(&rig).await,
+            "column 50 is the right pane's content in tmux style"
+        );
+        rig.message(left_click(49, 5, false)).await;
+        assert!(holds_drag(&rig).await);
+        rig.message(left_drag((49, 5), (59, 5), true)).await;
+        assert_eq!(left_width(&rig).await, 60);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pane_drag_does_not_start_under_a_guard() {
+        for (guard, tmux) in ["zoom", "monocle", "popup", "float", "visual"]
+            .into_iter()
+            .flat_map(|g| [(g, false), (g, true)])
+        {
+            let dir = tempfile::tempdir().expect("dir");
+            let rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
+            two_panes(&rig, dir.path()).await;
+            if tmux {
+                rig.command(RemuxCommand::ToggleStyle).await;
+            }
+            match guard {
+                "zoom" => rig.command(RemuxCommand::PaneToggleZoom).await,
+                "monocle" => rig.command(RemuxCommand::LayoutSet("monocle".into())).await,
+                "popup" => rig.command(RemuxCommand::PopupToggle(None)).await,
+                "float" => rig.command(RemuxCommand::PaneToggleZoomFloat).await,
+                _ => rig.clients.lock().await.get_mut(&CLIENT).unwrap().mode = "VISUAL".into(),
+            }
+            let ratio = tab_facts(&rig).await.0;
+
+            rig.message(left_click(49, 2, false)).await;
+            assert!(!holds_drag(&rig).await, "{guard} tmux={tmux}");
+            rig.message(left_drag((49, 2), (60, 2), true)).await;
+
+            assert_eq!(tab_facts(&rig).await.0, ratio, "{guard} tmux={tmux}");
+            rig.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pane_drag_ends_when_another_client_reshapes_the_split() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, None, dir.path()).await;
+        two_panes(&rig, dir.path()).await;
+
+        rig.message(left_click(50, 5, false)).await;
+        rig.split(dir.path()).await;
+        let ratio = tab_facts(&rig).await.0;
+        rig.message(left_drag((50, 5), (60, 5), false)).await;
+        rig.message(left_drag((50, 5), (65, 5), true)).await;
+        assert_eq!(tab_facts(&rig).await.0, ratio, "the split's panes changed");
+        assert!(!holds_drag(&rig).await);
+
+        rig.message(left_click(50, 5, false)).await;
+        assert!(holds_drag(&rig).await, "a later gesture starts");
+        rig.message(left_drag((50, 5), (40, 5), true)).await;
+        assert_eq!(left_width(&rig).await, 40);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pane_drag_ends_on_detach() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, None, dir.path()).await;
+        two_panes(&rig, dir.path()).await;
+        rig.message(left_click(50, 5, false)).await;
+        assert!(holds_drag(&rig).await);
+        rig.message(ClientMessage::Detach).await;
+        assert!(!holds_drag(&rig).await);
+        rig.finish().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pane_drag_coalesces_and_the_trailing_task_applies_the_last() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, None, dir.path()).await;
+        two_panes(&rig, dir.path()).await;
+
+        rig.message(left_click(50, 5, false)).await;
+        rig.message(left_drag((50, 5), (55, 5), false)).await;
+        assert_eq!(left_width(&rig).await, 55);
+        rig.message(left_drag((50, 5), (60, 5), false)).await;
+        assert_eq!(left_width(&rig).await, 55, "inside the interval");
+
+        tokio::time::sleep(RESIZE_INTERVAL * 2).await;
+        assert_eq!(left_width(&rig).await, 60, "the trailing apply");
+
+        rig.message(left_drag((50, 5), (62, 5), false)).await;
+        rig.message(left_drag((50, 5), (64, 5), false)).await;
+        rig.message(left_drag((50, 5), (58, 5), true)).await;
+        assert_eq!(left_width(&rig).await, 58, "the release applies at once");
+        tokio::time::sleep(RESIZE_INTERVAL * 2).await;
+        assert_eq!(
+            left_width(&rig).await,
+            58,
+            "a released gesture's task does nothing"
         );
         rig.finish().await;
     }
