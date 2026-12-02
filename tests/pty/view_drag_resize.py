@@ -42,6 +42,9 @@ WINCH = os.path.join(HERE, "winch_report.sh")
 # 107 content columns, so a drag of 7 is not a whole percent of a split and a
 # client that sent percent steps could not land it exactly.
 COLS, ROWS = 127, 32
+# A split this wide has more than two columns per percent, so a ratio carried
+# in whole percent cannot put a divider on a chosen column.
+WIDE = 300
 SIDEBAR = 20
 VIEW = "VD"
 ANY_REPORT = re.compile(rb"\x1b\[<\d+;\d+;\d+[Mm]")
@@ -97,12 +100,13 @@ class Rig:
     """
 
     def __init__(self, name, n=2, layout="columns", style="zellij_style", app=False,
-                 marker=None, rundir=None, extra_cfg="", extra_env=None, enter=True):
+                 marker=None, rundir=None, extra_cfg="", extra_env=None, enter=True,
+                 cols=COLS):
         self.name = name
         self.dir = rundir or run_dir(f"rmx-vdrag/{name}")
         self.style = style
         self.fails = []
-        self.t = Tui(self.dir, cols=COLS, rows=ROWS, config=config(style, extra_cfg),
+        self.t = Tui(self.dir, cols=cols, rows=ROWS, config=config(style, extra_cfg),
                      extra_env=extra_env).start()
         self.stub = f"{self.dir}/stub.bin"
         self.n = n
@@ -261,8 +265,8 @@ def moved(sizes, i, d, axis="x"):
     return out
 
 
-def split_case(name, layout, style, axis, d, n=2, i=0):
-    r = Rig(name, n=n, layout=layout, style=style)
+def split_case(name, layout, style, axis, d, n=2, i=0, cols=COLS):
+    r = Rig(name, n=n, layout=layout, style=style, cols=cols)
     before = r.sizes()
     want = moved(before, i, d, axis)
     n0 = r.ratios()
@@ -280,7 +284,7 @@ def split_case(name, layout, style, axis, d, n=2, i=0):
 
 
 def vertical():
-    return split_case("vertical", "columns", "zellij_style", "x", 7)
+    return split_case("vertical", "columns", "zellij_style", "x", 7, cols=WIDE)
 
 
 def horizontal():
@@ -297,11 +301,12 @@ def tmux():
 
 
 def middle():
-    r = Rig("middle", n=3, layout="columns")
+    r = Rig("middle", n=3, layout="columns", cols=WIDE)
     before = r.sizes()
-    want = moved(before, 1, 7)
+    # 6 columns of a 187-column split: 3.2 %, which no whole percent lands on.
+    want = moved(before, 1, 6)
     x = r.vband(1)
-    r.drag((x, 5), x + 7)
+    r.drag((x, 5), x + 6)
     ok = r.wait_sizes(want)
     r.check(ok, f"middle: cells {before} -> {r.sizes()}, wanted {want}")
     r.check(r.sizes()[0] == before[0], "middle: the first cell kept its size")
