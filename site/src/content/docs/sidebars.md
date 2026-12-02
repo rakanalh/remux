@@ -209,7 +209,7 @@ While a panel has focus, the pane-resize keys (`Ctrl-a p R` then `h`/`j`/`k`/`l`
 
 With the mouse, drag the sidebar's inner frame line (the side facing the panes) to resize the sidebar, or drag the rule between two stacked panels to change how they share it. The sidebar follows the pointer, and the panes are resized as you drag. A sidebar stops at the smallest size its panels can use, and a drag never pushes a panel out of the sidebar. The new size or split is saved when you let go; a click without a drag changes nothing. A collapsed strip, and a sidebar too small to carry a frame, have no line to drag. Dragging works inside a [View](/remux/views/) too, but not while a prompt, an overlay or a menu is open.
 
-After a rule drag the panels' weights are saved as cell counts, and a resize key then moves the rule by the key's amount in cells (5 for the default `Ctrl-a p R` keys), growing or shrinking the focused panel against its neighbour.
+After a rule drag the panels' weights are saved as cell counts, and a resize key then moves the rule by the key's amount in cells (5 for the default `Ctrl-a p R` keys), growing or shrinking the focused panel against its neighbour. A sidebar whose rules were never dragged keeps the usual one-unit weight steps, and so does one whose terminal has been resized since its last rule drag.
 
 ## What is remembered
 
