@@ -70,6 +70,9 @@ pub enum MenuAction {
     /// Open the tab picker for this pane, as `PaneMoveToTab` does for the
     /// focused one.
     MoveToTab { pane_id: PaneId },
+    /// Enter Visual mode on this pane, as `EnterVisualMode` does on the
+    /// focused one.
+    CopyMode { pane_id: PaneId },
     /// Hand a request to the client, as a sidebar plugin does.
     Request(PluginRequest),
     /// Copy text to the clipboard.
@@ -622,6 +625,10 @@ pub fn items_for(target: &ContextTarget, hint: &dyn Fn(&str) -> Option<String>) 
                 )
                 .enabled(!alone_in_tab),
             );
+            items.push(
+                MenuItem::new("Copy mode", MenuAction::CopyMode { pane_id })
+                    .hint(hint("EnterVisualMode")),
+            );
             items.push(row("Clear", "PaneClear", RemuxCommand::PaneClear));
             items.push(
                 MenuItem::new("Rename", MenuAction::Rename(RenameFor::Pane(pane_id)))
@@ -766,6 +773,7 @@ mod tests {
                 "Split down",
                 "Move to tab\u{2026}",
                 "Break into new tab",
+                "Copy mode",
                 "Clear",
                 "Rename",
                 "Close"
@@ -822,7 +830,7 @@ mod tests {
             items[0].action,
             MenuAction::Command(on_pane(7, RemuxCommand::PaneToggleZoom))
         );
-        assert_eq!(items.len(), 8, "Unzoom replaces the zoom rows");
+        assert_eq!(items.len(), 9, "Unzoom replaces the zoom rows");
     }
 
     #[test]
@@ -871,6 +879,9 @@ mod tests {
         let move_to = row(&items, "Move to tab\u{2026}");
         assert_eq!(move_to.action, MenuAction::MoveToTab { pane_id: 7 });
         assert!(move_to.enabled);
+        let copy = row(&items, "Copy mode");
+        assert_eq!(copy.action, MenuAction::CopyMode { pane_id: 7 });
+        assert!(copy.enabled);
     }
 
     #[test]
@@ -904,6 +915,10 @@ mod tests {
         assert_eq!(
             row(&items, "Move to tab\u{2026}").hint.as_deref(),
             Some("<PaneMoveToTab>")
+        );
+        assert_eq!(
+            row(&items, "Copy mode").hint.as_deref(),
+            Some("<EnterVisualMode>")
         );
     }
 

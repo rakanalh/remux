@@ -2618,6 +2618,11 @@ impl InputHandler {
         }
     }
 
+    /// Enter Visual mode exactly as the `EnterVisualMode` binding does.
+    pub fn begin_visual_mode(&mut self) -> InputAction {
+        self.execute_action_chain(&["EnterVisualMode".to_string()])
+    }
+
     /// Execute an action chain. Parses each action string, handles mode
     /// transitions, and returns the appropriate InputAction.
     fn execute_action_chain(&mut self, actions: &[String]) -> InputAction {

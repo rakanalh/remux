@@ -1181,6 +1181,24 @@ fn move_follow_for(conn: &ConnId, current: &str, target: &str) -> Option<(ConnId
 #[derive(Debug, Default)]
 struct MoveFollow(Option<(ConnId, String)>);
 
+/// A Copy mode row waiting for its focus step to land.
+///
+/// Visual mode is scoped to the client's `focused_pane_rect`, which comes from
+/// the server's frames, so it can be entered only once the frame for the
+/// focus step has arrived. The row sends `OnPane { EnterNormal }`, then
+/// `ListSessionTree`, then a `Ping`; a connection answers in order, so the
+/// `Pong` comes after that frame and that tree. A frame comes only when the
+/// focus moved, and the tree says whether the pane IS focused: a pane that
+/// closed, or one under a visible popup, keeps the old focus, and Visual mode
+/// on that pane is not what the row asked for.
+#[derive(Debug)]
+struct CopyModeWait {
+    conn: ConnId,
+    pane_id: crate::protocol::PaneId,
+    nonce: u64,
+    focused: bool,
+}
+
 impl MoveFollow {
     fn arm(&mut self, follow: (ConnId, String)) {
         self.0 = Some(follow);
@@ -2432,6 +2450,11 @@ async fn run_menu_action(
         }
         MenuAction::DisconnectRemote(name) => {
             log::warn!("context menu: disconnect '{name}' reached run_menu_action; ignored");
+        }
+        MenuAction::CopyMode { pane_id } => {
+            log::warn!(
+                "context menu: copy mode for pane {pane_id} reached run_menu_action; ignored"
+            );
         }
         MenuAction::MoveToTab { pane_id } => {
             // The picker takes its source tab from the tree's focus, so the
@@ -5294,6 +5317,8 @@ async fn run_client_loop(
     // latest pushed tree, sent as `SetMirror::expect_tab`. Only a connection
     // whose tree this client subscribes to has a value fresh enough to send.
     let mut tree_active_tab: HashMap<ConnId, u64> = HashMap::new();
+    let mut copy_mode_wait: Option<CopyModeWait> = None;
+    let mut next_ping_nonce: u64 = 0;
     // Seed the cache from the startup `ViewList` the server pushed on connect
     // (captured during the handshake). Nothing is displayed yet, so this only
     // populates the cache — enough for the switcher to list pre-existing shared
@@ -5739,6 +5764,35 @@ async fn run_client_loop(
                     Ok(AfterDrop::ExitClient) => return Ok(()),
                     Ok(AfterDrop::Continue) => {}
                     Err(e) => log::warn!("context menu: the disconnect failed: {e:#}"),
+                }
+            } else if let Some(crate::client::context_menu::MenuAction::CopyMode { pane_id }) =
+                chosen
+            {
+                next_ping_nonce += 1;
+                let conn = mgr.foreground().clone();
+                let wait = CopyModeWait {
+                    conn: conn.clone(),
+                    pane_id,
+                    nonce: next_ping_nonce,
+                    focused: false,
+                };
+                let sent = async {
+                    mgr.send(
+                        &conn,
+                        ClientMessage::Command(crate::client::context_menu::on_pane(
+                            pane_id,
+                            RemuxCommand::EnterNormal,
+                        )),
+                    )
+                    .await?;
+                    mgr.send(&conn, ClientMessage::ListSessionTree).await?;
+                    mgr.send(&conn, ClientMessage::Ping { nonce: wait.nonce })
+                        .await
+                }
+                .await;
+                match sent {
+                    Ok(()) => copy_mode_wait = Some(wait),
+                    Err(e) => log::warn!("context menu: copy mode not started: {e:#}"),
                 }
             } else if let Some(action) = chosen {
                 let ran = run_menu_action(
@@ -10288,6 +10342,11 @@ async fn run_client_loop(
                             .flat_map(|f| f.sessions.iter())
                             .chain(unfiled.iter())
                             .find(|s| s.is_current);
+                        if let Some(wait) = copy_mode_wait.as_mut().filter(|w| w.conn == src) {
+                            wait.focused = current_entry
+                                .and_then(|s| s.tabs.iter().find(|t| t.is_active))
+                                .is_some_and(|t| t.panes.iter().any(|p| p.id == wait.pane_id && p.is_focused));
+                        }
                         match current_entry.and_then(|s| s.tabs.iter().find(|t| t.is_active)) {
                             Some(tab) => tree_active_tab.insert(src.clone(), tab.id),
                             None => tree_active_tab.remove(&src),
@@ -10808,10 +10867,34 @@ async fn run_client_loop(
                     | Some(ServerMessage::AgentNamed { .. })
                     | Some(ServerMessage::AgentStatusList { .. })
                     | Some(ServerMessage::AgentWaited { .. })
-                    | Some(ServerMessage::Pong { .. })
                     | Some(ServerMessage::AgentSessionStored { .. })
                     | Some(ServerMessage::MsgInbound { .. }) => {
                         log::warn!("client: a messaging reply on the TUI connection; ignored");
+                    }
+                    Some(ServerMessage::Pong { nonce }) => {
+                        match copy_mode_wait.take() {
+                            Some(wait) if wait.conn == src && wait.nonce == nonce => {
+                                if !wait.focused {
+                                    log::debug!(
+                                        "copy mode: pane {} is not focused after the focus step; not entered",
+                                        wait.pane_id
+                                    );
+                                } else if input.mode != Mode::Normal || active_view.is_some() {
+                                    log::debug!(
+                                        "copy mode: pane {} not entered, mode is {:?}",
+                                        wait.pane_id,
+                                        input.mode
+                                    );
+                                } else if let InputAction::ModeChanged(mode) = input.begin_visual_mode() {
+                                    log::debug!("copy mode: entered on pane {}", wait.pane_id);
+                                    apply_mode_change!(mode);
+                                }
+                            }
+                            other => {
+                                copy_mode_wait = other;
+                                log::warn!("client: an unexpected Pong on the TUI connection; ignored");
+                            }
+                        }
                     }
                     Some(ServerMessage::ScrollbackInfo { total_lines }) => {
                         log::debug!("srv: ScrollbackInfo total_lines={}", total_lines);
