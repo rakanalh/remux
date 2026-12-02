@@ -334,6 +334,21 @@ def click_only():
     return r.finish()
 
 
+def along():
+    """A drag along the divider leaves the boundary where it is: nothing is
+    sent, so the automatic View is not ejected to a custom one."""
+    r = Rig("along")
+    before = r.sizes()
+    n0 = r.ratios()
+    x = r.vband(0)
+    r.drag((x, 5), 12, axis="y")
+    r.t.pump(0.5)
+    r.check(r.ratios() == n0, "along: no ViewSetSplitRatio")
+    r.check(r.view()["custom_tree"] is None, "along: the View is still automatic")
+    r.check(r.sizes() == before, "along: nothing resized")
+    return r.finish()
+
+
 def coalesce():
     r = Rig("coalesce")
     before = r.sizes()
@@ -638,6 +653,7 @@ CASES = {
     "tmux": tmux,
     "middle": middle,
     "click_only": click_only,
+    "along": along,
     "coalesce": coalesce,
     "trailing": trailing,
     "no_focus": no_focus,
