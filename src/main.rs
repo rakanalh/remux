@@ -5429,6 +5429,243 @@ async fn run_client_loop(
             }
         };
     }
+    // The loop's side of a mode change the input handler made: tell the
+    // server, scope Visual mode to the focused pane, and repaint. A macro for
+    // the same reason as `apply_menu_outcome`: it reads a dozen of the loop's
+    // locals.
+    macro_rules! apply_mode_change {
+        ($mode:expr) => {{
+            let mode: Mode = $mode;
+            log::debug!("input: ModeChanged to {:?}", mode);
+            // A panel keeps the keyboard only in Normal
+            // mode: the sidebar key gate also requires it.
+            // Leaving Normal (a chord into Visual/Search,
+            // the palette, the session manager) therefore
+            // routes every key past the panel while
+            // `chrome.focus` still names it -- which kept
+            // painting a focused header for a panel that no
+            // longer had the keyboard. Drop the focus so
+            // the rule holds in every mode, not just the
+            // one it was written for. `leave_sidebar`
+            // mirrors `focused_panel` first, so returning
+            // re-enters the same panel.
+            if mode != Mode::Normal
+                && matches!(
+                    chrome.focus,
+                    crate::client::chrome::ChromeFocus::Sidebar { .. }
+                )
+            {
+                log::debug!("sidebar: releasing panel focus on mode change to {mode:?}");
+                chrome.leave_sidebar();
+                let (tc, tr) = renderer.size();
+                // Reachable inside a view now, and there the
+                // content rect is the view's composite: only
+                // `paint_view` puts its cursor back.
+                if let Some(av) = active_view {
+                    paint_view(
+                        &mut renderer,
+                        &chrome,
+                        &views[av],
+                        &input,
+                        &whichkey,
+                        &theme,
+                        &compositor_theme,
+                        &view_border_style,
+                        &which_key_position,
+                        viewport_top,
+                        focused_pane_rect.as_ref(),
+                    )?;
+                } else {
+                    chrome.paint(
+                        &mut renderer,
+                        tc,
+                        tr,
+                        &compositor_theme,
+                        focused_pane_rect.as_ref(),
+                    )?;
+                }
+            }
+            let mode_str = match mode {
+                Mode::Normal => "NORMAL",
+                Mode::Command => "COMMAND",
+                Mode::Visual => "VISUAL",
+                Mode::CommandPalette => "PALETTE",
+                Mode::Search => "SEARCH",
+                Mode::SessionManager => "SESSION_MANAGER",
+            };
+            mgr.send_foreground(ClientMessage::ModeChanged {
+                mode: mode_str.to_string(),
+            })
+            .await?;
+            // Reset scroll offset when returning to normal mode.
+            if mode == Mode::Normal && (scroll_offset > 0 || is_scrolled) {
+                log::debug!(
+                    "input: resetting scroll on mode change, old offset={}",
+                    scroll_offset
+                );
+                scroll_offset = 0;
+                is_scrolled = false;
+                mgr.send_foreground(ClientMessage::ScrollReset).await?;
+            }
+            // Returning to Normal: erase any lingering
+            // search-match highlight / visual overlay
+            // (mirrors SearchCancel). Not gated on
+            // scroll/whichkey — Escape at the bottom sends no
+            // ScrollReset, so nothing else would repaint the
+            // highlights away.
+            if mode == Mode::Normal {
+                renderer.clear_overlay()?;
+            }
+            // When entering Visual mode, scope to the
+            // focused pane's bounds instead of the full
+            // terminal dimensions.
+            if mode == Mode::Visual {
+                // A VIEW is scoped to its FOCUSED CELL, from
+                // the view's own geometry. `focused_pane_rect`
+                // describes the server's foreground session,
+                // and entering a view detaches -- so in a view
+                // it is a stale rect from a layout that is not
+                // on screen, which is what put the cursor in
+                // the wrong cell at a nonsensical offset.
+                let view_scope = active_view.and_then(|av| {
+                    // The scope is content-relative, which is
+                    // exactly what the renderer expects: it
+                    // adds its own origin to `pane_offset_*`.
+                    // Measuring against the raw terminal would
+                    // offset the visual cursor by the sidebar
+                    // width on top of that.
+                    let (c, r) = crossterm::terminal::size().ok()?;
+                    let content = chrome.content_rect(c, r);
+                    crate::client::view::focused_cell_visual_scope(
+                        &views[av],
+                        crate::server::layout::Rect {
+                            x: 0,
+                            y: 0,
+                            width: content.width,
+                            height: content.height,
+                        },
+                        &view_border_style,
+                    )
+                });
+                if let (Some((ox, oy, vc, vr, cc, cr)), Some(vs)) =
+                    (view_scope, input.visual_state.as_mut())
+                {
+                    vs.pane_offset_x = ox;
+                    vs.pane_offset_y = oy;
+                    vs.visible_cols = vc as usize;
+                    vs.visible_rows = vr as usize;
+                    vs.cursor_col = cc as usize;
+                    vs.cursor_row = cr as usize;
+                    // Pin the scrollback extent to what the cell
+                    // paints. The client has no line count for a
+                    // cell's source pane (`RequestScrollbackInfo`
+                    // is session-scoped, hence dead while
+                    // detached), so leaving `total_lines` larger
+                    // would let `k` scroll the copy view into
+                    // coordinates the extraction cannot address.
+                    // Visual mode in a view therefore covers the
+                    // cell's VISIBLE content; the mouse wheel
+                    // still pages the cell through its history.
+                    vs.scroll_offset = 0;
+                    vs.total_lines = vs.visible_rows;
+                } else if let Some(ref mut vs) = input.visual_state {
+                    if let Some(pr) = focused_pane_rect {
+                        vs.visible_rows = pr.height as usize;
+                        vs.visible_cols = pr.width as usize;
+                        vs.pane_offset_x = pr.x;
+                        vs.pane_offset_y = pr.y;
+                        // Place cursor at the pane's actual
+                        // cursor position (relative to pane).
+                        vs.cursor_row = (last_cursor_y.saturating_sub(pr.y)) as usize;
+                        vs.cursor_col = (last_cursor_x.saturating_sub(pr.x)) as usize;
+                        // Clamp to pane bounds.
+                        if vs.cursor_row >= vs.visible_rows {
+                            vs.cursor_row = vs.visible_rows.saturating_sub(1);
+                        }
+                        if vs.cursor_col >= vs.visible_cols {
+                            vs.cursor_col = vs.visible_cols.saturating_sub(1);
+                        }
+                    } else {
+                        // Fallback: the server reported no
+                        // focused pane, so scope the visual
+                        // state to the CONTENT rect. Using
+                        // the raw terminal here would let
+                        // the selection-highlight loop walk
+                        // into a sidebar's columns.
+                        let content = content_rect_now(&chrome)?;
+                        vs.visible_rows = content.height as usize;
+                        vs.visible_cols = content.width as usize;
+                        vs.cursor_row = vs.visible_rows.saturating_sub(1);
+                    }
+                    // total_lines is at least visible_rows
+                    // (the front buffer is all we have).
+                    if vs.total_lines < vs.visible_rows {
+                        vs.total_lines = vs.visible_rows;
+                    }
+                }
+                // Baseline the VisualScroll delta tracker to this
+                // fresh state (scroll_offset 0 at the bottom) so the
+                // first cursor move measures from the right origin.
+                if let Some(ref vs) = input.visual_state {
+                    last_visual_scroll = vs.scroll_offset;
+                }
+                // Request scrollback info to get accurate
+                // total_lines -- session-scoped, so skipped in a
+                // view (nothing is attached to answer it, and the
+                // reply would un-pin the cell's total_lines).
+                if active_view.is_none() {
+                    mgr.send_foreground(ClientMessage::RequestScrollbackInfo)
+                        .await?;
+                }
+            }
+            // When entering Search mode, render the prompt.
+            if mode == Mode::Search {
+                if let Some(ref ss) = input.search_state {
+                    let (c, r) = crossterm::terminal::size()?;
+                    renderer.render_search_prompt(&ss.query_buffer, ss.phase, None, c, r)?;
+                }
+            }
+            // Hide which-key when mode changes
+            if whichkey.visible {
+                whichkey.hide();
+                renderer.clear_overlay()?;
+            }
+            // Returning to Normal from a visual/search
+            // overlay: clear_overlay above hid the hardware
+            // cursor. Restore it to the terminal's real
+            // position (Escape at the bottom sends no
+            // server frame that would otherwise bring it
+            // back).
+            if mode == Mode::Normal {
+                renderer.restore_cursor(last_cursor_x, last_cursor_y, last_cursor_visible)?;
+            }
+            // A view has to repaint itself. In a normal tab
+            // the `ModeChanged` above makes the server send a
+            // frame carrying the new mode, and painting that
+            // frame is what redraws the status bar and lays
+            // the visual overlay back on top. A client in a
+            // view is detached, so no such frame ever comes:
+            // without this, entering Visual left the status
+            // bar reading [NORMAL] and drew no copy cursor at
+            // all.
+            if let Some(av) = active_view {
+                paint_view(
+                    &mut renderer,
+                    &chrome,
+                    &views[av],
+                    &input,
+                    &whichkey,
+                    &theme,
+                    &compositor_theme,
+                    &view_border_style,
+                    &which_key_position,
+                    viewport_top,
+                    focused_pane_rect.as_ref(),
+                )?;
+            }
+            renderer.flush()?;
+        }};
+    }
     // What a key or a click did to the open context menu: repaint, close, or
     // close and run the chosen row. A macro because it reads a dozen of this
     // loop's locals, which a function would take as a dozen parameters.
@@ -6276,231 +6513,7 @@ async fn run_client_loop(
                                 }
                             }
                             InputAction::ModeChanged(mode) => {
-                                log::debug!("input: ModeChanged to {:?}", mode);
-                                // A panel keeps the keyboard only in Normal
-                                // mode: the sidebar key gate also requires it.
-                                // Leaving Normal (a chord into Visual/Search,
-                                // the palette, the session manager) therefore
-                                // routes every key past the panel while
-                                // `chrome.focus` still names it -- which kept
-                                // painting a focused header for a panel that no
-                                // longer had the keyboard. Drop the focus so
-                                // the rule holds in every mode, not just the
-                                // one it was written for. `leave_sidebar`
-                                // mirrors `focused_panel` first, so returning
-                                // re-enters the same panel.
-                                if mode != Mode::Normal
-                                    && matches!(
-                                        chrome.focus,
-                                        crate::client::chrome::ChromeFocus::Sidebar { .. }
-                                    )
-                                {
-                                    log::debug!(
-                                        "sidebar: releasing panel focus on mode change to {mode:?}"
-                                    );
-                                    chrome.leave_sidebar();
-                                    let (tc, tr) = renderer.size();
-                                    // Reachable inside a view now, and there the
-                                    // content rect is the view's composite: only
-                                    // `paint_view` puts its cursor back.
-                                    if let Some(av) = active_view {
-                                        paint_view(
-                                            &mut renderer,
-                                            &chrome,
-                                            &views[av],
-                                            &input,
-                                            &whichkey,
-                                            &theme,
-                                            &compositor_theme,
-                                            &view_border_style,
-                                            &which_key_position,
-                                            viewport_top,
-                                            focused_pane_rect.as_ref(),
-                                        )?;
-                                    } else {
-                                        chrome.paint(&mut renderer, tc, tr, &compositor_theme, focused_pane_rect.as_ref())?;
-                                    }
-                                }
-                                let mode_str = match mode {
-                                    Mode::Normal => "NORMAL",
-                                    Mode::Command => "COMMAND",
-                                    Mode::Visual => "VISUAL",
-                                    Mode::CommandPalette => "PALETTE",
-                                    Mode::Search => "SEARCH",
-                                    Mode::SessionManager => "SESSION_MANAGER",
-                                };
-                                mgr
-                                    .send_foreground(ClientMessage::ModeChanged {
-                                        mode: mode_str.to_string(),
-                                    })
-                                    .await?;
-                                // Reset scroll offset when returning to normal mode.
-                                if mode == Mode::Normal && (scroll_offset > 0 || is_scrolled) {
-                                    log::debug!("input: resetting scroll on mode change, old offset={}", scroll_offset);
-                                    scroll_offset = 0;
-                                    is_scrolled = false;
-                                    mgr.send_foreground(ClientMessage::ScrollReset).await?;
-                                }
-                                // Returning to Normal: erase any lingering
-                                // search-match highlight / visual overlay
-                                // (mirrors SearchCancel). Not gated on
-                                // scroll/whichkey — Escape at the bottom sends no
-                                // ScrollReset, so nothing else would repaint the
-                                // highlights away.
-                                if mode == Mode::Normal {
-                                    renderer.clear_overlay()?;
-                                }
-                                // When entering Visual mode, scope to the
-                                // focused pane's bounds instead of the full
-                                // terminal dimensions.
-                                if mode == Mode::Visual {
-                                    // A VIEW is scoped to its FOCUSED CELL, from
-                                    // the view's own geometry. `focused_pane_rect`
-                                    // describes the server's foreground session,
-                                    // and entering a view detaches -- so in a view
-                                    // it is a stale rect from a layout that is not
-                                    // on screen, which is what put the cursor in
-                                    // the wrong cell at a nonsensical offset.
-                                    let view_scope = active_view.and_then(|av| {
-                                        // The scope is content-relative, which is
-                                        // exactly what the renderer expects: it
-                                        // adds its own origin to `pane_offset_*`.
-                                        // Measuring against the raw terminal would
-                                        // offset the visual cursor by the sidebar
-                                        // width on top of that.
-                                        let (c, r) = crossterm::terminal::size().ok()?;
-                                        let content = chrome.content_rect(c, r);
-                                        crate::client::view::focused_cell_visual_scope(
-                                            &views[av],
-                                            crate::server::layout::Rect {
-                                                x: 0,
-                                                y: 0,
-                                                width: content.width,
-                                                height: content.height,
-                                            },
-                                            &view_border_style,
-                                        )
-                                    });
-                                    if let (Some((ox, oy, vc, vr, cc, cr)), Some(vs)) =
-                                        (view_scope, input.visual_state.as_mut())
-                                    {
-                                        vs.pane_offset_x = ox;
-                                        vs.pane_offset_y = oy;
-                                        vs.visible_cols = vc as usize;
-                                        vs.visible_rows = vr as usize;
-                                        vs.cursor_col = cc as usize;
-                                        vs.cursor_row = cr as usize;
-                                        // Pin the scrollback extent to what the cell
-                                        // paints. The client has no line count for a
-                                        // cell's source pane (`RequestScrollbackInfo`
-                                        // is session-scoped, hence dead while
-                                        // detached), so leaving `total_lines` larger
-                                        // would let `k` scroll the copy view into
-                                        // coordinates the extraction cannot address.
-                                        // Visual mode in a view therefore covers the
-                                        // cell's VISIBLE content; the mouse wheel
-                                        // still pages the cell through its history.
-                                        vs.scroll_offset = 0;
-                                        vs.total_lines = vs.visible_rows;
-                                    } else if let Some(ref mut vs) = input.visual_state {
-                                        if let Some(pr) = focused_pane_rect {
-                                            vs.visible_rows = pr.height as usize;
-                                            vs.visible_cols = pr.width as usize;
-                                            vs.pane_offset_x = pr.x;
-                                            vs.pane_offset_y = pr.y;
-                                            // Place cursor at the pane's actual
-                                            // cursor position (relative to pane).
-                                            vs.cursor_row = (last_cursor_y.saturating_sub(pr.y)) as usize;
-                                            vs.cursor_col = (last_cursor_x.saturating_sub(pr.x)) as usize;
-                                            // Clamp to pane bounds.
-                                            if vs.cursor_row >= vs.visible_rows {
-                                                vs.cursor_row = vs.visible_rows.saturating_sub(1);
-                                            }
-                                            if vs.cursor_col >= vs.visible_cols {
-                                                vs.cursor_col = vs.visible_cols.saturating_sub(1);
-                                            }
-                                        } else {
-                                            // Fallback: the server reported no
-                                            // focused pane, so scope the visual
-                                            // state to the CONTENT rect. Using
-                                            // the raw terminal here would let
-                                            // the selection-highlight loop walk
-                                            // into a sidebar's columns.
-                                            let content = content_rect_now(&chrome)?;
-                                            vs.visible_rows = content.height as usize;
-                                            vs.visible_cols = content.width as usize;
-                                            vs.cursor_row = vs.visible_rows.saturating_sub(1);
-                                        }
-                                        // total_lines is at least visible_rows
-                                        // (the front buffer is all we have).
-                                        if vs.total_lines < vs.visible_rows {
-                                            vs.total_lines = vs.visible_rows;
-                                        }
-                                    }
-                                    // Baseline the VisualScroll delta tracker to this
-                                    // fresh state (scroll_offset 0 at the bottom) so the
-                                    // first cursor move measures from the right origin.
-                                    if let Some(ref vs) = input.visual_state {
-                                        last_visual_scroll = vs.scroll_offset;
-                                    }
-                                    // Request scrollback info to get accurate
-                                    // total_lines -- session-scoped, so skipped in a
-                                    // view (nothing is attached to answer it, and the
-                                    // reply would un-pin the cell's total_lines).
-                                    if active_view.is_none() {
-                                        mgr.send_foreground(ClientMessage::RequestScrollbackInfo).await?;
-                                    }
-                                }
-                                // When entering Search mode, render the prompt.
-                                if mode == Mode::Search {
-                                    if let Some(ref ss) = input.search_state {
-                                        let (c, r) = crossterm::terminal::size()?;
-                                        renderer.render_search_prompt(&ss.query_buffer, ss.phase, None, c, r)?;
-                                    }
-                                }
-                                // Hide which-key when mode changes
-                                if whichkey.visible {
-                                    whichkey.hide();
-                                    renderer.clear_overlay()?;
-                                }
-                                // Returning to Normal from a visual/search
-                                // overlay: clear_overlay above hid the hardware
-                                // cursor. Restore it to the terminal's real
-                                // position (Escape at the bottom sends no
-                                // server frame that would otherwise bring it
-                                // back).
-                                if mode == Mode::Normal {
-                                    renderer.restore_cursor(
-                                        last_cursor_x,
-                                        last_cursor_y,
-                                        last_cursor_visible,
-                                    )?;
-                                }
-                                // A view has to repaint itself. In a normal tab
-                                // the `ModeChanged` above makes the server send a
-                                // frame carrying the new mode, and painting that
-                                // frame is what redraws the status bar and lays
-                                // the visual overlay back on top. A client in a
-                                // view is detached, so no such frame ever comes:
-                                // without this, entering Visual left the status
-                                // bar reading [NORMAL] and drew no copy cursor at
-                                // all.
-                                if let Some(av) = active_view {
-                                    paint_view(
-                                        &mut renderer,
-                                        &chrome,
-                                        &views[av],
-                                        &input,
-                                        &whichkey,
-                                        &theme,
-                                        &compositor_theme,
-                                        &view_border_style,
-                                        &which_key_position,
-                                        viewport_top,
-                                        focused_pane_rect.as_ref(),
-                                    )?;
-                                }
-                                renderer.flush()?;
+                                apply_mode_change!(mode);
                             }
                             InputAction::ActivateRenameOverlay => {
                                 // Hide which-key when rename overlay activates
