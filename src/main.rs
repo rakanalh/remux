@@ -5223,6 +5223,59 @@ struct ViewRightAsk {
     asked: Instant,
 }
 
+/// What a `PaneRightUnclaimed` does with the right press this client asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unclaimed {
+    /// No ask matches its connection, pane and content point.
+    NotAsked,
+    TooLate,
+    /// The View on screen, or the cell, is not the one asked about.
+    ViewChanged,
+    /// Open the menu of cell index `cell` of the View on screen.
+    Open {
+        cell: usize,
+    },
+}
+
+impl Unclaimed {
+    fn why(self) -> &'static str {
+        match self {
+            Unclaimed::NotAsked => "nothing asked",
+            Unclaimed::TooLate => "the answer came too late",
+            Unclaimed::ViewChanged => "the view changed",
+            Unclaimed::Open { .. } => "the menu opens",
+        }
+    }
+}
+
+/// The verdict on an answer from `src` that pane `pane_id` did not take the
+/// press at content point `content`, given the ask in flight and `view`, the
+/// View on screen.
+fn unclaimed_target(
+    ask: Option<&ViewRightAsk>,
+    src: &ConnId,
+    pane_id: crate::protocol::PaneId,
+    content: (u16, u16),
+    view: Option<&crate::client::view::ClientView>,
+    now: Instant,
+) -> Unclaimed {
+    let Some(ask) = ask.filter(|a| a.conn == *src && a.pane_id == pane_id && a.content == content)
+    else {
+        return Unclaimed::NotAsked;
+    };
+    if now.saturating_duration_since(ask.asked) > VIEW_RIGHT_WAIT {
+        return Unclaimed::TooLate;
+    }
+    let cell = view.filter(|v| v.id == ask.view).and_then(|v| {
+        v.index_of_id(ask.cell_id)
+            .filter(|&i| v.cells[i].conn == *src && v.cells[i].pane_id == pane_id)
+    });
+    match cell {
+        Some(cell) => Unclaimed::Open { cell },
+        None => Unclaimed::ViewChanged,
+    }
+}
+
 /// Whether a menu may open over a View now: Normal mode, no overlay, and no
 /// menu already open.
 fn view_menu_gate(input: &InputHandler) -> bool {
@@ -6206,12 +6259,7 @@ async fn run_client_loop(
     // A View cell's right press that went to its server, so the release goes
     // to the same pane. Kept apart from `view_right`, which an answer or the
     // wait ends while the button can still be down.
-    let mut view_right_down: Option<(
-        ConnId,
-        crate::protocol::PaneId,
-        ViewId,
-        crate::protocol::CellId,
-    )> = None;
+    let mut view_right_down: Option<ViewRightAsk> = None;
     // Repaint the View on screen, if any. A failed repaint is logged: the
     // callers are notice changes, which must never end the client.
     macro_rules! repaint_active_view {
@@ -9833,8 +9881,7 @@ async fn run_client_loop(
                                             match sent {
                                                 Ok(()) => {
                                                     let view = views[av].id;
-                                                    view_right_down = Some((conn.clone(), pane_id, view, cell_id));
-                                                    view_right = Some(ViewRightAsk {
+                                                    let ask = ViewRightAsk {
                                                         conn,
                                                         pane_id,
                                                         view,
@@ -9842,7 +9889,9 @@ async fn run_client_loop(
                                                         content: (x, y),
                                                         at: (mouse.column, mouse.row),
                                                         asked: Instant::now(),
-                                                    });
+                                                    };
+                                                    view_right_down = Some(ask.clone());
+                                                    view_right = Some(ask);
                                                 }
                                                 Err(e) => log::warn!("view menu: right press to {conn:?} failed: {e:#}"),
                                             }
@@ -9851,7 +9900,9 @@ async fn run_client_loop(
                                     }
                                 }
                             } else if let MouseEventKind::Up(MouseButton::Right) = mouse.kind {
-                                if let Some((conn, pane_id, view, cell_id)) = view_right_down.take() {
+                                if let Some(ViewRightAsk { conn, pane_id, view, cell_id, content, .. }) =
+                                    view_right_down.take()
+                                {
                                     let at = (views[av].id == view)
                                         .then(|| views[av].index_of_id(cell_id))
                                         .flatten()
@@ -9865,7 +9916,7 @@ async fn run_client_loop(
                                                 &view_border_style,
                                             )
                                         })
-                                        .unwrap_or((0, 0));
+                                        .unwrap_or(content);
                                     if let Err(e) = mgr
                                         .send(
                                             &conn,
@@ -11128,31 +11179,20 @@ async fn run_client_loop(
                     // press. The menu opens only for the press this client
                     // asked about, on the View and cell still on screen.
                     Some(ServerMessage::PaneRightUnclaimed { pane_id, x, y }) => {
-                        let asked = view_right.take_if(|a| a.conn == src && a.pane_id == pane_id && a.content == (x, y));
-                        let on_screen = asked.as_ref().and_then(|a| {
-                            let av = active_view.filter(|&av| views[av].id == a.view)?;
-                            let idx = views[av]
-                                .index_of_id(a.cell_id)
-                                .filter(|&i| views[av].cells[i].conn == src && views[av].cells[i].pane_id == pane_id)?;
-                            Some((av, idx))
-                        });
-                        match (asked, on_screen) {
-                            (None, _) => {
-                                log::debug!("view menu: unclaimed right press on pane {pane_id} from {src:?} dropped, nothing asked");
+                        let on_screen = active_view.map(|av| &views[av]);
+                        let verdict = unclaimed_target(view_right.as_ref(), &src, pane_id, (x, y), on_screen, Instant::now());
+                        let asked = if verdict == Unclaimed::NotAsked { None } else { view_right.take() };
+                        match (verdict, asked, active_view) {
+                            (Unclaimed::Open { cell }, Some(a), Some(av)) if view_menu_gate(&input) => {
+                                let (tc, tr) = renderer.size();
+                                open_view_cell_menu(&mut input, mgr, &views[av], cell, a.at, (tc, tr));
+                                repaint_active_view!();
                             }
-                            (Some(a), _) if a.asked.elapsed() > VIEW_RIGHT_WAIT => {
-                                log::debug!("view menu: unclaimed right press on pane {pane_id} dropped, the answer came too late");
-                            }
-                            (Some(_), None) => {
-                                log::debug!("view menu: unclaimed right press on pane {pane_id} dropped, the view changed");
-                            }
-                            (Some(_), Some(_)) if !view_menu_gate(&input) => {
+                            (Unclaimed::Open { .. }, _, _) => {
                                 log::debug!("view menu: unclaimed right press on pane {pane_id} dropped, a mode or an overlay owns the screen");
                             }
-                            (Some(a), Some((av, idx))) => {
-                                let (tc, tr) = renderer.size();
-                                open_view_cell_menu(&mut input, mgr, &views[av], idx, a.at, (tc, tr));
-                                repaint_active_view!();
+                            (other, _, _) => {
+                                log::debug!("view menu: unclaimed right press on pane {pane_id} from {src:?} dropped, {}", other.why());
                             }
                         }
                     }
@@ -11625,8 +11665,23 @@ async fn run_client_loop(
                                             .await;
                                         match sent {
                                             Ok(()) => {
-                                                if let Err(e) = eject_view_cell(mgr, p.view, p.cell).await {
-                                                    log::warn!("{tag}: removing cell {} failed: {e:#}", p.cell);
+                                                // Every cell aliasing the closed pane goes, since
+                                                // each could only ever read `pane closed`.
+                                                let aliases: Vec<_> = active_view
+                                                    .map(|av| &views[av])
+                                                    .filter(|v| v.id == p.view)
+                                                    .map(|v| {
+                                                        v.cells
+                                                            .iter()
+                                                            .filter(|c| c.conn == src && c.pane_id == p.pane_id)
+                                                            .map(|c| c.id)
+                                                            .collect()
+                                                    })
+                                                    .unwrap_or_else(|| vec![p.cell]);
+                                                for cell in aliases {
+                                                    if let Err(e) = eject_view_cell(mgr, p.view, cell).await {
+                                                        log::warn!("{tag}: removing cell {cell} failed: {e:#}");
+                                                    }
                                                 }
                                             }
                                             Err(e) => {
@@ -12742,6 +12797,83 @@ mod tests {
                 })
                 .collect();
             v
+        }
+
+        fn ask(asked: Instant) -> ViewRightAsk {
+            ViewRightAsk {
+                conn: ConnId::Local,
+                pane_id: 21,
+                view: 4,
+                cell_id: 9,
+                content: (3, 5),
+                at: (40, 10),
+                asked,
+            }
+        }
+
+        #[test]
+        fn an_unclaimed_answer_opens_the_asked_cells_menu_and_nothing_else() {
+            let now = Instant::now();
+            let a = ask(now);
+            let v = screen_view(4, &[(8, 20), (9, 21)], 0);
+            let local = ConnId::Local;
+            assert_eq!(
+                unclaimed_target(Some(&a), &local, 21, (3, 5), Some(&v), now),
+                Unclaimed::Open { cell: 1 }
+            );
+            assert_eq!(
+                unclaimed_target(None, &local, 21, (3, 5), Some(&v), now),
+                Unclaimed::NotAsked
+            );
+            assert_eq!(
+                unclaimed_target(Some(&a), &local, 21, (3, 6), Some(&v), now),
+                Unclaimed::NotAsked,
+                "the content point differs"
+            );
+            assert_eq!(
+                unclaimed_target(
+                    Some(&a),
+                    &ConnId::Remote("mini".into()),
+                    21,
+                    (3, 5),
+                    Some(&v),
+                    now
+                ),
+                Unclaimed::NotAsked,
+                "another connection's pane 21"
+            );
+            assert_eq!(
+                unclaimed_target(
+                    Some(&a),
+                    &local,
+                    21,
+                    (3, 5),
+                    Some(&v),
+                    now + Duration::from_secs(3)
+                ),
+                Unclaimed::TooLate
+            );
+        }
+
+        #[test]
+        fn an_unclaimed_answer_for_a_removed_or_repointed_cell_or_another_view_opens_nothing() {
+            let now = Instant::now();
+            let a = ask(now);
+            let local = ConnId::Local;
+            let removed = screen_view(4, &[(8, 20)], 0);
+            let repointed = screen_view(4, &[(8, 20), (9, 22)], 0);
+            let other = screen_view(5, &[(8, 20), (9, 21)], 0);
+            for v in [&removed, &repointed, &other] {
+                assert_eq!(
+                    unclaimed_target(Some(&a), &local, 21, (3, 5), Some(v), now),
+                    Unclaimed::ViewChanged
+                );
+            }
+            assert_eq!(
+                unclaimed_target(Some(&a), &local, 21, (3, 5), None, now),
+                Unclaimed::ViewChanged,
+                "no View on screen"
+            );
         }
 
         #[test]

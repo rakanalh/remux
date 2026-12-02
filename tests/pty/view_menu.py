@@ -712,6 +712,12 @@ def case_close_cancel():
 
 def case_close_confirm():
     r = Rig("close_confirm", focus="raw")
+    wire_do(r.rundir, lambda w: w.send({"ViewAddCells": {"id": r.vid, "cells": [["Local", r.shell]]}}))
+    time.sleep(0.4)
+    r.t.pump(1.0)
+    alias = [c["id"] for c in r.view()["cells"] if c["pane_id"] == r.shell]
+    check(len(alias) == 2, f"close_confirm: fixture: two cells alias the shell pane ({alias})")
+    r.rects = dict(zip(("raw", "stub", "shell", "alias"), column_rects(r.t, 4)))
     check(open_on(r, "shell"), "close_confirm: the menu opens")
     check(pick(r.t, "Close pane", 0.6), "close_confirm: Close pane is picked")
     r.t.send(b"k", 0.3)
@@ -721,7 +727,7 @@ def case_close_confirm():
     check(r.shell not in panes, f"close_confirm: the pane is gone ({panes})")
     check(r.raw in panes and r.stub in panes, "close_confirm: the other panes of its tab remain")
     ids = [c["id"] for c in r.view()["cells"]]
-    check(r.cell["shell"] not in ids and len(ids) == 2, f"close_confirm: the cell is gone ({ids})")
+    check(not set(alias) & set(ids) and len(ids) == 2, f"close_confirm: both cells on the pane are gone ({ids})")
     check(f"view close: closing pane {r.shell}" in r.t.log("client"), "close_confirm: the client logs the close")
     r.finish()
 
