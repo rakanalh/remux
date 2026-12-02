@@ -818,6 +818,77 @@ pub fn bar_hit(
     None
 }
 
+/// A cell a left press can drag to resize a sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragHandle {
+    /// The frame line between the sidebar and the content.
+    Edge { sidebar: usize },
+    /// The rule between two laid-out panels, by panel index.
+    Rule {
+        sidebar: usize,
+        before: usize,
+        after: usize,
+    },
+}
+
+/// The [`DragHandle`] at a screen point, if any.
+///
+/// Only cells that belong to no panel qualify, so no panel loses a click: the
+/// inner frame line (the reserved seam in the tmux and flat styles, the box's
+/// inner side in the zellij style) and the rules inside the interior. A bar too
+/// small to frame has neither, and a strip is not resizable.
+pub fn drag_handle(
+    sidebars: &[SidebarGeom],
+    term_cols: u16,
+    term_rows: u16,
+    style: &BorderStyle,
+    x: u16,
+    y: u16,
+) -> Option<DragHandle> {
+    let inside = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+    for (i, bar) in bar_rects(sidebars, term_cols, term_rows) {
+        if !inside(bar) {
+            continue;
+        }
+        let s = &sidebars[i];
+        if s.is_strip() {
+            return None;
+        }
+        let frame = frame_for(s.style, style, s.edge, bar);
+        if !frame.framed {
+            return None;
+        }
+        let on_edge = match s.edge {
+            SidebarEdge::Left => x == bar.x + bar.width - 1,
+            SidebarEdge::Right => x == bar.x,
+            SidebarEdge::Bottom => y == bar.y,
+        };
+        if on_edge {
+            return Some(DragHandle::Edge { sidebar: i });
+        }
+        if !inside(frame.interior) {
+            return None;
+        }
+        let vertical = !matches!(s.edge, SidebarEdge::Bottom);
+        let laid_out = split_panels(frame.interior, &s.panels, vertical, frame.gap);
+        let along = if vertical { y } else { x };
+        return laid_out.windows(2).find_map(|pair| {
+            let ((before, a), (after, b)) = (pair[0], pair[1]);
+            let (gap_start, gap_end) = if vertical {
+                (a.y + a.height, b.y)
+            } else {
+                (a.x + a.width, b.x)
+            };
+            (along >= gap_start && along < gap_end).then_some(DragHandle::Rule {
+                sidebar: i,
+                before,
+                after,
+            })
+        });
+    }
+    None
+}
+
 /// The content rect minus the status-bar row -- the rect directional edge tests
 /// must run against, rather than the content rect itself.
 ///
@@ -875,6 +946,156 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    fn three_edges(style: SidebarStyle) -> Vec<SidebarGeom> {
+        let mut sbs = vec![
+            sb(SidebarEdge::Left, 30, &[1, 1]),
+            sb(SidebarEdge::Right, 20, &[1]),
+            sb(SidebarEdge::Bottom, 6, &[1, 1]),
+        ];
+        for s in &mut sbs {
+            s.style = style;
+        }
+        sbs
+    }
+
+    const STYLES: [(SidebarStyle, BorderStyle); 3] = [
+        (SidebarStyle::Boxed, BorderStyle::ZellijStyle),
+        (SidebarStyle::Boxed, BorderStyle::TmuxStyle),
+        (SidebarStyle::Flat, BorderStyle::ZellijStyle),
+    ];
+
+    #[test]
+    fn the_inner_line_is_an_edge_handle_over_its_whole_length() {
+        for (style, border) in STYLES {
+            let sbs = three_edges(style);
+            let h = |x, y| drag_handle(&sbs, 120, 40, &border, x, y);
+            for y in 0..39 {
+                assert_eq!(
+                    h(29, y),
+                    Some(DragHandle::Edge { sidebar: 0 }),
+                    "{style:?} {border:?} y={y}"
+                );
+                assert_eq!(
+                    h(100, y),
+                    Some(DragHandle::Edge { sidebar: 1 }),
+                    "{style:?} {border:?} y={y}"
+                );
+            }
+            for x in 30..100 {
+                assert_eq!(
+                    h(x, 33),
+                    Some(DragHandle::Edge { sidebar: 2 }),
+                    "{style:?} {border:?} x={x}"
+                );
+            }
+            assert_eq!(h(30, 5), None);
+            assert_eq!(h(99, 5), None);
+            assert_eq!(h(50, 32), None);
+        }
+    }
+
+    #[test]
+    fn a_rule_cell_names_the_panels_on_either_side() {
+        for (style, border) in STYLES {
+            let sbs = three_edges(style);
+            let rects = panel_rects(&sbs, 120, 40, &border);
+            let rect =
+                |s: usize, p: usize| rects.iter().find(|(a, b, _)| *a == s && *b == p).unwrap().2;
+            let (top, bottom) = (rect(0, 0), rect(0, 1));
+            let rule_y = top.y + top.height;
+            assert_eq!(bottom.y, rule_y + 1);
+            for x in top.x..top.x + top.width {
+                assert_eq!(
+                    drag_handle(&sbs, 120, 40, &border, x, rule_y),
+                    Some(DragHandle::Rule {
+                        sidebar: 0,
+                        before: 0,
+                        after: 1
+                    }),
+                    "{style:?} {border:?} x={x}"
+                );
+            }
+            let (l, r) = (rect(2, 0), rect(2, 1));
+            let rule_x = l.x + l.width;
+            assert_eq!(
+                drag_handle(&sbs, 120, 40, &border, rule_x, l.y + 1),
+                Some(DragHandle::Rule {
+                    sidebar: 2,
+                    before: 0,
+                    after: 1
+                })
+            );
+            assert_eq!(r.x, rule_x + 1);
+            assert_eq!(
+                drag_handle(&sbs, 120, 40, &border, top.x + 2, top.y + 2),
+                None
+            );
+            assert_eq!(drag_handle(&sbs, 120, 40, &border, l.x + 2, l.y), None);
+        }
+    }
+
+    #[test]
+    fn the_outer_sides_of_a_zellij_box_are_not_handles_but_its_inner_corners_are() {
+        let sbs = three_edges(SidebarStyle::Boxed);
+        let h = |x, y| drag_handle(&sbs, 120, 40, &ZJ, x, y);
+        assert_eq!(h(0, 5), None);
+        assert_eq!(h(5, 0), None);
+        assert_eq!(h(5, 38), None);
+        assert_eq!(h(119, 5), None);
+        assert_eq!(h(50, 38), None);
+        let rule_y = panel_rects(&sbs, 120, 40, &ZJ)[0].2.height + 1;
+        assert_eq!(h(0, rule_y), None);
+        assert_eq!(h(29, 0), Some(DragHandle::Edge { sidebar: 0 }));
+        assert_eq!(h(29, 38), Some(DragHandle::Edge { sidebar: 0 }));
+        assert_eq!(h(30, 33), Some(DragHandle::Edge { sidebar: 2 }));
+        assert_eq!(h(99, 33), Some(DragHandle::Edge { sidebar: 2 }));
+    }
+
+    #[test]
+    fn an_unframed_bar_and_a_strip_have_no_handle() {
+        for border in [BorderStyle::ZellijStyle, BorderStyle::TmuxStyle] {
+            let sbs = [sb(SidebarEdge::Left, 1, &[1])];
+            assert!(
+                !frame_for(
+                    SidebarStyle::Boxed,
+                    &border,
+                    SidebarEdge::Left,
+                    bar_rects(&sbs, 120, 40)[0].1
+                )
+                .framed
+            );
+            assert_eq!(drag_handle(&sbs, 120, 40, &border, 0, 5), None);
+
+            let mut strip = sb(SidebarEdge::Left, 30, &[1]);
+            strip.visible = false;
+            strip.collapse_to_strip = true;
+            let sbs = [strip];
+            assert!(sbs[0].is_strip());
+            assert_eq!(drag_handle(&sbs, 120, 40, &border, 0, 5), None);
+        }
+    }
+
+    #[test]
+    fn a_dropped_panel_between_two_laid_out_ones_is_skipped() {
+        let mut left = sb(SidebarEdge::Left, 30, &[1, 1, 1]);
+        left.panels[1].min_rows = 100;
+        let sbs = [left];
+        let rects = panel_rects(&sbs, 120, 40, &ZJ);
+        assert_eq!(
+            rects.iter().map(|(_, p, _)| *p).collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        let rule_y = rects[0].2.y + rects[0].2.height;
+        assert_eq!(
+            drag_handle(&sbs, 120, 40, &ZJ, 5, rule_y),
+            Some(DragHandle::Rule {
+                sidebar: 0,
+                before: 0,
+                after: 2
+            })
+        );
     }
 
     #[test]
