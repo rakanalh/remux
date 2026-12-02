@@ -88,9 +88,10 @@ def release(x, y):
 
 
 def burst(events):
-    """Events written back to back, in writes of at most 20. One write of 110
-    motion reports and a release reached the client without its release, so
-    the gesture never ended; no real terminal writes that much at once."""
+    """Events written back to back, in writes of at most 20. After one write of
+    110 motion reports and a release (1262 bytes, all written), the client
+    handled the release only when one more input byte arrived: the tail of a
+    large write waits in the client's input reader."""
     events = list(events)
     return [events[i:i + 20] for i in range(0, len(events), 20)]
 
@@ -492,6 +493,46 @@ def gate():
     return c.finish()
 
 
+def mouse_drags(c):
+    return c.t.log("server").count("MouseDrag")
+
+
+def end_on_resize():
+    """A terminal resize mid-gesture ends it as a release at the last applied
+    position, and the rest of the held gesture reaches no pane."""
+    c = Case("end_on_resize")
+    drags0 = mouse_drags(c)
+    c.send(press(LEFT_EDGE, 5))
+    c.send("".join(motion(x, 5) for x in range(LEFT_EDGE + 1, LEFT_EDGE + 7)), 0.5)
+    c.t.resize(COLS + 10, ROWS, 1.2)
+    ends = c.drag_end_lines()
+    c.check(len(ends) == 1 and "(terminal resize)" in ends[0], f"end lines {ends}")
+    c.check(c.bar("left")["size"] == 36, f"left size {c.bar('left')['size']}, wanted 36")
+    c.send("".join(motion(x, 5) for x in range(LEFT_EDGE + 7, LEFT_EDGE + 12)) + release(LEFT_EDGE + 11, 5), 0.8)
+    c.check(len(c.drag_end_lines()) == 1, "the tail started another gesture")
+    c.check(mouse_drags(c) == drags0, "the tail of the gesture reached the server as a MouseDrag")
+    c.check(c.bar("left")["size"] == 36, "the tail moved the sidebar")
+    return c.finish()
+
+
+def end_on_prefix():
+    """Leaving Normal mode mid-gesture ends it at the next loop pass."""
+    c = Case("end_on_prefix")
+    drags0 = mouse_drags(c)
+    c.send(press(LEFT_EDGE, 5))
+    c.send("".join(motion(x, 5) for x in range(LEFT_EDGE + 1, LEFT_EDGE + 5)), 0.5)
+    c.t.send(b"\x01", 0.6)
+    ends = c.drag_end_lines()
+    c.check(len(ends) == 1 and "(interrupted)" in ends[0], f"end lines {ends}")
+    c.check(c.bar("left")["size"] == 34, f"left size {c.bar('left')['size']}, wanted 34")
+    c.send("".join(motion(x, 5) for x in range(LEFT_EDGE + 5, LEFT_EDGE + 10)) + release(LEFT_EDGE + 9, 5), 0.8)
+    c.send("\x1b", 0.6)
+    c.check(len(c.drag_end_lines()) == 1, "the tail started another gesture")
+    c.check(mouse_drags(c) == drags0, "the tail of the gesture reached the server as a MouseDrag")
+    c.check(c.bar("left")["size"] == 34, "the tail moved the sidebar")
+    return c.finish()
+
+
 def keyboard_after():
     """After a rule drag the weights are cell counts, so one `Resize` key moves
     the rule by one row. It shrinks the focused upper panel: with weights that
@@ -553,6 +594,8 @@ CASES = {
         panel_untouched,
         content_untouched,
         gate,
+        end_on_resize,
+        end_on_prefix,
         view,
         keyboard_after,
     )
