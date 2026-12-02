@@ -379,10 +379,13 @@ def case_key_view(r):
     server_before = r.t.log("server").count("PaneMenu")
     r.t.prefix(b"p", 0.3)
     r.t.send(b" ", 1.0)
-    check(case, not menu_up(r.t), "no menu in a View")
+    check(case, not menu_up(r.t), "no tab pane menu in a View")
+    check(case, r.t.has("Remove from view"), "the focused cell's own menu opens instead")
+    r.t.send(b"\x1b", 0.5)
+    check(case, not r.t.has("Remove from view"), "Esc closes it")
     check(case, r.t.alive(), "the client is alive")
-    check(case, "pane menu: not available in a view" in r.t.log("client"),
-          "client.log has the view line")
+    check(case, "view menu: opened for view" in r.t.log("client"),
+          "client.log has the view menu line")
     check(case, r.t.log("server").count("PaneMenu") == server_before,
           "the local server got no PaneMenu")
 

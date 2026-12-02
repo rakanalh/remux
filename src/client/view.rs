@@ -28,6 +28,7 @@
 //! a cell nobody sees never reflows the shared pane. A float zoom hides nothing:
 //! the floated cell demands its box and the others keep demanding their tiles.
 
+use crate::client::context_menu::ViewCellFacts;
 use crate::client::registry::ConnId;
 use crate::config::theme::CompositorTheme;
 use crate::config::{BorderStyle, ZoomMode};
@@ -197,6 +198,9 @@ pub struct ClientView {
     /// over the arrangement. Independent of `layout`/`custom_tree`, exactly as
     /// the server's `zoomed_pane` is independent of `layout_mode`.
     pub zoom: Option<ZoomMode>,
+    /// The mode a toggle engages: the server's `[zoom] mode`, or the current
+    /// one while zoomed.
+    pub zoom_mode: ZoomMode,
     /// The server's `(width_pct, height_pct)` for a float's box.
     pub float_pct: (u8, u8),
 }
@@ -226,6 +230,7 @@ impl ClientView {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         }
     }
@@ -281,6 +286,7 @@ impl ClientView {
             focused,
             custom_tree: info.custom_tree.clone(),
             zoom: info.zoomed.then_some(info.zoom_mode),
+            zoom_mode: info.zoom_mode,
             float_pct: info.float_pct,
         }
     }
@@ -1551,6 +1557,37 @@ pub enum GotoRefusal {
     NotConnected(ConnId),
 }
 
+impl GotoRefusal {
+    /// The refusal in a notice's words, without the name of what was refused.
+    pub fn reason(&self) -> String {
+        match self {
+            GotoRefusal::NoCell => "this view has no cells".to_string(),
+            GotoRefusal::Pending {
+                kind: CellPending::Dormant,
+                ..
+            } => "session not restored".to_string(),
+            GotoRefusal::Pending {
+                kind: CellPending::Unverified,
+                conn,
+                ..
+            } => format!("{} not checked yet", conn_label(conn)),
+            GotoRefusal::Exited { .. } => "pane closed".to_string(),
+            GotoRefusal::NotConnected(ConnId::Local) => "local server not connected".to_string(),
+            GotoRefusal::NotConnected(ConnId::Remote(name)) => {
+                format!("remote {name} not connected")
+            }
+        }
+    }
+}
+
+/// How a connection is named in a notice.
+pub fn conn_label(conn: &ConnId) -> String {
+    match conn {
+        ConnId::Local => "local".to_string(),
+        ConnId::Remote(name) => name.clone(),
+    }
+}
+
 /// The cell "go to tab" acts on: the focused cell of `view`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GotoCell {
@@ -1568,7 +1605,16 @@ pub fn goto_cell_target(
     view: &ClientView,
     remote_connected: impl Fn(&str) -> bool,
 ) -> Result<GotoCell, GotoRefusal> {
-    let cell = view.cells.get(view.focused).ok_or(GotoRefusal::NoCell)?;
+    goto_cell_target_at(view, view.focused, remote_connected)
+}
+
+/// [`goto_cell_target`] for the cell at index `idx`, focused or not.
+pub fn goto_cell_target_at(
+    view: &ClientView,
+    idx: usize,
+    remote_connected: impl Fn(&str) -> bool,
+) -> Result<GotoCell, GotoRefusal> {
+    let cell = view.cells.get(idx).ok_or(GotoRefusal::NoCell)?;
     if let Some(kind) = cell.pending {
         return Err(GotoRefusal::Pending {
             kind,
@@ -1591,6 +1637,97 @@ pub fn goto_cell_target(
         conn: cell.conn.clone(),
         pane_id: cell.pane_id,
     })
+}
+
+/// What the context menu of cell `idx` offers, or `None` with no such cell.
+/// `blocked` is the reason the cell has no pane to go to or close, the same
+/// refusal "go to tab" gives.
+pub fn cell_menu_facts(
+    view: &ClientView,
+    idx: usize,
+    remote_connected: impl Fn(&str) -> bool,
+) -> Option<ViewCellFacts> {
+    let cell = view.cells.get(idx)?;
+    Some(ViewCellFacts {
+        view: view.id,
+        cell: cell.id,
+        zoomed: view.zoom.is_some() && view.focused == idx,
+        zoom_mode: view.zoom_mode,
+        monocle: matches!(view.layout, LayoutMode::Monocle(_)) && view.custom_tree.is_none(),
+        blocked: goto_cell_target_at(view, idx, remote_connected)
+            .err()
+            .map(|r| r.reason()),
+    })
+}
+
+/// Where a menu opened for cell `idx` by key is anchored: the top-left of the
+/// cell's interior, or of its rect when it has none. `None` when the layout
+/// does not place the cell.
+pub fn cell_menu_anchor(
+    view: &ClientView,
+    area: Rect,
+    idx: usize,
+    style: &BorderStyle,
+) -> Option<(u16, u16)> {
+    let rect = cell_rects(view, area).get(idx).copied().flatten()?;
+    let (ix, iy, iw, ih) = cell_interior(
+        rect.x as usize,
+        rect.y as usize,
+        rect.width as usize,
+        rect.height as usize,
+        cell_style(view, idx, style),
+    );
+    Some(if iw == 0 || ih == 0 {
+        (rect.x, rect.y)
+    } else {
+        (ix as u16, iy as u16)
+    })
+}
+
+/// What a right press at `(x, y)` in the View's area does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewRightPress {
+    /// Open the menu of cell `cell` here and now.
+    Menu {
+        cell: usize,
+    },
+    /// Ask the pane's server, at content coordinates `(x, y)`: its application
+    /// takes the press if it tracks the mouse, and the menu opens otherwise.
+    Ask {
+        cell: usize,
+        x: u16,
+        y: u16,
+    },
+    Nothing,
+}
+
+/// The decision for a right press in a View. Only the pane's own server knows
+/// whether its application tracks the mouse, so a press on live content is a
+/// question for it; a border, a cell with no live content and a `forced`
+/// press are answered here. The Monocle strip has no menu.
+pub fn view_right_press(
+    view: &ClientView,
+    area: Rect,
+    x: u16,
+    y: u16,
+    style: &BorderStyle,
+    theme: &CompositorTheme,
+    forced: bool,
+) -> ViewRightPress {
+    let Some(cell) = cell_at(view, area, x, y, style, theme) else {
+        return ViewRightPress::Nothing;
+    };
+    let in_float = float_box(view, area).is_some_and(|r| rect_holds(r, x, y));
+    if !in_float && monocle_strip_rect(view, area).is_some_and(|r| rect_holds(r, x, y)) {
+        return ViewRightPress::Nothing;
+    }
+    if forced {
+        return ViewRightPress::Menu { cell };
+    }
+    match cell_content_at(view, area, x, y, style) {
+        Some((idx, cx, cy)) if idx == cell => ViewRightPress::Ask { cell, x: cx, y: cy },
+        _ => ViewRightPress::Menu { cell },
+    }
 }
 
 /// The fewest columns a notice keeps before the layout name is dropped for it.
@@ -1955,6 +2092,7 @@ mod tests {
             focused,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         }
     }
@@ -1982,6 +2120,238 @@ mod tests {
 
     fn mini() -> ConnId {
         ConnId::Remote("mini".to_string())
+    }
+
+    // -- The cell menu ---------------------------------------------------------
+
+    #[test]
+    fn a_refusal_reads_as_the_notice_words_for_each_kind() {
+        let cases = [
+            (GotoRefusal::NoCell, "this view has no cells"),
+            (
+                GotoRefusal::Pending {
+                    kind: CellPending::Dormant,
+                    cell: 1,
+                    conn: ConnId::Local,
+                },
+                "session not restored",
+            ),
+            (
+                GotoRefusal::Pending {
+                    kind: CellPending::Unverified,
+                    cell: 1,
+                    conn: mini(),
+                },
+                "mini not checked yet",
+            ),
+            (
+                GotoRefusal::Exited {
+                    conn: ConnId::Local,
+                    pane_id: 2,
+                },
+                "pane closed",
+            ),
+            (
+                GotoRefusal::NotConnected(ConnId::Local),
+                "local server not connected",
+            ),
+            (
+                GotoRefusal::NotConnected(mini()),
+                "remote mini not connected",
+            ),
+        ];
+        for (refusal, want) in cases {
+            assert_eq!(refusal.reason(), want);
+        }
+    }
+
+    #[test]
+    fn menu_facts_name_the_cell_its_zoom_and_why_it_is_blocked() {
+        let mut v = view_n(3, gridv(), 0);
+        v.id = 5;
+        v.zoom_mode = ZoomMode::Float;
+        v.cells[2].exited = true;
+        let f = cell_menu_facts(&v, 1, |_| true).expect("facts");
+        assert_eq!(
+            f,
+            ViewCellFacts {
+                view: 5,
+                cell: 2,
+                zoomed: false,
+                zoom_mode: ZoomMode::Float,
+                monocle: false,
+                blocked: None,
+            }
+        );
+        assert_eq!(
+            cell_menu_facts(&v, 2, |_| true).unwrap().blocked.as_deref(),
+            Some("pane closed")
+        );
+        assert!(cell_menu_facts(&v, 3, |_| true).is_none());
+        v.zoom = Some(ZoomMode::Float);
+        assert!(cell_menu_facts(&v, 0, |_| true).unwrap().zoomed);
+        assert!(
+            !cell_menu_facts(&v, 1, |_| true).unwrap().zoomed,
+            "only the zoomed cell"
+        );
+        let mut m = view_n(2, monoclev(), 0);
+        assert!(cell_menu_facts(&m, 0, |_| true).unwrap().monocle);
+        m.custom_tree = Some(m.auto_tree());
+        assert!(
+            !cell_menu_facts(&m, 0, |_| true).unwrap().monocle,
+            "a custom tree is not Monocle"
+        );
+    }
+
+    #[test]
+    fn with_another_cell_floated_each_zoom_row_zooms_in_the_mode_it_names() {
+        use crate::client::context_menu::{view_cell_items, MenuAction, ViewCellOp};
+        let mut v = view_n(2, gridv(), 0);
+        v.zoom = Some(ZoomMode::Float);
+        v.zoom_mode = ZoomMode::Float;
+        let f = cell_menu_facts(&v, 1, |_| true).expect("facts");
+        assert!(!f.zoomed);
+        let items = view_cell_items(&f, &|_| None);
+        for item in items.iter().take(2) {
+            let MenuAction::ViewCell {
+                op: ViewCellOp::Zoom(mode),
+                ..
+            } = item.action
+            else {
+                panic!("not a zoom row: {item:?}");
+            };
+            let named = match item.label.as_str() {
+                "Float zoom" => ZoomMode::Float,
+                "Fullscreen zoom" => ZoomMode::Fullscreen,
+                other => panic!("unexpected row {other}"),
+            };
+            assert_eq!(mode, Some(named), "{}", item.label);
+        }
+    }
+
+    #[test]
+    fn a_key_menu_anchors_at_the_cells_interior_in_either_style() {
+        let v = view_n(2, gridv(), 1);
+        let rect = cell_rects(&v, area(80, 24))[1].unwrap();
+        assert_eq!(
+            cell_menu_anchor(&v, area(80, 24), 1, &zj()),
+            Some((rect.x + 1, rect.y + 1))
+        );
+        let (ix, iy, _, _) = cell_interior(
+            rect.x as usize,
+            rect.y as usize,
+            rect.width as usize,
+            rect.height as usize,
+            &tmx(),
+        );
+        assert_eq!(
+            cell_menu_anchor(&v, area(80, 24), 1, &tmx()),
+            Some((ix as u16, iy as u16))
+        );
+        let m = view_n(2, monoclev(), 0);
+        assert_eq!(
+            cell_menu_anchor(&m, area(80, 24), 1, &zj()),
+            None,
+            "a hidden cell"
+        );
+    }
+
+    fn live_view(n: usize, layout: LayoutMode, focused: usize) -> ClientView {
+        let cells = (1..=n as PaneId)
+            .map(|id| cell_with(id, Some(snap_filled(80, 30, 'x'))))
+            .collect();
+        view_of(cells, layout, focused)
+    }
+
+    fn press(v: &ClientView, x: u16, y: u16, forced: bool) -> ViewRightPress {
+        view_right_press(v, area(80, 24), x, y, &zj(), &tt(), forced)
+    }
+
+    #[test]
+    fn a_right_press_on_content_asks_and_on_a_border_opens_the_menu() {
+        let v = live_view(2, gridv(), 0);
+        let rect = cell_rects(&v, area(80, 24))[1].unwrap();
+        let (cx, cy) = (rect.x + 3, rect.y + 2);
+        let (col, row) = cell_content_pos(&v, area(80, 24), 1, cx, cy, &zj()).unwrap();
+        assert_eq!(
+            press(&v, cx, cy, false),
+            ViewRightPress::Ask {
+                cell: 1,
+                x: col,
+                y: row
+            }
+        );
+        assert_eq!(
+            press(&v, rect.x, rect.y + 2, false),
+            ViewRightPress::Menu { cell: 1 }
+        );
+        assert_eq!(press(&v, cx, cy, true), ViewRightPress::Menu { cell: 1 });
+        assert_eq!(
+            press(&v, 79, 23, false),
+            ViewRightPress::Nothing,
+            "the bar row"
+        );
+    }
+
+    #[test]
+    fn a_right_press_on_a_cell_with_no_live_content_opens_the_menu() {
+        let edits: [fn(&mut ViewCell); 6] = [
+            |c| c.exited = true,
+            |c| c.disconnected = true,
+            |c| c.unavailable = Some("x".into()),
+            |c| c.pending = Some(CellPending::Dormant),
+            |c| c.snapshot = None,
+            |c| c.snapshot.as_mut().unwrap().session_visible = true,
+        ];
+        for edit in edits {
+            let mut v = live_view(2, gridv(), 0);
+            edit(&mut v.cells[1]);
+            let rect = cell_rects(&v, area(80, 24))[1].unwrap();
+            assert_eq!(
+                press(&v, rect.x + 3, rect.y + 2, false),
+                ViewRightPress::Menu { cell: 1 }
+            );
+        }
+    }
+
+    #[test]
+    fn a_right_press_on_the_monocle_strip_does_nothing() {
+        let v = live_view(2, monoclev(), 0);
+        let strip = monocle_strip_rect(&v, area(80, 24)).unwrap();
+        assert_eq!(
+            press(&v, strip.x + 2, strip.y, false),
+            ViewRightPress::Nothing
+        );
+        assert_eq!(
+            press(&v, strip.x + 2, strip.y, true),
+            ViewRightPress::Nothing
+        );
+        let rect = cell_rects(&v, area(80, 24))[0].unwrap();
+        assert!(matches!(
+            press(&v, rect.x + 3, rect.y + 2, false),
+            ViewRightPress::Ask { cell: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn a_right_press_in_a_float_box_is_the_floated_cells_over_the_tile_beneath() {
+        let mut v = live_view(2, gridv(), 1);
+        v.zoom = Some(ZoomMode::Float);
+        let tile0 = layout_rects(&v, area(80, 24))[0].unwrap();
+        let fbox = float_box(&v, area(80, 24)).unwrap();
+        let (x, y) = (fbox.x + 2, fbox.y + 2);
+        assert!(
+            rect_holds(tile0, x, y),
+            "the point is over cell 0's tile too"
+        );
+        assert!(matches!(
+            press(&v, x, y, false),
+            ViewRightPress::Ask { cell: 1, .. }
+        ));
+        assert_eq!(
+            press(&v, fbox.x, fbox.y + 1, false),
+            ViewRightPress::Menu { cell: 1 }
+        );
     }
 
     #[test]
@@ -2741,6 +3111,7 @@ mod tests {
             focused: 1,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         let theme = tt();
@@ -2794,6 +3165,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         let a = area(80, 24);
@@ -2826,6 +3198,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         let a = area(80, 24);
@@ -2853,6 +3226,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         let a = area(80, 24);
@@ -2980,6 +3354,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         for (w, h) in [(1u16, 1u16), (5, 1), (10, 2), (10, 3), (0, 0)] {
@@ -3018,6 +3393,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         let a = area(80, 24);
@@ -3045,6 +3421,7 @@ mod tests {
             focused: 1,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         let a = area(80, 24);
@@ -3115,6 +3492,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         let a = area(80, 24);
@@ -3145,6 +3523,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         let a = area(80, 24);
@@ -3163,6 +3542,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         let buf = composite(&view, area(80, 24), &tt(), "NORMAL", &zj());
@@ -3389,6 +3769,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         let buf = composite(&view, area(80, 24), &tt(), "NORMAL", &zj());
@@ -3411,6 +3792,7 @@ mod tests {
             focused: 1,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         let buf = composite(&view, area(80, 24), &tt(), "NORMAL", &zj());
@@ -3433,6 +3815,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         let a = area(80, 24);
@@ -3461,6 +3844,7 @@ mod tests {
             focused: 1,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         assert_eq!(cell_at(&view, area(80, 24), 5, 5, &zj(), &tt()), Some(1));
@@ -3480,6 +3864,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         let a = area(80, 24);
@@ -3501,6 +3886,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         assert_eq!(focused_cursor(&view2, a, &zj()), None);
@@ -3519,6 +3905,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         assert_eq!(focused_cursor(&view3, a, &zj()), None);
@@ -3558,6 +3945,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         // Sanity: confirm the grid lays 4 cells as a 2x2 (two rows of two), so
@@ -3616,6 +4004,7 @@ mod tests {
             focused: 1, // B (bottom) focused
             custom_tree: Some(tree),
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         // Focus UP from the bottom cell must reach the TOP cell (index 0 = A).
@@ -3643,6 +4032,7 @@ mod tests {
             focused: 0,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         assert!(view.move_focus(FocusDirection::Right, cells));
@@ -3672,6 +4062,7 @@ mod tests {
             focused: 2,
             custom_tree: None,
             zoom: None,
+            zoom_mode: ZoomMode::Fullscreen,
             float_pct: (90, 90),
         };
         view.cells.pop();
@@ -3699,6 +4090,7 @@ mod tests {
                 focused: 0,
                 custom_tree: None,
                 zoom: None,
+                zoom_mode: ZoomMode::Fullscreen,
                 float_pct: (90, 90),
             };
             let a = area(80, 24);

@@ -277,6 +277,7 @@ A right click opens a context menu at the pointer. Its rows depend on what you c
 | A row of the [sessions panel](/remux/sidebars/) | Session: `Switch`, `Rename`, `Kill session`. Tab: `Switch`, `Rename`, `Close tab`. |
 | A row of the agents panel | `Go to pane`, `Zoom` (zooms that pane and never releases a zoom), `Close pane` |
 | A row of the files panel | A file: `Open in split`, `Copy path`. A directory: `Copy path`. |
+| A cell of a [view](/remux/views/) | The zoom rows a pane shows (or `Unzoom`), `Go to tab`, `Remove from view`, `Close pane` (asks first). See [Right click in a view](#right-click-in-a-view). |
 
 <!-- os-keys: off -->
 
@@ -301,11 +302,26 @@ The server decides what a right click on a pane does:
 - With `[mouse] menu_modifier` held (Alt by default), a right click on a pane opens its menu even when the application tracks the mouse, and neither the press nor the release reaches the application. Inside the popup terminal it does nothing. A plain right click is unchanged. See [`[mouse]`](/remux/config-reference/#mouse).
 - In Visual mode, while a key chord is pending, and while a prompt or the session manager is open, a right click does nothing.
 
-`Prefix p Space` (`PaneMenu`) opens the focused pane's menu from the keyboard, at the pane's top-left corner. It works over an application that takes the right button and in terminals that keep Alt+click or Ctrl+right-click for themselves. It does nothing in Visual or Search mode, while the popup is up, or in a [view](/remux/views/).
+`Prefix p Space` (`PaneMenu`) opens the focused pane's menu from the keyboard, at the pane's top-left corner. It works over an application that takes the right button and in terminals that keep Alt+click or Ctrl+right-click for themselves. It does nothing in Visual or Search mode or while the popup is up. In a [view](/remux/views/) it opens the focused cell's menu.
 
 Opening the menu on a pane or a tab first moves focus to it. Every row names the pane, tab or session that was clicked, so a row acts on that target even if the layout changed while the menu was open, and does nothing when the target no longer exists. Escaping the menu leaves the focus where the click put it.
 
-Only the right button press and release are forwarded to applications. A right-drag is not: motion with the right button held reaches neither the application nor the menu. The border rule needs `border_style = "zellij_style"`, where each pane draws its own border. With `border_style = "tmux_style"` a pane has no border of its own, and the gap between panes belongs to no pane, so a right click there opens nothing; the label of a stacked pane opens that pane's menu in both styles. A right click inside a live [view](/remux/views/) is not handled yet.
+Only the right button press and release are forwarded to applications. A right-drag is not: motion with the right button held reaches neither the application nor the menu. The border rule needs `border_style = "zellij_style"`, where each pane draws its own border. With `border_style = "tmux_style"` a pane has no border of its own, and the gap between panes belongs to no pane, so a right click there opens nothing; the label of a stacked pane opens that pane's menu in both styles.
+
+### Right click in a view
+
+A cell of a [view](/remux/views/) is an alias of a pane that lives elsewhere, so its menu offers what makes sense for an alias:
+
+| Row | Does |
+|---|---|
+| The zoom rows, or `Unzoom` | Focuses the cell, then zooms it in the view, as `Prefix z` does. `Fullscreen zoom` is dimmed in Monocle. |
+| `Go to tab` | Leaves the view for the cell's own pane, in its session and tab, on its own machine (`Prefix w g` for the focused cell). |
+| `Remove from view` | Takes the cell out of the view. The pane lives on. |
+| `Close pane` | Asks first, resting on Cancel, then closes the real pane on its own machine and takes the cell out of the view. |
+
+A right click on a cell's content goes to the pane's application when it tracks the mouse, and opens the menu otherwise; the pane's own server decides, so this works for a cell on a remote. A right click on a cell's border, on a cell with nothing live in it (not restored, closed, disconnected, or showing **Active in session**), or with `[mouse] menu_modifier` held always opens the menu, and the application gets nothing. `Prefix p Space` opens the focused cell's menu. A right click never moves the view's focus and does not end a float zoom; the Monocle title strip has no menu.
+
+For a cell whose pane cannot be reached, `Go to tab` and `Close pane` are dimmed, and the view's bar says why, for example `session not restored: Go to tab and Close pane are unavailable`. A click on a dimmed row shows the reason again.
 
 ## Session manager chords
 
@@ -363,7 +379,7 @@ Every action you can bind or run from the command palette. The names are PascalC
 | `PaneToggleZoom` | Zoom or unzoom the focused pane, as `[zoom] mode` says (fullscreen by default, or a float over the layout). Releases a zoom of either kind |
 | `PaneToggleZoomFullscreen` | Zoom the focused pane to fill the tab whatever `[zoom] mode` says, or release a zoom of either kind. Refused in Monocle. No default key |
 | `PaneToggleZoomFloat` | Zoom the focused pane as a float whatever `[zoom] mode` says, or release a zoom of either kind. No default key |
-| `PaneMenu` | Open the [pane menu](#context-menu) for the focused pane, anchored at its top-left corner. `Prefix p Space` by default. Does nothing in Visual or Search mode, while the popup is up, or in a View |
+| `PaneMenu` | Open the [pane menu](#context-menu) for the focused pane, anchored at its top-left corner; in a View, the focused cell's [menu](#right-click-in-a-view). `Prefix p Space` by default. Does nothing in Visual or Search mode or while the popup is up |
 | `PaneClear` | Send `Ctrl-l` to the focused pane, so the shell clears the screen. The scrollback stays. Like a `Ctrl-l` typed in a plain terminal, it goes to whatever program is running there, which reads it as input. `Cmd-l` by default |
 | `PaneClearScrollback` | Clear the focused pane and drop its scrollback. When the shell is at its prompt it is also sent `Ctrl-l`, so it redraws the prompt. A running command, such as ssh, is sent nothing, and the line the cursor is on stays, moved to the top, as a native terminal's Cmd+K leaves it. On the alternate screen (a full-screen program) only the scrollback is dropped and nothing is sent. Works on a View's focused cell, on any machine. `Cmd-k` and `Prefix p c` by default |
 | `PaneRename` | Rename the focused pane (prompts) |

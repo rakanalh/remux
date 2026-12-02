@@ -46,12 +46,15 @@ A view takes over the keyboard while it's on screen. The familiar pane keys act 
 | Resize two cells with the mouse | drag the border between them |
 | Make the focused cell the master | `Alt-m` or `Ctrl-a p m` |
 | Remove the focused cell from the view | `Ctrl-a w x` or `Ctrl-a p x` |
+| Open a cell's menu: zoom, go to tab, remove from view, close pane | Right click the cell, or `Ctrl-a p Space` for the focused cell |
 
 Everything else you type goes to the pane behind the focused cell.
 
 :::caution
 Removing a cell never closes the pane. `Ctrl-a p x`, which closes a pane in a normal tab, only takes the cell out of the view here. Other tab and pane commands, such as splitting or opening a tab, do nothing while a view is on screen.
 :::
+
+A right click on a cell whose application tracks the mouse goes to that application, as it does in a tab; on a cell's border, or with Alt held, it opens the cell's menu instead. The menu's `Close pane` is the one row that closes the real pane, and it asks first. See [Right click in a view](/remux/keybindings/#right-click-in-a-view).
 
 ## Layouts in a view
 

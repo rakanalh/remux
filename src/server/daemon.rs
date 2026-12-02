@@ -7564,8 +7564,22 @@ async fn handle_client_message(
             x,
             y,
             release,
+            popup: _,
+            force_menu,
+            pane_id: Some(pane_id),
+        } => {
+            handle_pane_right_click(
+                client_id, pane_id, x, y, release, force_menu, panes, clients,
+            )
+            .await
+        }
+        ClientMessage::RightClick {
+            x,
+            y,
+            release,
             popup,
             force_menu,
+            pane_id: None,
         } => {
             handle_right_click(
                 client_id,
@@ -8030,11 +8044,10 @@ entries={} error={:?} truncated={}",
                 MouseRoute::App { sgr, .. } => {
                     // Cell coordinates arrive content-relative; a report is
                     // 1-based.
-                    let bytes = wheel_report(sgr, up, x + 1, y + 1);
+                    let (col, row) = (x.saturating_add(1), y.saturating_add(1));
+                    let bytes = wheel_report(sgr, up, col, row);
                     log::debug!(
-                        "server: ScrollPane->app client_id={client_id} pane_id={pane_id} sgr={sgr} up={up} col={} row={}",
-                        x + 1,
-                        y + 1
+                        "server: ScrollPane->app client_id={client_id} pane_id={pane_id} sgr={sgr} up={up} col={col} row={row}"
                     );
                     return write_to_pane(panes, pane_id, &bytes).await;
                 }
@@ -11181,6 +11194,25 @@ async fn handle_command(
         }
         RemuxCommand::PaneCloseById { session, pane_id } => {
             log::debug!("server: PaneCloseById session={session:?} pane_id={pane_id}");
+            // Pane ids are server-global, and the caller's session name can be
+            // older than a pane move or a session rename: a View cell's menu
+            // names the session from a tree it read before the close.
+            let session = {
+                let st = state.lock().await;
+                let holds = st
+                    .sessions
+                    .get(&session)
+                    .is_some_and(|s| s.tabs.iter().any(|t| t.pane_order.contains(&pane_id)));
+                match st.session_of_pane(pane_id) {
+                    Some(owner) if !holds => {
+                        log::info!(
+                            "PaneCloseById: pane {pane_id} is not in session '{session}'; closing it in '{owner}'"
+                        );
+                        owner.to_string()
+                    }
+                    _ => session,
+                }
+            };
             // If the pane is in the target session's active tab, reuse close_pane
             // (which handles layout collapse, tab removal, last-session removal,
             // client switch, and its own resize/broadcast). If it lives in a
@@ -15336,7 +15368,16 @@ async fn handle_pane_mouse_click(
         } else {
             ButtonPhase::Press
         };
-        return forward_button(panes, pane_id, sgr, motion, phase, x + 1, y + 1).await;
+        return forward_button(
+            panes,
+            pane_id,
+            sgr,
+            motion,
+            phase,
+            x.saturating_add(1),
+            y.saturating_add(1),
+        )
+        .await;
     }
     // Only repaint when something actually changed: a plain click-to-focus in a
     // view is the common case and should cost no extra frame.
@@ -15344,6 +15385,90 @@ async fn handle_pane_mouse_click(
         stream_pane_content(pane_id, state, panes, clients).await;
     }
     Ok(())
+}
+
+/// A right-button press or release inside a View cell, in that pane's content
+/// coordinates.
+///
+/// A press goes to an application that tracks the mouse, unless `force_menu`;
+/// any other press is answered with [`ServerMessage::PaneRightUnclaimed`], so
+/// the client opens its own menu for the cell. A release reaches the pane only
+/// when this client's last press was forwarded to that pane. Nothing here moves
+/// a session's focus or renders: a View cell is an alias, and its session is
+/// not on this client's screen. Only a client subscribed to the pane may drive
+/// it, as in [`handle_pane_mouse_click`], whose lock order this keeps: each
+/// lock is taken and dropped on its own, never nested.
+#[allow(clippy::too_many_arguments)]
+async fn handle_pane_right_click(
+    client_id: u64,
+    pane_id: PaneId,
+    x: u16,
+    y: u16,
+    release: bool,
+    force_menu: bool,
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+) -> Result<()> {
+    // Taken before the subscription test, so a press forwarded before an
+    // unsubscribe cannot hand its stale `right_press` to a later release.
+    let (pressed, subscribed) = {
+        let mut cls = clients.lock().await;
+        let Some(conn) = cls.get_mut(&client_id) else {
+            return Ok(());
+        };
+        (
+            conn.right_press.take(),
+            conn.subscribed_panes.contains_key(&pane_id),
+        )
+    };
+    if !subscribed {
+        return Ok(());
+    }
+    let route = route_of_pane(panes, pane_id, MouseGesture::Button, false).await;
+    if release {
+        if let (Some(MouseRoute::App { sgr, motion }), Some(true)) =
+            (route, pressed.map(|p| p == pane_id))
+        {
+            forward_button_as(
+                panes,
+                pane_id,
+                Button::Right,
+                sgr,
+                motion,
+                ButtonPhase::Release,
+                x.saturating_add(1),
+                y.saturating_add(1),
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+    match route {
+        None => Ok(()),
+        Some(MouseRoute::App { sgr, motion }) if !force_menu => {
+            if let Some(c) = clients.lock().await.get_mut(&client_id) {
+                c.right_press = Some(pane_id);
+            }
+            forward_button_as(
+                panes,
+                pane_id,
+                Button::Right,
+                sgr,
+                motion,
+                ButtonPhase::Press,
+                x.saturating_add(1),
+                y.saturating_add(1),
+            )
+            .await
+        }
+        Some(_) => {
+            if let Some(c) = clients.lock().await.get(&client_id) {
+                let _ =
+                    c.tx.send(ServerMessage::PaneRightUnclaimed { pane_id, x, y });
+            }
+            Ok(())
+        }
+    }
 }
 
 /// A left-drag inside a View cell: select text in that cell's source pane.
@@ -15424,7 +15549,16 @@ async fn handle_pane_mouse_drag(
         } else {
             ButtonPhase::Motion
         };
-        return forward_button(panes, pane_id, sgr, motion, phase, end_x + 1, end_y + 1).await;
+        return forward_button(
+            panes,
+            pane_id,
+            sgr,
+            motion,
+            phase,
+            end_x.saturating_add(1),
+            end_y.saturating_add(1),
+        )
+        .await;
     }
     // No scrolling into the primary screen's history from an alt-screen cell,
     // and therefore no repeat timer either (see `MouseRoute::Remux`).
@@ -17033,7 +17167,7 @@ fn build_view_list_message(st: &ServerState, zoom: &crate::config::ZoomConfig) -
             custom_tree: v.custom_tree.clone(),
             focused: v.focused,
             zoomed: v.zoom.is_some(),
-            zoom_mode: v.zoom.unwrap_or_default(),
+            zoom_mode: v.zoom.unwrap_or(zoom.mode),
             float_pct: zoom.float_pct(),
         })
         .collect();
@@ -23708,6 +23842,28 @@ mod popup_tests {
     }
 
     #[tokio::test]
+    async fn closing_by_id_under_a_stale_session_name_closes_the_pane_where_it_lives() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
+        rig.new_tab(dir.path()).await;
+        let second = rig.split_tab(1, dir.path()).await;
+        rig.command(RemuxCommand::TabGoto(0)).await;
+        rig.command(RemuxCommand::PaneCloseById {
+            session: "renamed-away".to_string(),
+            pane_id: second,
+        })
+        .await;
+        let st = rig.state.lock().await;
+        assert!(
+            !st.sessions["main"].tabs[1].pane_order.contains(&second),
+            "the pane is closed in the session that holds it"
+        );
+        assert_eq!(st.sessions["main"].tabs[1].pane_order.len(), 1);
+        drop(st);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
     async fn pane_new_in_tab_with_its_popup_up_leaves_the_focus_alone() {
         let dir = tempfile::tempdir().expect("dir");
         let rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
@@ -25022,6 +25178,250 @@ mod popup_tests {
             !output_has(&rig, left, &["<2;"], 1000).await,
             "neither half reached the app"
         );
+        rig.finish().await;
+    }
+
+    async fn pane_right(rig: &Rig, pane: PaneId, x: u16, y: u16, release: bool, force: bool) {
+        handle_pane_right_click(CLIENT, pane, x, y, release, force, &rig.panes, &rig.clients)
+            .await
+            .expect("pane right click");
+    }
+
+    async fn subscribe(rig: &Rig, pane: PaneId) {
+        rig.clients
+            .lock()
+            .await
+            .get_mut(&CLIENT)
+            .expect("client")
+            .subscribed_panes
+            .insert(pane, None);
+    }
+
+    fn unclaimed(msgs: &[ServerMessage]) -> Vec<(PaneId, u16, u16)> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerMessage::PaneRightUnclaimed { pane_id, x, y } => Some((*pane_id, *x, *y)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn focused_of(rig: &Rig) -> PaneId {
+        rig.state.lock().await.sessions["main"].tabs[0].focused_pane
+    }
+
+    #[tokio::test]
+    async fn a_pane_scoped_right_click_on_a_tracking_app_is_forwarded_with_its_release() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        subscribe(&rig, left).await;
+        let focused = focused_of(&rig).await;
+        rig.drain();
+
+        pane_right(&rig, left, 3, 4, false, false).await;
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, Some(left));
+        pane_right(&rig, left, 3, 4, true, false).await;
+
+        assert!(
+            output_has(&rig, left, &["<2;4;5M", "<2;4;5m"], 5000).await,
+            "the press and the release reached the app, 1-based"
+        );
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, None);
+        let msgs = rig.drain();
+        assert!(
+            unclaimed(&msgs).is_empty() && menus(&msgs).is_empty(),
+            "{msgs:?}"
+        );
+        assert_eq!(focused_of(&rig).await, focused);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_pane_scoped_right_click_on_a_shell_is_unclaimed_and_writes_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        subscribe(&rig, left).await;
+        let focused = focused_of(&rig).await;
+        assert_ne!(focused, left);
+        rig.drain();
+
+        pane_right(&rig, left, 2, 7, false, false).await;
+        pane_right(&rig, left, 2, 7, true, false).await;
+
+        let msgs = rig.drain();
+        assert_eq!(unclaimed(&msgs), vec![(left, 2, 7)]);
+        assert!(menus(&msgs).is_empty());
+        assert!(
+            !output_has(&rig, left, &["<2;"], 1000).await,
+            "nothing reached the shell"
+        );
+        assert_eq!(focused_of(&rig).await, focused);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_forced_pane_scoped_right_click_is_unclaimed_and_neither_half_is_forwarded() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        subscribe(&rig, left).await;
+        let focused = focused_of(&rig).await;
+        rig.drain();
+
+        pane_right(&rig, left, 3, 4, false, true).await;
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, None);
+        pane_right(&rig, left, 3, 4, true, true).await;
+
+        assert_eq!(unclaimed(&rig.drain()), vec![(left, 3, 4)]);
+        assert!(
+            !output_has(&rig, left, &["<2;"], 1000).await,
+            "neither half reached the app"
+        );
+        assert_eq!(focused_of(&rig).await, focused);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_pane_scoped_right_click_at_the_largest_coordinate_does_not_overflow() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        subscribe(&rig, left).await;
+        rig.drain();
+
+        pane_right(&rig, left, u16::MAX, u16::MAX, false, false).await;
+        pane_right(&rig, left, u16::MAX, u16::MAX, true, false).await;
+
+        assert!(
+            output_has(&rig, left, &["<2;65535;65535M", "<2;65535;65535m"], 5000).await,
+            "the report saturates at the largest coordinate"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_pane_scoped_left_click_and_drag_at_the_largest_coordinate_do_not_overflow() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        subscribe(&rig, left).await;
+        rig.drain();
+
+        let max = u16::MAX;
+        handle_pane_mouse_click(
+            CLIENT,
+            left,
+            max,
+            max,
+            false,
+            &rig.state,
+            &rig.panes,
+            &rig.clients,
+        )
+        .await
+        .expect("click");
+        handle_pane_mouse_drag(
+            CLIENT,
+            left,
+            max,
+            max,
+            max,
+            max,
+            true,
+            &rig.state,
+            &rig.panes,
+            &rig.clients,
+            &rig.config,
+        )
+        .await
+        .expect("drag");
+
+        assert!(
+            output_has(&rig, left, &["<0;65535;65535M", "<0;65535;65535m"], 5000).await,
+            "both reports saturate at the largest coordinate"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_release_after_an_unsubscribe_still_ends_the_forwarded_press() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        subscribe(&rig, left).await;
+        rig.drain();
+
+        pane_right(&rig, left, 3, 4, false, false).await;
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, Some(left));
+        rig.clients
+            .lock()
+            .await
+            .get_mut(&CLIENT)
+            .expect("client")
+            .subscribed_panes
+            .remove(&left);
+        pane_right(&rig, left, 3, 4, true, false).await;
+
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, None);
+        assert!(
+            !output_has(&rig, left, &["<2;4;5m"], 1000).await,
+            "an unsubscribed client's release reaches nothing"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_pane_scoped_wheel_at_the_largest_coordinate_does_not_overflow() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        subscribe(&rig, left).await;
+        rig.drain();
+
+        rig.message(ClientMessage::ScrollPane {
+            pane_id: left,
+            up: true,
+            lines: 3,
+            x: u16::MAX,
+            y: u16::MAX,
+        })
+        .await;
+
+        assert!(
+            output_has(&rig, left, &["<64;65535;65535M"], 5000).await,
+            "the wheel report saturates at the largest coordinate"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_pane_scoped_right_click_on_a_closed_or_unsubscribed_pane_does_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, middle, _right) = three_panes(&rig, dir.path()).await;
+        let focused = focused_of(&rig).await;
+        subscribe(&rig, 9999).await;
+        rig.drain();
+
+        pane_right(&rig, 9999, 1, 1, false, false).await;
+        pane_right(&rig, middle, 1, 1, false, false).await;
+        track_mouse(&rig, left).await;
+        pane_right(&rig, left, 1, 1, false, false).await;
+
+        assert!(unclaimed(&rig.drain()).is_empty());
+        assert!(
+            !output_has(&rig, left, &["<2;"], 1000).await,
+            "an unsubscribed client drives nothing"
+        );
+        assert_eq!(focused_of(&rig).await, focused);
         rig.finish().await;
     }
 

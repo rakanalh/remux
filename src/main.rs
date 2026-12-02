@@ -1464,30 +1464,48 @@ async fn switch_to_target(
     Ok(())
 }
 
-/// What the session tree from `src` makes of a waiting "go to tab".
+/// What the session tree from `src` makes of a waiting cell lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum GotoResolve {
-    /// The View or its focused cell changed since the key: drop it quietly.
+enum LookupResolve {
+    /// The View or the cell changed since the ask: drop it quietly.
     ViewChanged,
     NotInTab,
-    /// Jump there, hiding the tab's popup.
-    Jump(JumpTarget),
+    /// The pane is there, as a jump to it that hides the tab's popup.
+    Found(JumpTarget),
+}
+
+/// Whether `pending` still describes what is on screen: the same View, and
+/// either its focused cell (a key acts on the focused cell) or the same cell
+/// on the same pane (a menu row names its cell).
+fn lookup_applies(
+    pending: &PendingCellLookup,
+    view: Option<&crate::client::view::ClientView>,
+) -> bool {
+    let Some(v) = view.filter(|v| v.id == pending.view) else {
+        return false;
+    };
+    if pending.needs_focus {
+        v.cells.get(v.focused).map(|c| c.id) == Some(pending.cell)
+    } else {
+        v.cells
+            .iter()
+            .any(|c| c.id == pending.cell && c.conn == pending.conn && c.pane_id == pending.pane_id)
+    }
 }
 
 /// Resolve `pending` against a session tree that came from its connection.
-/// `focused` is the View on screen and its focused cell, `(view id, cell id)`.
-fn resolve_view_goto(
-    pending: &PendingGoto,
-    focused: Option<(ViewId, crate::protocol::CellId)>,
+fn resolve_cell_lookup(
+    pending: &PendingCellLookup,
+    applies: bool,
     folders: &[crate::protocol::FolderTreeEntry],
     unfiled: &[crate::protocol::SessionTreeEntry],
-) -> GotoResolve {
-    if focused != Some((pending.view, pending.cell)) {
-        return GotoResolve::ViewChanged;
+) -> LookupResolve {
+    if !applies {
+        return LookupResolve::ViewChanged;
     }
     match crate::client::tree_model::locate_pane(folders, unfiled, pending.pane_id) {
-        None => GotoResolve::NotInTab,
-        Some((session, tab_index)) => GotoResolve::Jump(JumpTarget::Pane {
+        None => LookupResolve::NotInTab,
+        Some((session, tab_index)) => LookupResolve::Found(JumpTarget::Pane {
             conn: pending.conn.clone(),
             session,
             tab_index,
@@ -3014,6 +3032,11 @@ async fn run_menu_action(
             )
             .await?;
         }
+        MenuAction::ViewCell { view, cell, op } => {
+            log::warn!(
+                "context menu: view {view} cell {cell} {op:?} reached run_menu_action; ignored"
+            );
+        }
         MenuAction::Cancel => {}
     }
     Ok(())
@@ -3926,113 +3949,167 @@ fn show_view_notice(
     true
 }
 
-/// How long "go to tab" waits for the cell's server to send its session tree.
+/// How long a cell lookup waits for the cell's server to send its session tree.
 const GOTO_TREE_WAIT: Duration = Duration::from_secs(3);
 
-/// A "go to tab" waiting for the session tree of the cell's own connection.
+/// What a cell lookup is for, once the tree says where the pane lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LookupPurpose {
+    Goto,
+    Close,
+}
+
+impl LookupPurpose {
+    /// How a notice or a log line names it.
+    fn verb(self) -> &'static str {
+        match self {
+            LookupPurpose::Goto => "go to tab",
+            LookupPurpose::Close => "close pane",
+        }
+    }
+
+    /// The prefix of its log lines.
+    fn tag(self) -> &'static str {
+        match self {
+            LookupPurpose::Goto => "view goto",
+            LookupPurpose::Close => "view close",
+        }
+    }
+}
+
+/// A "go to tab" or "close pane" waiting for the session tree of the cell's
+/// own connection, which is the only way to learn the pane's session.
 #[derive(Debug, Clone)]
-struct PendingGoto {
+struct PendingCellLookup {
     view: ViewId,
     cell: crate::protocol::CellId,
     conn: ConnId,
     pane_id: crate::protocol::PaneId,
     asked: Instant,
+    purpose: LookupPurpose,
+    /// Asked for the focused cell by key, so a focus move makes it stale.
+    needs_focus: bool,
 }
 
-/// How a connection is named in a notice.
-fn conn_label(conn: &ConnId) -> String {
-    match conn {
-        ConnId::Local => "local".to_string(),
-        ConnId::Remote(name) => name.clone(),
-    }
+fn not_connected_notice(purpose: LookupPurpose, conn: &ConnId) -> String {
+    let reason = crate::client::view::GotoRefusal::NotConnected(conn.clone()).reason();
+    format!("{}: {reason}", purpose.verb())
 }
 
-fn not_connected_notice(conn: &ConnId) -> String {
-    match conn {
-        ConnId::Local => "go to tab: local server not connected".to_string(),
-        ConnId::Remote(name) => format!("go to tab: remote {name} not connected"),
-    }
-}
-
-/// Ask `cell`'s own connection where its pane lives, for a "go to tab" from
-/// `view`, the View on screen; the tree's arrival does the rest
-/// ([`resolve_view_goto`]). A failed send shows the `not connected` notice
+/// Ask `cell`'s own connection where its pane lives, for `purpose` on `view`,
+/// the View on screen; the tree's arrival does the rest
+/// ([`resolve_cell_lookup`]). A failed send shows the `not connected` notice
 /// and never ends the client. The caller repaints the View.
-async fn ask_view_goto(
+async fn ask_cell_lookup(
     mgr: &mut ConnectionManager,
     input: &mut InputHandler,
     view: &crate::client::view::ClientView,
     cell: crate::client::view::GotoCell,
-    pending_goto: &mut Option<PendingGoto>,
+    purpose: LookupPurpose,
+    needs_focus: bool,
+    pending: &mut Option<PendingCellLookup>,
 ) {
+    let tag = purpose.tag();
     if let Err(e) = mgr.send(&cell.conn, ClientMessage::ListSessionTree).await {
-        log::warn!(
-            "view goto: asking {:?} for the tree failed: {e:#}",
-            cell.conn
-        );
-        *pending_goto = None;
-        show_view_notice(input, Some(view), not_connected_notice(&cell.conn));
+        log::warn!("{tag}: asking {:?} for the tree failed: {e:#}", cell.conn);
+        *pending = None;
+        show_view_notice(input, Some(view), not_connected_notice(purpose, &cell.conn));
         return;
     }
     log::debug!(
-        "view goto: asked {:?} for the tree, pane {}",
+        "{tag}: asked {:?} for the tree, pane {}",
         cell.conn,
         cell.pane_id
     );
-    *pending_goto = Some(PendingGoto {
+    *pending = Some(PendingCellLookup {
         view: view.id,
         cell: cell.cell,
         conn: cell.conn,
         pane_id: cell.pane_id,
         asked: Instant::now(),
+        purpose,
+        needs_focus,
     });
 }
 
-/// "Go to tab" on the focused cell of `view`, the View on screen: refuse it
-/// with a notice, or [`ask_view_goto`]. The caller repaints the View.
+/// `purpose` for cell `idx` of `view`, the View on screen: refuse it with a
+/// notice, or [`ask_cell_lookup`]. The caller repaints the View.
+async fn begin_cell_lookup(
+    mgr: &mut ConnectionManager,
+    input: &mut InputHandler,
+    view: &crate::client::view::ClientView,
+    idx: usize,
+    purpose: LookupPurpose,
+    needs_focus: bool,
+    pending: &mut Option<PendingCellLookup>,
+) {
+    use crate::client::view::{goto_cell_target_at, GotoRefusal};
+    let (verb, tag) = (purpose.verb(), purpose.tag());
+    let target = goto_cell_target_at(view, idx, |name| {
+        mgr.remote_state(name) == RemoteState::Connected
+    });
+    let refusal = match target {
+        Ok(cell) => {
+            ask_cell_lookup(mgr, input, view, cell, purpose, needs_focus, pending).await;
+            return;
+        }
+        Err(refusal) => refusal,
+    };
+    match &refusal {
+        GotoRefusal::NoCell => log::warn!("{tag}: refused, the view has no cell"),
+        GotoRefusal::Pending { kind, cell, .. } => {
+            log::warn!("{tag}: refused, cell {cell} is pending ({kind:?})")
+        }
+        GotoRefusal::Exited { conn, pane_id } => {
+            log::warn!("{tag}: refused, pane {pane_id} on {conn:?} has exited")
+        }
+        GotoRefusal::NotConnected(conn) => {
+            log::warn!("{tag}: refused, {conn:?} is not connected")
+        }
+    }
+    show_view_notice(input, Some(view), format!("{verb}: {}", refusal.reason()));
+}
+
+/// "Go to tab" on the focused cell of `view`, the View on screen. The caller
+/// repaints the View.
 async fn begin_view_goto(
     mgr: &mut ConnectionManager,
     input: &mut InputHandler,
     view: Option<&crate::client::view::ClientView>,
-    pending_goto: &mut Option<PendingGoto>,
+    pending: &mut Option<PendingCellLookup>,
 ) {
-    use crate::client::view::{goto_cell_target, GotoRefusal};
-    use crate::protocol::CellPending;
     let Some(view) = view else {
         log::debug!("view goto: refused, not in a view");
         return;
     };
-    let target = goto_cell_target(view, |name| {
-        mgr.remote_state(name) == RemoteState::Connected
-    });
-    let notice = match target {
-        Ok(cell) => {
-            ask_view_goto(mgr, input, view, cell, pending_goto).await;
-            return;
-        }
-        Err(GotoRefusal::NoCell) => {
-            log::warn!("view goto: refused, the view has no cell");
-            "go to tab: this view has no cells".to_string()
-        }
-        Err(GotoRefusal::Pending { kind, cell, conn }) => {
-            log::warn!("view goto: refused, cell {cell} is pending ({kind:?})");
-            match kind {
-                CellPending::Dormant => "go to tab: session not restored".to_string(),
-                CellPending::Unverified => {
-                    format!("go to tab: {} not checked yet", conn_label(&conn))
-                }
-            }
-        }
-        Err(GotoRefusal::Exited { conn, pane_id }) => {
-            log::warn!("view goto: refused, pane {pane_id} on {conn:?} has exited");
-            "go to tab: pane closed".to_string()
-        }
-        Err(GotoRefusal::NotConnected(conn)) => {
-            log::warn!("view goto: refused, {conn:?} is not connected");
-            not_connected_notice(&conn)
-        }
-    };
-    show_view_notice(input, Some(view), notice);
+    let focused = view.focused;
+    begin_cell_lookup(
+        mgr,
+        input,
+        view,
+        focused,
+        LookupPurpose::Goto,
+        true,
+        pending,
+    )
+    .await;
+}
+
+/// Drop cell `cell_id` from View `view_id`; its pane lives on. The one eject
+/// every surface uses: `Prefix p x`, `Prefix w x` and the cell menu's rows.
+async fn eject_view_cell(
+    mgr: &mut ConnectionManager,
+    view_id: ViewId,
+    cell_id: crate::protocol::CellId,
+) -> Result<()> {
+    mgr.send(
+        &ConnId::Local,
+        ClientMessage::ViewRemoveCell {
+            id: view_id,
+            cell_id,
+        },
+    )
+    .await
 }
 
 /// Composite the given active View into a full-screen frame and paint it,
@@ -4164,6 +4241,9 @@ fn paint_view(
         viewport_top,
         focused_pane_rect,
     )?;
+    if input.context_menu.is_some() {
+        renderer.restore_cursor(cur_x, cur_y, cur_vis)?;
+    }
     renderer.flush()?;
     Ok(())
 }
@@ -5126,6 +5206,199 @@ fn menu_forced(
     }
 }
 
+/// How long a View cell's right press waits for its server to say the press
+/// is unclaimed before the menu would be a surprise.
+const VIEW_RIGHT_WAIT: Duration = Duration::from_secs(2);
+
+/// A View cell's right press sent to the pane's server, waiting for
+/// `PaneRightUnclaimed`. `at` is the press on screen, where the menu opens.
+#[derive(Debug, Clone)]
+struct ViewRightAsk {
+    conn: ConnId,
+    pane_id: crate::protocol::PaneId,
+    view: ViewId,
+    cell_id: crate::protocol::CellId,
+    content: (u16, u16),
+    at: (u16, u16),
+    asked: Instant,
+}
+
+/// What a `PaneRightUnclaimed` does with the right press this client asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unclaimed {
+    /// No ask matches its connection, pane and content point.
+    NotAsked,
+    TooLate,
+    /// The View on screen, or the cell, is not the one asked about.
+    ViewChanged,
+    /// Open the menu of cell index `cell` of the View on screen.
+    Open {
+        cell: usize,
+    },
+}
+
+impl Unclaimed {
+    fn why(self) -> &'static str {
+        match self {
+            Unclaimed::NotAsked => "nothing asked",
+            Unclaimed::TooLate => "the answer came too late",
+            Unclaimed::ViewChanged => "the view changed",
+            Unclaimed::Open { .. } => "the menu opens",
+        }
+    }
+}
+
+/// The verdict on an answer from `src` that pane `pane_id` did not take the
+/// press at content point `content`, given the ask in flight and `view`, the
+/// View on screen.
+fn unclaimed_target(
+    ask: Option<&ViewRightAsk>,
+    src: &ConnId,
+    pane_id: crate::protocol::PaneId,
+    content: (u16, u16),
+    view: Option<&crate::client::view::ClientView>,
+    now: Instant,
+) -> Unclaimed {
+    let Some(ask) = ask.filter(|a| a.conn == *src && a.pane_id == pane_id && a.content == content)
+    else {
+        return Unclaimed::NotAsked;
+    };
+    if now.saturating_duration_since(ask.asked) > VIEW_RIGHT_WAIT {
+        return Unclaimed::TooLate;
+    }
+    let cell = view.filter(|v| v.id == ask.view).and_then(|v| {
+        v.index_of_id(ask.cell_id)
+            .filter(|&i| v.cells[i].conn == *src && v.cells[i].pane_id == pane_id)
+    });
+    match cell {
+        Some(cell) => Unclaimed::Open { cell },
+        None => Unclaimed::ViewChanged,
+    }
+}
+
+/// Whether a menu may open over a View now: Normal mode, no overlay, and no
+/// menu already open.
+fn view_menu_gate(input: &InputHandler) -> bool {
+    input.mode == Mode::Normal && !input.has_overlay() && input.context_menu.is_none()
+}
+
+fn blocked_notice(reason: &str) -> String {
+    format!("{reason}: Go to tab and Close pane are unavailable")
+}
+
+/// Open the context menu of cell `idx` of `view` at `anchor`, in screen
+/// coordinates on a `screen` of `(cols, rows)`, and put on the View's bar why
+/// any row is disabled. The caller repaints the View.
+fn open_view_cell_menu(
+    input: &mut InputHandler,
+    mgr: &ConnectionManager,
+    view: &crate::client::view::ClientView,
+    idx: usize,
+    anchor: (u16, u16),
+    screen: (u16, u16),
+) {
+    let Some(facts) = crate::client::view::cell_menu_facts(view, idx, |name| {
+        mgr.remote_state(name) == RemoteState::Connected
+    }) else {
+        return;
+    };
+    let items =
+        crate::client::context_menu::view_cell_items(&facts, &|action| input.binding_hint(action));
+    input.context_menu = crate::client::context_menu::ContextMenu::open(items, anchor, screen);
+    log::debug!(
+        "view menu: opened for view {} cell {} at {anchor:?}",
+        facts.view,
+        facts.cell
+    );
+    if let Some(reason) = &facts.blocked {
+        show_view_notice(input, Some(view), blocked_notice(reason));
+    }
+}
+
+/// The notice for a click on a disabled row of the menu open over `view`:
+/// the cell's reason, if the row is a View cell's and the cell is blocked.
+fn refused_row_notice(
+    input: &InputHandler,
+    mgr: &ConnectionManager,
+    view: Option<&crate::client::view::ClientView>,
+    row: usize,
+) -> Option<String> {
+    use crate::client::context_menu::MenuAction;
+    let view = view?;
+    let item = input.context_menu.as_ref()?.items().get(row)?;
+    let MenuAction::ViewCell { view: id, cell, .. } = item.action else {
+        return None;
+    };
+    if id != view.id {
+        return None;
+    }
+    let idx = view.index_of_id(cell)?;
+    let facts = crate::client::view::cell_menu_facts(view, idx, |name| {
+        mgr.remote_state(name) == RemoteState::Connected
+    })?;
+    facts.blocked.as_deref().map(blocked_notice)
+}
+
+/// Run a View cell menu row on `view`, the View on screen. A row whose View
+/// was left or whose cell is gone does nothing. The caller repaints the View.
+async fn run_view_cell_op(
+    mgr: &mut ConnectionManager,
+    input: &mut InputHandler,
+    view: Option<&crate::client::view::ClientView>,
+    view_id: ViewId,
+    cell_id: crate::protocol::CellId,
+    op: crate::client::context_menu::ViewCellOp,
+    pending: &mut Option<PendingCellLookup>,
+) -> Result<()> {
+    use crate::client::context_menu::ViewCellOp;
+    let Some(view) = view.filter(|v| v.id == view_id) else {
+        log::warn!("view menu: {op:?} dropped, view {view_id} is not on screen");
+        return Ok(());
+    };
+    let Some(idx) = view.index_of_id(cell_id) else {
+        log::warn!("view menu: {op:?} dropped, view {view_id} has no cell {cell_id}");
+        return Ok(());
+    };
+    log::debug!("view menu: {op:?} on view {view_id} cell {cell_id}");
+    match op {
+        ViewCellOp::Zoom(mode) => {
+            if view.focused != idx {
+                mgr.send(
+                    &ConnId::Local,
+                    ClientMessage::ViewSetFocus {
+                        id: view_id,
+                        cell_id,
+                    },
+                )
+                .await?;
+            }
+            mgr.send(
+                &ConnId::Local,
+                ClientMessage::ViewToggleZoom { id: view_id, mode },
+            )
+            .await?;
+        }
+        ViewCellOp::GotoTab => {
+            // As the key does: a prefix may have left the server's bar in
+            // COMMAND, and the jump lands on that bar.
+            if let Err(e) = mgr
+                .send_foreground(ClientMessage::ModeChanged {
+                    mode: "NORMAL".to_string(),
+                })
+                .await
+            {
+                log::warn!("view menu: telling the server the mode failed: {e}");
+            }
+            begin_cell_lookup(mgr, input, view, idx, LookupPurpose::Goto, false, pending).await;
+        }
+        ViewCellOp::Remove => eject_view_cell(mgr, view_id, cell_id).await?,
+        ViewCellOp::ClosePane => {
+            begin_cell_lookup(mgr, input, view, idx, LookupPurpose::Close, false, pending).await;
+        }
+    }
+    Ok(())
+}
+
 /// While a view is active, decide what a `RemuxCommand` does and apply it,
 /// returning `true` when the command was consumed (the caller should `continue`
 /// and forward nothing) or `false` when it must fall through to the normal path.
@@ -5170,8 +5443,8 @@ fn menu_forced(
 ///   keeps the scrollback; `PaneClearScrollback` -> `ClearPaneScrollback` for
 ///   that pane. Both go to the cell's own connection, and both repaint the
 ///   whole screen.
-/// - `PaneMenu` -> logged and consumed, nothing sent: the foreground server's
-///   focused pane is not the cell on screen.
+/// - `PaneMenu` -> the focused cell's own menu, built by the client; nothing
+///   is sent, because the foreground server's focused pane is not the cell.
 /// - `Resize{Left,Right,Up,Down}` while a PANEL holds the keyboard -> swallowed.
 ///   `handle_chrome_resize` moves the content rect without re-subscribing the
 ///   view's cells, and it runs after this.
@@ -5184,7 +5457,7 @@ async fn handle_view_command(
     av: usize,
     renderer: &mut Renderer,
     chrome: &mut crate::client::chrome::Chrome,
-    input: &InputHandler,
+    input: &mut InputHandler,
     mirror_scope: Option<&MirrorScope>,
     whichkey: &mut WhichKeyPopup,
     theme: &crate::config::theme::Theme,
@@ -5502,14 +5775,7 @@ async fn handle_view_command(
             hide_whichkey!();
             if !views[av].cells.is_empty() {
                 let cell_id = views[av].focused_id();
-                mgr.send(
-                    &ConnId::Local,
-                    ClientMessage::ViewRemoveCell {
-                        id: view_id,
-                        cell_id,
-                    },
-                )
-                .await?;
+                eject_view_cell(mgr, view_id, cell_id).await?;
             }
             repaint!();
             Ok(true)
@@ -5533,14 +5799,35 @@ async fn handle_view_command(
             }
             Ok(true)
         }
-        // Defence in depth: the server would answer with a menu for the masked
-        // foreground session's focused pane, which is not the cell on screen,
-        // and the client's own `ContextMenu` gate already refuses to open one
-        // over a View. Consumed, so the command is never sent.
+        // The focused cell's own menu, built here: the foreground server's
+        // focused pane is not the cell on screen, so nothing is sent.
         RemuxCommand::PaneMenu => {
             hide_whichkey!();
+            let idx = views[av].focused;
+            if !view_menu_gate(input) {
+                log::debug!("view menu: refused by key, not in Normal mode or an overlay is open");
+            } else {
+                let (tc, tr) = renderer.size();
+                let content = chrome.content_rect(tc, tr);
+                let area = crate::server::layout::Rect {
+                    x: 0,
+                    y: 0,
+                    width: content.width,
+                    height: content.height,
+                };
+                match crate::client::view::cell_menu_anchor(&views[av], area, idx, border_style) {
+                    Some((x, y)) => open_view_cell_menu(
+                        input,
+                        mgr,
+                        &views[av],
+                        idx,
+                        (content.x + x, content.y + y),
+                        (tc, tr),
+                    ),
+                    None => log::debug!("view menu: the focused cell has no rect"),
+                }
+            }
             repaint!();
-            log::debug!("pane menu: not available in a view");
             Ok(true)
         }
         // Routed by the cell's own connection and pane id, so a cell aliasing
@@ -5889,7 +6176,7 @@ async fn run_client_loop(
     // `pending_panes` when the tree arrives, and complete the add once the user
     // picks a target view in the picker overlay.
     let mut pending_view_add = false;
-    let mut pending_goto: Option<PendingGoto> = None;
+    let mut pending_lookup: Option<PendingCellLookup> = None;
     // Panes waiting to be added to a view once the user picks a target in the
     // picker. The `w a` path resolves exactly one (the focused pane, via a tree
     // round-trip); the session-manager "add to view" path fills it directly with
@@ -5967,6 +6254,12 @@ async fn run_client_loop(
     // wire carries one value per gesture. The server decides a release by the
     // press it remembered, not by this flag.
     let mut right_down: Option<bool> = None;
+    // A View cell's right press waiting for its server's `PaneRightUnclaimed`.
+    let mut view_right: Option<ViewRightAsk> = None;
+    // A View cell's right press that went to its server, so the release goes
+    // to the same pane. Kept apart from `view_right`, which an answer or the
+    // wait ends while the button can still be down.
+    let mut view_right_down: Option<ViewRightAsk> = None;
     // Repaint the View on screen, if any. A failed repaint is logged: the
     // callers are notice changes, which must never end the client.
     macro_rules! repaint_active_view {
@@ -6234,40 +6527,70 @@ async fn run_client_loop(
         ($outcome:expr) => {{
             use crate::client::context_menu::MenuOutcome;
             let outcome: MenuOutcome = $outcome;
+            // Over a View only `paint_view` places the View's cursor;
+            // `repaint_overlays` would restore the masked session's.
+            macro_rules! repaint_menu {
+                () => {
+                    if active_view.is_some() {
+                        repaint_active_view!();
+                    } else {
+                        repaint_overlays(
+                            &mut renderer,
+                            &input,
+                            &whichkey,
+                            &theme,
+                            &which_key_position,
+                            viewport_top,
+                            focused_pane_rect.as_ref(),
+                            (last_cursor_x, last_cursor_y, last_cursor_visible),
+                        )?;
+                    }
+                };
+            }
             let chosen = match outcome {
                 MenuOutcome::Ignored => None,
+                MenuOutcome::Refused(row) => {
+                    let view = active_view.map(|av| &views[av]);
+                    if let Some(text) = refused_row_notice(&input, mgr, view, row) {
+                        show_view_notice(&mut input, view, text);
+                        repaint_menu!();
+                    }
+                    None
+                }
                 MenuOutcome::Redraw => {
-                    repaint_overlays(
-                        &mut renderer,
-                        &input,
-                        &whichkey,
-                        &theme,
-                        &which_key_position,
-                        viewport_top,
-                        focused_pane_rect.as_ref(),
-                        (last_cursor_x, last_cursor_y, last_cursor_visible),
-                    )?;
+                    repaint_menu!();
                     None
                 }
                 MenuOutcome::Close | MenuOutcome::Run(_) => {
                     input.context_menu = None;
-                    repaint_overlays(
-                        &mut renderer,
-                        &input,
-                        &whichkey,
-                        &theme,
-                        &which_key_position,
-                        viewport_top,
-                        focused_pane_rect.as_ref(),
-                        (last_cursor_x, last_cursor_y, last_cursor_visible),
-                    )?;
+                    repaint_menu!();
                     match outcome {
                         MenuOutcome::Run(action) => Some(action),
                         _ => None,
                     }
                 }
             };
-            if let Some(crate::client::context_menu::MenuAction::DisconnectRemote(name)) = &chosen {
+            if let Some(crate::client::context_menu::MenuAction::ViewCell { view, cell, op }) =
+                chosen
+            {
+                let on_screen = active_view.map(|av| &views[av]);
+                if let Err(e) = run_view_cell_op(
+                    mgr,
+                    &mut input,
+                    on_screen,
+                    view,
+                    cell,
+                    op,
+                    &mut pending_lookup,
+                )
+                .await
+                {
+                    log::warn!("view menu: {op:?} failed: {e:#}");
+                }
+                repaint_active_view!();
+            } else if let Some(crate::client::context_menu::MenuAction::DisconnectRemote(name)) =
+                &chosen
+            {
                 // A disconnect needs the drop cleanup's whole `DropCtx`, which
                 // `run_menu_action` does not hold.
                 match disconnect_remote_now(
@@ -6488,11 +6811,17 @@ async fn run_client_loop(
             )
             .await;
         }
-        if pending_goto
+        if pending_lookup
             .as_ref()
             .is_some_and(|p| Some(p.view) != active_view_id)
         {
-            pending_goto = None;
+            pending_lookup = None;
+        }
+        if view_right
+            .as_ref()
+            .is_some_and(|a| Some(a.view) != active_view_id)
+        {
+            view_right = None;
         }
         if input
             .view_notice
@@ -6541,16 +6870,20 @@ async fn run_client_loop(
             .view_notice
             .as_ref()
             .map(|n| n.until.saturating_duration_since(Instant::now()));
-        let goto_wait = pending_goto
+        let goto_wait = pending_lookup
             .as_ref()
             .map(|p| (p.asked + GOTO_TREE_WAIT).saturating_duration_since(Instant::now()));
         tokio::select! {
             // A "go to tab" whose cell's server sent no tree in time. A tree
             // that arrives later finds nothing waiting.
             _ = tokio::time::sleep(goto_wait.unwrap_or_default()), if goto_wait.is_some() => {
-                if let Some(p) = pending_goto.take() {
-                    log::warn!("view goto: dropped, no answer in time");
-                    let text = format!("go to tab: no answer from {}", conn_label(&p.conn));
+                if let Some(p) = pending_lookup.take() {
+                    log::warn!("{}: dropped, no answer in time", p.purpose.tag());
+                    let text = format!(
+                        "{}: no answer from {}",
+                        p.purpose.verb(),
+                        crate::client::view::conn_label(&p.conn)
+                    );
                     if show_view_notice(&mut input, active_view.map(|av| &views[av]), text) {
                         repaint_active_view!();
                     }
@@ -6592,8 +6925,9 @@ async fn run_client_loop(
                             log::debug!("copy mode: a key arrived before the focus step landed; not entered");
                         }
                         // Any key ends a notice before it is handled, so a key
-                        // that refuses again shows a fresh one.
-                        if input.view_notice.take().is_some() {
+                        // that refuses again shows a fresh one. A key an open
+                        // menu takes does not: the menu may have put it there.
+                        if input.context_menu.is_none() && input.view_notice.take().is_some() {
                             repaint_active_view!();
                         }
                         // An open context menu is modal and owns every key. It
@@ -6891,7 +7225,7 @@ async fn run_client_loop(
                                         av,
                                         &mut renderer,
                                         &mut chrome,
-                                        &input,
+                                        &mut input,
                                         mirror_scope.as_ref(),
                                         &mut whichkey,
                                         &theme,
@@ -7045,7 +7379,7 @@ async fn run_client_loop(
                                             av,
                                             &mut renderer,
                                             &mut chrome,
-                                            &input,
+                                            &mut input,
                                             mirror_scope.as_ref(),
                                             &mut whichkey,
                                             &theme,
@@ -7218,7 +7552,7 @@ async fn run_client_loop(
                                         av,
                                         &mut renderer,
                                         &mut chrome,
-                                        &input,
+                                        &mut input,
                                         mirror_scope.as_ref(),
                                         &mut whichkey,
                                         &theme,
@@ -8849,7 +9183,7 @@ async fn run_client_loop(
                                         av,
                                         &mut renderer,
                                         &mut chrome,
-                                        &input,
+                                        &mut input,
                                         mirror_scope.as_ref(),
                                         &mut whichkey,
                                         &theme,
@@ -8882,7 +9216,7 @@ async fn run_client_loop(
                                     mgr,
                                     &mut input,
                                     active_view.map(|av| &views[av]),
-                                    &mut pending_goto,
+                                    &mut pending_lookup,
                                 )
                                 .await;
                                 repaint_active_view!();
@@ -9120,6 +9454,10 @@ async fn run_client_loop(
                             }
                         }
                         if matches!(mouse.kind, MouseEventKind::Down(_))
+                            && !input
+                                .context_menu
+                                .as_ref()
+                                .is_some_and(|m| m.contains(mouse.column, mouse.row))
                             && input.view_notice.take().is_some()
                         {
                             repaint_active_view!();
@@ -9267,9 +9605,7 @@ async fn run_client_loop(
                         // or sessions row do nothing inside a view, while the
                         // same row's Enter jumped. Every other event over a
                         // sidebar stays here: the wheel keeps its focused-cell
-                        // fallback, and a right press opens no context menu,
-                        // because `repaint_overlays` restores the session's
-                        // cursor and only `paint_view` places a view's.
+                        // fallback, and a right press there opens no menu.
                         // A left press on a sidebar's resize handle, when nothing
                         // else owns the screen.
                         let resize_handle = if popup_local.is_none()
@@ -9496,6 +9832,106 @@ async fn run_client_loop(
                                             },
                                         )
                                         .await?;
+                                    }
+                                }
+                            } else if let MouseEventKind::Down(MouseButton::Right) = mouse.kind {
+                                // Never a focus move: View focus is shared by
+                                // every terminal showing it, and moving it would
+                                // end a float. The menu names its cell instead.
+                                view_right = None;
+                                view_right_down = None;
+                                if inside && view_menu_gate(&input) {
+                                    let forced = menu_forced(mouse.modifiers, menu_modifier);
+                                    match crate::client::view::view_right_press(
+                                        &views[av],
+                                        area,
+                                        mx,
+                                        my,
+                                        &view_border_style,
+                                        &compositor_theme,
+                                        forced,
+                                    ) {
+                                        crate::client::view::ViewRightPress::Menu { cell } => {
+                                            open_view_cell_menu(
+                                                &mut input,
+                                                mgr,
+                                                &views[av],
+                                                cell,
+                                                (mouse.column, mouse.row),
+                                                (tc, tr),
+                                            );
+                                            repaint_active_view!();
+                                        }
+                                        crate::client::view::ViewRightPress::Ask { cell, x, y } => {
+                                            let c = &views[av].cells[cell];
+                                            let (conn, pane_id, cell_id) = (c.conn.clone(), c.pane_id, c.id);
+                                            let sent = mgr
+                                                .send(
+                                                    &conn,
+                                                    ClientMessage::RightClick {
+                                                        x,
+                                                        y,
+                                                        release: false,
+                                                        popup: false,
+                                                        force_menu: false,
+                                                        pane_id: Some(pane_id),
+                                                    },
+                                                )
+                                                .await;
+                                            match sent {
+                                                Ok(()) => {
+                                                    let view = views[av].id;
+                                                    let ask = ViewRightAsk {
+                                                        conn,
+                                                        pane_id,
+                                                        view,
+                                                        cell_id,
+                                                        content: (x, y),
+                                                        at: (mouse.column, mouse.row),
+                                                        asked: Instant::now(),
+                                                    };
+                                                    view_right_down = Some(ask.clone());
+                                                    view_right = Some(ask);
+                                                }
+                                                Err(e) => log::warn!("view menu: right press to {conn:?} failed: {e:#}"),
+                                            }
+                                        }
+                                        crate::client::view::ViewRightPress::Nothing => {}
+                                    }
+                                }
+                            } else if let MouseEventKind::Up(MouseButton::Right) = mouse.kind {
+                                if let Some(ViewRightAsk { conn, pane_id, view, cell_id, content, .. }) =
+                                    view_right_down.take()
+                                {
+                                    let at = (views[av].id == view)
+                                        .then(|| views[av].index_of_id(cell_id))
+                                        .flatten()
+                                        .and_then(|i| {
+                                            crate::client::view::cell_content_pos(
+                                                &views[av],
+                                                area,
+                                                i,
+                                                mx,
+                                                my,
+                                                &view_border_style,
+                                            )
+                                        })
+                                        .unwrap_or(content);
+                                    if let Err(e) = mgr
+                                        .send(
+                                            &conn,
+                                            ClientMessage::RightClick {
+                                                x: at.0,
+                                                y: at.1,
+                                                release: true,
+                                                popup: false,
+                                                force_menu: false,
+                                                pane_id: Some(pane_id),
+                                            },
+                                        )
+                                        .await
+                                    {
+                                        log::warn!("view menu: right release to {conn:?} failed: {e:#}");
                                     }
                                 }
                             } else if let MouseEventKind::Up(MouseButton::Left) = mouse.kind {
@@ -10080,6 +10516,7 @@ async fn run_client_loop(
                                     release: false,
                                     popup: popup_flag,
                                     force_menu,
+                                    pane_id: None,
                                 })
                                 .await?;
                             }
@@ -10091,6 +10528,7 @@ async fn run_client_loop(
                                     release: true,
                                     popup: popup_flag,
                                     force_menu,
+                                    pane_id: None,
                                 })
                                 .await?;
                             }
@@ -10307,9 +10745,9 @@ async fn run_client_loop(
                         // nothing about the remote's current connection.
                         let current = mgr.is_current_generation(&src, generation);
                         if current {
-                            if let Some(p) = pending_goto.take_if(|p| p.conn == src) {
-                                log::warn!("view goto: dropped, {:?} closed", p.conn);
-                                if show_view_notice(&mut input, active_view.map(|av| &views[av]), not_connected_notice(&p.conn)) {
+                            if let Some(p) = pending_lookup.take_if(|p| p.conn == src) {
+                                log::warn!("{}: dropped, {:?} closed", p.purpose.tag(), p.conn);
+                                if show_view_notice(&mut input, active_view.map(|av| &views[av]), not_connected_notice(p.purpose, &p.conn)) {
                                     repaint_active_view!();
                                 }
                             }
@@ -10735,6 +11173,27 @@ async fn run_client_loop(
                                 focused_pane_rect.as_ref(),
                                 (last_cursor_x, last_cursor_y, last_cursor_visible),
                             )?;
+                        }
+                    }
+                    // The cell's server says its application did not take the
+                    // press. The menu opens only for the press this client
+                    // asked about, on the View and cell still on screen.
+                    Some(ServerMessage::PaneRightUnclaimed { pane_id, x, y }) => {
+                        let on_screen = active_view.map(|av| &views[av]);
+                        let verdict = unclaimed_target(view_right.as_ref(), &src, pane_id, (x, y), on_screen, Instant::now());
+                        let asked = if verdict == Unclaimed::NotAsked { None } else { view_right.take() };
+                        match (verdict, asked, active_view) {
+                            (Unclaimed::Open { cell }, Some(a), Some(av)) if view_menu_gate(&input) => {
+                                let (tc, tr) = renderer.size();
+                                open_view_cell_menu(&mut input, mgr, &views[av], cell, a.at, (tc, tr));
+                                repaint_active_view!();
+                            }
+                            (Unclaimed::Open { .. }, _, _) => {
+                                log::debug!("view menu: unclaimed right press on pane {pane_id} dropped, a mode or an overlay owns the screen");
+                            }
+                            (other, _, _) => {
+                                log::debug!("view menu: unclaimed right press on pane {pane_id} from {src:?} dropped, {}", other.why());
+                            }
                         }
                     }
                     Some(ServerMessage::CopyToClipboard { data }) => {
@@ -11173,30 +11632,77 @@ async fn run_client_loop(
                         }
                         // Any tree from the cell's own connection answers a
                         // waiting "go to tab", a push as much as the reply.
-                        if let Some(p) = pending_goto.take_if(|p| p.conn == src) {
-                            let focused = active_view
-                                .map(|av| &views[av])
-                                .and_then(|v| v.cells.get(v.focused).map(|c| (v.id, c.id)));
-                            match resolve_view_goto(&p, focused, &folders, &unfiled) {
-                                GotoResolve::ViewChanged => {
-                                    log::warn!("view goto: dropped, the view changed");
+                        if let Some(p) = pending_lookup.take_if(|p| p.conn == src) {
+                            let (verb, tag) = (p.purpose.verb(), p.purpose.tag());
+                            let applies = lookup_applies(&p, active_view.map(|av| &views[av]));
+                            match resolve_cell_lookup(&p, applies, &folders, &unfiled) {
+                                LookupResolve::ViewChanged => {
+                                    log::warn!("{tag}: dropped, the view changed");
                                 }
-                                GotoResolve::NotInTab => {
-                                    log::warn!("view goto: dropped, pane {} is in no tab", p.pane_id);
-                                    if show_view_notice(&mut input, active_view.map(|av| &views[av]), "go to tab: pane is not in a tab") {
+                                LookupResolve::NotInTab => {
+                                    log::warn!("{tag}: dropped, pane {} is in no tab", p.pane_id);
+                                    if show_view_notice(&mut input, active_view.map(|av| &views[av]), format!("{verb}: pane is not in a tab")) {
                                         repaint_active_view!();
                                     }
                                 }
-                                GotoResolve::Jump(target) => {
+                                LookupResolve::Found(JumpTarget::Pane { session, .. }) if p.purpose == LookupPurpose::Close => {
+                                    let refusal = active_view.map(|av| &views[av]).and_then(|v| {
+                                        let idx = v.index_of_id(p.cell)?;
+                                        crate::client::view::goto_cell_target_at(v, idx, |name| {
+                                            mgr.remote_state(name) == RemoteState::Connected
+                                        })
+                                        .err()
+                                    });
+                                    if let Some(refusal) = refusal {
+                                        log::warn!("{tag}: dropped, cell {} is no longer live", p.cell);
+                                        if show_view_notice(&mut input, active_view.map(|av| &views[av]), format!("{verb}: {}", refusal.reason())) {
+                                            repaint_active_view!();
+                                        }
+                                    } else {
+                                        log::info!("{tag}: closing pane {} of session={session:?} on {src:?}", p.pane_id);
+                                        let sent = mgr
+                                            .send(&src, ClientMessage::Command(RemuxCommand::PaneCloseById { session, pane_id: p.pane_id }))
+                                            .await;
+                                        match sent {
+                                            Ok(()) => {
+                                                // Every cell aliasing the closed pane goes, since
+                                                // each could only ever read `pane closed`.
+                                                let aliases: Vec<_> = active_view
+                                                    .map(|av| &views[av])
+                                                    .filter(|v| v.id == p.view)
+                                                    .map(|v| {
+                                                        v.cells
+                                                            .iter()
+                                                            .filter(|c| c.conn == src && c.pane_id == p.pane_id)
+                                                            .map(|c| c.id)
+                                                            .collect()
+                                                    })
+                                                    .unwrap_or_else(|| vec![p.cell]);
+                                                for cell in aliases {
+                                                    if let Err(e) = eject_view_cell(mgr, p.view, cell).await {
+                                                        log::warn!("{tag}: removing cell {cell} failed: {e:#}");
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                log::warn!("{tag}: the close failed: {e:#}");
+                                                if show_view_notice(&mut input, active_view.map(|av| &views[av]), not_connected_notice(p.purpose, &src)) {
+                                                    repaint_active_view!();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                LookupResolve::Found(target) => {
                                     if let JumpTarget::Pane { session, tab_index, .. } = &target {
                                         log::debug!(
-                                            "view goto: pane {} is in session={session:?} tab_index={tab_index} on {src:?}",
+                                            "{tag}: pane {} is in session={session:?} tab_index={tab_index} on {src:?}",
                                             p.pane_id
                                         );
                                     }
                                     if attach_check.as_ref().is_some_and(AttachCheck::owes_attach) {
                                         log::debug!("jump to {target:?}: dropped, an attach is still being settled");
-                                        if show_view_notice(&mut input, active_view.map(|av| &views[av]), "go to tab: busy, try again") {
+                                        if show_view_notice(&mut input, active_view.map(|av| &views[av]), format!("{verb}: busy, try again")) {
                                             repaint_active_view!();
                                         }
                                     } else if let Err(e) = request_jump(
@@ -11216,8 +11722,8 @@ async fn run_client_loop(
                                     )
                                     .await
                                     {
-                                        log::warn!("view goto: the jump failed: {e:#}");
-                                        if show_view_notice(&mut input, active_view.map(|av| &views[av]), not_connected_notice(&src)) {
+                                        log::warn!("{tag}: the jump failed: {e:#}");
+                                        if show_view_notice(&mut input, active_view.map(|av| &views[av]), not_connected_notice(p.purpose, &src)) {
                                             repaint_active_view!();
                                         }
                                     }
@@ -12256,14 +12762,140 @@ mod tests {
         use super::super::*;
         use crate::protocol::{PaneTreeEntry, SessionTreeEntry, TabTreeEntry};
 
-        fn pending(conn: ConnId) -> PendingGoto {
-            PendingGoto {
+        fn pending(conn: ConnId) -> PendingCellLookup {
+            PendingCellLookup {
                 view: 4,
                 cell: 9,
                 conn,
                 pane_id: 21,
                 asked: Instant::now(),
+                purpose: LookupPurpose::Goto,
+                needs_focus: true,
             }
+        }
+
+        fn screen_view(
+            id: ViewId,
+            cells: &[(u64, u64)],
+            focused: usize,
+        ) -> crate::client::view::ClientView {
+            let mut v = crate::client::view::ClientView::new("v".to_string());
+            v.id = id;
+            v.focused = focused;
+            v.cells = cells
+                .iter()
+                .map(|&(cell, pane_id)| crate::client::view::ViewCell {
+                    id: cell,
+                    conn: ConnId::Local,
+                    pane_id,
+                    snapshot: None,
+                    exited: false,
+                    disconnected: false,
+                    unavailable: None,
+                    pending: None,
+                    title: None,
+                })
+                .collect();
+            v
+        }
+
+        fn ask(asked: Instant) -> ViewRightAsk {
+            ViewRightAsk {
+                conn: ConnId::Local,
+                pane_id: 21,
+                view: 4,
+                cell_id: 9,
+                content: (3, 5),
+                at: (40, 10),
+                asked,
+            }
+        }
+
+        #[test]
+        fn an_unclaimed_answer_opens_the_asked_cells_menu_and_nothing_else() {
+            let now = Instant::now();
+            let a = ask(now);
+            let v = screen_view(4, &[(8, 20), (9, 21)], 0);
+            let local = ConnId::Local;
+            assert_eq!(
+                unclaimed_target(Some(&a), &local, 21, (3, 5), Some(&v), now),
+                Unclaimed::Open { cell: 1 }
+            );
+            assert_eq!(
+                unclaimed_target(None, &local, 21, (3, 5), Some(&v), now),
+                Unclaimed::NotAsked
+            );
+            assert_eq!(
+                unclaimed_target(Some(&a), &local, 21, (3, 6), Some(&v), now),
+                Unclaimed::NotAsked,
+                "the content point differs"
+            );
+            assert_eq!(
+                unclaimed_target(
+                    Some(&a),
+                    &ConnId::Remote("mini".into()),
+                    21,
+                    (3, 5),
+                    Some(&v),
+                    now
+                ),
+                Unclaimed::NotAsked,
+                "another connection's pane 21"
+            );
+            assert_eq!(
+                unclaimed_target(
+                    Some(&a),
+                    &local,
+                    21,
+                    (3, 5),
+                    Some(&v),
+                    now + Duration::from_secs(3)
+                ),
+                Unclaimed::TooLate
+            );
+        }
+
+        #[test]
+        fn an_unclaimed_answer_for_a_removed_or_repointed_cell_or_another_view_opens_nothing() {
+            let now = Instant::now();
+            let a = ask(now);
+            let local = ConnId::Local;
+            let removed = screen_view(4, &[(8, 20)], 0);
+            let repointed = screen_view(4, &[(8, 20), (9, 22)], 0);
+            let other = screen_view(5, &[(8, 20), (9, 21)], 0);
+            for v in [&removed, &repointed, &other] {
+                assert_eq!(
+                    unclaimed_target(Some(&a), &local, 21, (3, 5), Some(v), now),
+                    Unclaimed::ViewChanged
+                );
+            }
+            assert_eq!(
+                unclaimed_target(Some(&a), &local, 21, (3, 5), None, now),
+                Unclaimed::ViewChanged,
+                "no View on screen"
+            );
+        }
+
+        #[test]
+        fn a_key_lookup_needs_its_cell_focused_and_a_menu_lookup_only_its_cell_present() {
+            let key = pending(ConnId::Local);
+            let focused = screen_view(4, &[(8, 20), (9, 21)], 1);
+            let moved = screen_view(4, &[(8, 20), (9, 21)], 0);
+            assert!(lookup_applies(&key, Some(&focused)));
+            assert!(!lookup_applies(&key, Some(&moved)));
+            assert!(!lookup_applies(&key, None));
+            assert!(!lookup_applies(&key, Some(&screen_view(5, &[(9, 21)], 0))));
+            let menu = PendingCellLookup {
+                needs_focus: false,
+                purpose: LookupPurpose::Close,
+                ..pending(ConnId::Local)
+            };
+            assert!(lookup_applies(&menu, Some(&moved)));
+            assert!(!lookup_applies(&menu, Some(&screen_view(4, &[(8, 20)], 0))));
+            assert!(
+                !lookup_applies(&menu, Some(&screen_view(4, &[(9, 22)], 0))),
+                "the cell now aliases another pane"
+            );
         }
 
         fn tree() -> Vec<SessionTreeEntry> {
@@ -12292,12 +12924,10 @@ mod tests {
         #[test]
         fn a_tree_for_a_view_or_cell_that_changed_is_dropped() {
             let p = pending(ConnId::Local);
-            for focused in [None, Some((5, 9)), Some((4, 8))] {
-                assert_eq!(
-                    resolve_view_goto(&p, focused, &[], &tree()),
-                    GotoResolve::ViewChanged
-                );
-            }
+            assert_eq!(
+                resolve_cell_lookup(&p, false, &[], &tree()),
+                LookupResolve::ViewChanged
+            );
         }
 
         #[test]
@@ -12305,8 +12935,8 @@ mod tests {
             let mut p = pending(ConnId::Local);
             p.pane_id = 99;
             assert_eq!(
-                resolve_view_goto(&p, Some((4, 9)), &[], &tree()),
-                GotoResolve::NotInTab
+                resolve_cell_lookup(&p, true, &[], &tree()),
+                LookupResolve::NotInTab
             );
         }
 
@@ -12314,8 +12944,8 @@ mod tests {
         fn the_jump_names_the_panes_tab_on_the_cells_connection_and_hides_a_popup() {
             let mini = ConnId::Remote("mini".to_string());
             assert_eq!(
-                resolve_view_goto(&pending(mini.clone()), Some((4, 9)), &[], &tree()),
-                GotoResolve::Jump(JumpTarget::Pane {
+                resolve_cell_lookup(&pending(mini.clone()), true, &[], &tree()),
+                LookupResolve::Found(JumpTarget::Pane {
                     conn: mini,
                     session: "beta".to_string(),
                     tab_index: 1,
