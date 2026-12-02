@@ -427,6 +427,11 @@ pub enum ContextTarget {
         /// Whether the tab's layout is Monocle, where a fullscreen zoom is
         /// refused because every pane is already full-area.
         monocle: bool,
+        /// Whether the pane is the only one in its tab, where breaking it out
+        /// into a new tab is pointless or refused. An older server sends no
+        /// value and the row stays offered; the server still refuses the move.
+        #[serde(default)]
+        alone_in_tab: bool,
     },
     /// A tab label in the status bar.
     Tab {
@@ -5215,6 +5220,7 @@ mod tests {
                 zoomed: true,
                 zoom_mode: crate::config::ZoomMode::Float,
                 monocle: false,
+                alone_in_tab: true,
             },
         };
         let encoded = encode_message(&menu).unwrap();
@@ -5233,6 +5239,41 @@ mod tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_pane_menu_target_from_an_older_server_is_not_alone_in_its_tab() {
+        let legacy = br#"{"ContextMenu":{"x":1,"y":2,"target":{"Pane":{"pane_id":7,"zoomed":false,"zoom_mode":"fullscreen","monocle":false}}}}"#;
+        match serde_json::from_slice::<ServerMessage>(legacy).unwrap() {
+            ServerMessage::ContextMenu {
+                target: ContextTarget::Pane { alone_in_tab, .. },
+                ..
+            } => assert!(!alone_in_tab),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        let menu = ServerMessage::ContextMenu {
+            x: 0,
+            y: 0,
+            target: ContextTarget::Pane {
+                pane_id: 7,
+                zoomed: false,
+                zoom_mode: crate::config::ZoomMode::Fullscreen,
+                monocle: false,
+                alone_in_tab: true,
+            },
+        };
+        let encoded = encode_message(&menu).unwrap();
+        let len = decode_message_length(encoded[..4].try_into().unwrap());
+        assert!(matches!(
+            serde_json::from_slice::<ServerMessage>(&encoded[4..4 + len]).unwrap(),
+            ServerMessage::ContextMenu {
+                target: ContextTarget::Pane {
+                    alone_in_tab: true,
+                    ..
+                },
+                ..
+            }
+        ));
     }
 
     #[test]
