@@ -5048,15 +5048,6 @@ mod tests {
         serde_json::from_slice(&encoded[4..4 + len]).unwrap()
     }
 
-    /// A peer on 23 drops the `mode` of a `ViewToggleZoom` without an error,
-    /// a peer on 24 cannot decode `TabMoveToSession`, a peer on 25 cannot
-    /// decode the pane clears, a peer on 26 cannot decode
-    /// `ViewCellsVerified`, and a peer on 27 has no mirror pin, so it would
-    /// deliver mirrored `Input` to one pane, and a peer on 28 drops a
-    /// `SessionSwitchPane`'s `hide_popup`, and a peer on 29 cannot decode
-    /// `PaneMenu` and drops a `RightClick`'s `force_menu`, and a peer on 30 or
-    /// below cannot decode `ViewSetSplitRatio`. The handshake has to refuse
-    /// each pairing.
     /// A split ratio is checked against the cells on each side of the split,
     /// so a message without them is not a request the server can verify.
     #[test]
@@ -5080,6 +5071,15 @@ mod tests {
         );
     }
 
+    /// A peer on 23 drops the `mode` of a `ViewToggleZoom` without an error,
+    /// a peer on 24 cannot decode `TabMoveToSession`, a peer on 25 cannot
+    /// decode the pane clears, a peer on 26 cannot decode
+    /// `ViewCellsVerified`, and a peer on 27 has no mirror pin, so it would
+    /// deliver mirrored `Input` to one pane, and a peer on 28 drops a
+    /// `SessionSwitchPane`'s `hide_popup`, and a peer on 29 cannot decode
+    /// `PaneMenu` and drops a `RightClick`'s `force_menu`, and a peer on 30 or
+    /// below cannot decode `ViewSetSplitRatio`. The handshake has to refuse
+    /// each pairing.
     #[test]
     fn protocol_version_is_31_for_view_split_ratios() {
         assert_eq!(PROTOCOL_VERSION, 31);

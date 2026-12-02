@@ -362,6 +362,8 @@ def back():
     r.check(r.wait_sizes(before), f"back: cells {before} -> {r.sizes()}")
     sent = r.ratios() - n0
     r.check(sent >= 2, f"back: {sent} ViewSetSplitRatio, wanted the way out and the release")
+    # The log line is written on receipt; only the View says a ratio was applied.
+    r.check(r.view()["custom_tree"] is not None, "back: the server applied a ratio (custom)")
     return r.finish()
 
 
