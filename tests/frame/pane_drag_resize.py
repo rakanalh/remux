@@ -16,11 +16,13 @@ The style-sensitive cases run on four rigs: each config style, and each config
 style with the session toggled to the other one by `ToggleStyle`, so the band
 must come from the SESSION's border style.
 
-Run: python3 tests/frame/pane_drag_resize.py [case ...]
+Run: python3 tests/frame/pane_drag_resize.py [--rig=tmux_style-t ...] [case ...]
 """
+import json
 import math
 import os
 import re
+import struct
 import sys
 import time
 
@@ -130,6 +132,8 @@ class Rig:
     def client(self):
         c = Client(self.srv.sock)
         c.hello()
+        c.send_many = lambda objs: c.s.sendall(b"".join(
+            struct.pack(">I", len(b)) + b for b in (json.dumps(o).encode() for o in objs)))
         return c
 
     @property
@@ -283,6 +287,17 @@ def case_vertical(r):
         wait_for(lambda: r.size(left)[1] == before_l)
         r.settle([left, right])
     check(r.size(left)[0] == lr and r.size(right)[0] == rr, f"{r.style}: rows unchanged")
+    # The last motion and the release in ONE write, the release elsewhere:
+    # only the release's own apply can put the border there.
+    x = band(r, r.size(left)[1])[0]
+    lc0 = r.size(left)[1]
+    r.c.send_many([
+        {"MouseClick": {"x": x, "y": 10, "release": False}},
+        {"MouseDrag": {"start_x": x, "start_y": 10, "end_x": x + 3, "end_y": 10, "is_final": False}},
+        {"MouseDrag": {"start_x": x, "start_y": 10, "end_x": x + 7, "end_y": 10, "is_final": True}},
+    ])
+    ok = wait_for(lambda: r.size(left)[1] == lc0 + 7)
+    check(ok, f"{r.style}: a release sent with the last motion applies its own position ({lc0}->{r.size(left)[1]}, wanted {lc0 + 7})")
 
 
 def case_horizontal(r):
@@ -471,9 +486,11 @@ def case_guard(r, guard):
         r.pump(0.5)
     r.settle([left, right])
     mid = (r.resizes(left), r.resizes(right))
+    starts = r.srv.log().count("pane drag start")
     r.gesture((x, 10), (x + 10, 10))
     time.sleep(0.6)
     check((r.resizes(left), r.resizes(right)) == mid, f"{guard}: no resize from the drag")
+    check(r.srv.log().count("pane drag start") == starts, f"{guard}: no gesture started")
     if guard == "zoomed":
         r.cmd("PaneToggleZoom")
     else:
@@ -503,12 +520,14 @@ def case_box(r, box):
         r.cmd("PaneToggleZoomFloat")
     r.settle([left, right])
     # Row 0 is above the popup's and the float's box at 100x30.
+    starts = r.srv.log().count("pane drag start")
     r.gesture((x, 0), (x + 10, 0))
     time.sleep(0.6)
     r.settle([left, right])
     st = r.tab()
     check((r.size(left), r.size(right)) == before, f"{box}: both sides kept their size ({r.size(left)}, {r.size(right)})")
     check(" bsp " in r.status(), f"{box}: still bsp")
+    check(r.srv.log().count("pane drag start") == starts, f"{box}: no gesture started")
     r.pump(0.2)
     check(st is not None, f"{box}: server answers")
 
@@ -647,16 +666,18 @@ STYLED = {
     "click_only": case_click_only,
     "app_priority": case_app_priority,
 }
-PLAIN = {
-    "clamp": case_clamp,
-    "coalesce": case_coalesce,
-    "trailing": case_trailing,
-    "bystander": case_bystander,
+GUARDS = {
     "zoomed": case_zoomed,
     "monocle": case_monocle,
     "popup": case_popup,
     "float": case_float,
     "visual": case_visual,
+}
+PLAIN = {
+    "clamp": case_clamp,
+    "coalesce": case_coalesce,
+    "trailing": case_trailing,
+    "bystander": case_bystander,
     "stack_label": case_stack_label,
     "persist": case_persist,
     "layout_changed": case_layout_changed,
@@ -676,16 +697,23 @@ def run(name, fn, rig_args):
 
 
 def main():
-    names = sys.argv[1:] or list(STYLED) + list(PLAIN)
+    """`--rig=zellij_style`, `--rig=tmux_style-t` and so on narrow the rigs a
+    styled case runs on; by default it runs on all four."""
+    rigs = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--rig=")]
+    names = [a for a in sys.argv[1:] if not a.startswith("--")] or list(STYLED) + list(GUARDS) + list(PLAIN)
+    known = list(STYLED) + list(GUARDS) + list(PLAIN)
     for n in names:
-        if n not in STYLED and n not in PLAIN:
-            raise SystemExit(f"unknown case {n}; known: {', '.join(list(STYLED) + list(PLAIN))}")
+        if n not in known:
+            raise SystemExit(f"unknown case {n}; known: {', '.join(known)}")
     for n in names:
-        if n in STYLED:
-            for config_style, toggle in RIGS:
-                run(f"{n}-{config_style}{'-t' if toggle else ''}", STYLED[n], (config_style, toggle))
-        else:
+        if n in PLAIN:
             run(n, PLAIN[n], ("zellij_style", False))
+            continue
+        for config_style, toggle in RIGS if n in STYLED else RIGS[:2]:
+            rig = f"{config_style}{'-t' if toggle else ''}"
+            if rigs and rig not in rigs:
+                continue
+            run(f"{n}-{rig}", STYLED.get(n) or GUARDS[n], (config_style, toggle))
     print()
     if FAILS:
         print(f"FAILED {len(FAILS)}:")
