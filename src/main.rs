@@ -2206,6 +2206,33 @@ async fn open_rename_prompt(
     .await
 }
 
+/// Open the tab picker pinned to `conn`, moving `pane` or, with `None`, the
+/// pane focused when Enter is pressed. The picker lists the tree `conn` sends
+/// next and takes its source tab from that tree's current session.
+async fn open_tab_picker(
+    conn: ConnId,
+    pane: Option<crate::protocol::PaneId>,
+    input: &mut InputHandler,
+    mgr: &mut ConnectionManager,
+    renderer: &mut Renderer,
+    move_follow: &mut MoveFollow,
+    theme: &crate::config::theme::Theme,
+) -> Result<()> {
+    mgr.send(&conn, ClientMessage::ListSessionTree).await?;
+    move_follow.picker_opened();
+    let picker = TabPickerOverlay::for_pane(conn, pane);
+    let (c, r) = crossterm::terminal::size()?;
+    renderer.clear_overlay()?;
+    renderer.render_whichkey_overlay(&picker.render(c, r, theme))?;
+    renderer.flush()?;
+    input.tab_picker = Some(picker);
+    input.mode = Mode::Command;
+    mgr.send_foreground(ClientMessage::ModeChanged {
+        mode: "COMMAND".to_string(),
+    })
+    .await
+}
+
 /// Run the action of a chosen context-menu row.
 #[allow(clippy::too_many_arguments)]
 async fn run_menu_action(
@@ -2405,6 +2432,29 @@ async fn run_menu_action(
         }
         MenuAction::DisconnectRemote(name) => {
             log::warn!("context menu: disconnect '{name}' reached run_menu_action; ignored");
+        }
+        MenuAction::MoveToTab { pane_id } => {
+            // The picker takes its source tab from the tree's focus, so the
+            // focus step goes first; one connection answers in order.
+            let conn = mgr.foreground().clone();
+            mgr.send(
+                &conn,
+                ClientMessage::Command(crate::client::context_menu::on_pane(
+                    pane_id,
+                    RemuxCommand::EnterNormal,
+                )),
+            )
+            .await?;
+            open_tab_picker(
+                conn,
+                Some(pane_id),
+                input,
+                mgr,
+                renderer,
+                move_follow,
+                view_paint.theme,
+            )
+            .await?;
         }
         MenuAction::Cancel => {}
     }
@@ -7794,15 +7844,7 @@ async fn run_client_loop(
                                     // the tree it lists and the command it sends
                                     // name the same server.
                                     let conn = mgr.foreground().clone();
-                                    mgr.send(&conn, ClientMessage::ListSessionTree).await?;
-                                    move_follow.picker_opened();
-                                    let picker = TabPickerOverlay::new(conn);
-                                    let (c, r) = crossterm::terminal::size()?;
-                                    renderer.clear_overlay()?;
-                                    renderer.render_whichkey_overlay(&picker.render(c, r, &theme))?;
-                                    renderer.flush()?;
-                                    input.tab_picker = Some(picker);
-                                    mgr.send_foreground(ClientMessage::ModeChanged { mode: "COMMAND".to_string() }).await?;
+                                    open_tab_picker(conn, None, &mut input, mgr, &mut renderer, &mut move_follow, &theme).await?;
                                 }
                             }
                             InputAction::TabPickerUpdate => {
@@ -7813,12 +7855,16 @@ async fn run_client_loop(
                                     renderer.flush()?;
                                 }
                             }
-                            InputAction::TabPickerConfirm { ref conn, ref session, tab_id, ref current } => {
+                            InputAction::TabPickerConfirm { ref conn, ref session, tab_id, ref current, pane } => {
                                 renderer.clear_overlay()?;
                                 renderer.flush()?;
-                                let cmd = ClientMessage::Command(RemuxCommand::PaneMoveToTabTarget {
+                                let target = RemuxCommand::PaneMoveToTabTarget {
                                     tab_id,
                                     session: Some(session.clone()),
+                                };
+                                let cmd = ClientMessage::Command(match pane {
+                                    Some(pane_id) => crate::client::context_menu::on_pane(pane_id, target),
+                                    None => target,
                                 });
                                 match mgr.send(conn, cmd).await {
                                     Err(e) => log::info!("tab picker: move not sent to {conn:?}: {e}"),

@@ -30,8 +30,10 @@ BASE = run_dir("rmx-tmrows")
 COLS, ROWS = 100, 30
 LEFT_AT = (20, 10)
 RIGHT_AT = (75, 10)
+MOVE = "Move to tab\u2026"
 EXPECTED = ["Fullscreen zoom", "Float zoom", "Split right", "Split down",
-            "Break into new tab", "Clear", "Rename", "Close"]
+            MOVE, "Break into new tab", "Clear", "Rename", "Close"]
+PICKER_TITLE = "Move pane to tab"
 MENU_LABELS = EXPECTED + ["Unzoom"]
 
 FAILS = []
@@ -101,6 +103,47 @@ def pick(t, label):
     if ok:
         t.send(b"\r", 0.8)
     return ok
+
+
+def picker_rows(t):
+    """[(y, kind, text, bg)] of the tab picker's rows, kind "header" or
+    "item", or [] when no picker is on screen."""
+    lines = t.cell_rows()
+    top = next((y for y, line in enumerate(lines) if PICKER_TITLE in line), None)
+    if top is None:
+        return []
+    x0 = lines[top].find("\u256d")
+    x1 = lines[top].find("\u256e")
+    out = []
+    for y in range(top + 1, len(lines)):
+        if lines[y][x0] == "\u2570":
+            break
+        inner = lines[y][x0 + 1:x1]
+        text = inner.strip()
+        if not text:
+            continue
+        kind = "item" if re.match(r"^(\+ new tab|\d+: )", text) else "header"
+        x = x0 + 1 + inner.index(text[0])
+        out.append((y, kind, text, t.screen.buffer[y][x].bg))
+    return out
+
+
+def picker_selected(t):
+    """(session header, row text) of the highlighted picker row: the item
+    drawn on a background other than the box's own, which its border has."""
+    lines = t.cell_rows()
+    top = next((y for y, line in enumerate(lines) if PICKER_TITLE in line), None)
+    if top is None:
+        return None
+    box_bg = t.screen.buffer[top][lines[top].find("\u256d")].bg
+    header = None
+    hits = []
+    for y, kind, text, bg in picker_rows(t):
+        if kind == "header":
+            header = text.strip("\u2500 ")
+        elif bg != box_bg:
+            hits.append((header, text))
+    return hits[0] if len(hits) == 1 else None
 
 
 class Ground:
@@ -340,12 +383,112 @@ def case_break_alone(r):
     check(case, r.g.tabs() == tabs, f"the tree is unchanged ({r.g.tabs()})")
 
 
+def move_rig(r):
+    """Tab 1 with two panes, RIGHT focused, and a one-pane tab 2; tab 1 is
+    active. Returns (left, right, tab 2's pane)."""
+    left, right = two_panes(r)
+    r.new_tab()
+    other = r.g.focused()
+    r.g.goto_tab(0)
+    r.g.focus(right)
+    r.t.pump(0.4)
+    return left, right, other
+
+
+def wait_tabs(r, want, name=None):
+    return wait_for(lambda: r.g.tabs(name) == want, r.t, 4.0)
+
+
+def case_move(r, behind=False):
+    case = "move_not_focused" if behind else "move"
+    left, right, other = move_rig(r)
+    check(case, open_menu(r.t, RIGHT_AT), "the menu opens on the right pane")
+    if behind:
+        r.g.focus(left)
+        r.t.pump(0.4)
+        check(case, r.g.focused() == left, "the frame client moved focus to LEFT behind the menu")
+        check(case, menu_up(r.t), "the menu is still open")
+    check(case, pick(r.t, MOVE), "Move to tab... is picked")
+    up = wait_for(lambda: picker_rows(r.t), r.t, 3.0)
+    check(case, bool(up), "the tab picker is on screen")
+    sel = wait_for(lambda: picker_selected(r.t), r.t, 3.0)
+    check(case, sel is not None and sel[1].startswith("2:"), f"tab 2 is highlighted ({sel})")
+    r.t.send(b"\r", 0.8)
+    moved = wait_tabs(r, [[left], [other, right]])
+    check(case, moved, f"the RIGHT pane moved to tab 2 ({r.g.tabs()})")
+    check(case, not picker_rows(r.t), "the picker is gone")
+    if behind:
+        return
+    check(case, r.g.active_tab() == 1, f"the client followed to tab 2 ({r.g.active_tab()})")
+    check(case, "NORMAL" in bar(r.t), f"the bar reads Normal ({bar(r.t).strip()!r})")
+    r.g.focus(right)
+    r.t.prefix(b"p", 0.3)
+    r.t.send(b"t", 0.8)
+    wait_for(lambda: picker_selected(r.t), r.t, 3.0)
+    sel = picker_selected(r.t)
+    check(case, sel is not None and sel[1].startswith("1:"), f"control: Prefix p t offers tab 1 ({sel})")
+    r.t.send(b"\r", 0.8)
+    back = wait_tabs(r, [[left, right], [other]])
+    check(case, back, f"control: Prefix p t moved it back ({r.g.tabs()})")
+    check(case, r.g.active_tab() == 0, f"control: Prefix p t follows the same way ({r.g.active_tab()})")
+
+
+def case_move_not_focused(r):
+    case_move(r, behind=True)
+
+
+def case_move_session(r):
+    case = "move_session"
+    left, right = two_panes(r)
+    r.g.c.send({"CreateSession": {"name": "other", "folder": None}})
+    r.g.c.send({"Attach": {"session_name": r.g.session}})
+    r.g.c.drain(0.6)
+    other = r.g.tabs("other")
+    check(case, len(other) == 1 and len(other[0]) == 1, f"a second session with one pane ({other})")
+    r.g.focus(right)
+    check(case, open_menu(r.t, RIGHT_AT), "the menu opens on the right pane")
+    check(case, pick(r.t, MOVE), "Move to tab... is picked")
+    wait_for(lambda: picker_selected(r.t), r.t, 3.0)
+    r.t.send(b"G", 0.4)
+    sel = picker_selected(r.t)
+    check(case, sel is not None and sel[0] == "other" and sel[1].startswith("1:"),
+          f"the other session's tab is highlighted ({sel})")
+    r.t.send(b"\r", 1.0)
+    moved = wait_tabs(r, [[other[0][0], right]], "other")
+    check(case, moved, f"the RIGHT pane is in the other session ({r.g.tabs('other')})")
+    check(case, r.g.tabs() == [[left]], f"only LEFT is left behind ({r.g.tabs()})")
+    followed = wait_for(lambda: r.g.session_entry("other")["client_count"] == 1, r.t, 4.0)
+    check(case, followed, "the client followed to the other session")
+    check(case, "other" in bar(r.t), f"the bar names the other session ({bar(r.t).strip()!r})")
+
+
+def case_picker_nothing(r):
+    case = "picker_nothing"
+    check(case, r.g.tabs() and len(r.g.tabs()) == 1 and len(r.g.tabs()[0]) == 1,
+          f"one session, one tab, one pane ({r.g.tabs()})")
+    before = r.t.log("client").count("tab picker: closed, no other tab")
+    check(case, open_menu(r.t, LEFT_AT), "the menu opens")
+    check(case, pick(r.t, MOVE), "Move to tab... is picked")
+    closed = wait_for(lambda: r.t.log("client").count("tab picker: closed, no other tab") > before,
+                      r.t, 4.0)
+    check(case, closed, "client.log has the picker's closed line")
+    r.t.pump(0.5)
+    check(case, not picker_rows(r.t), "no picker stays open")
+    check(case, "NORMAL" in bar(r.t), f"the bar reads Normal ({bar(r.t).strip()!r})")
+    r.t.send(b"printf 'PN%s\\n' ok\r", 0.6)
+    check(case, any("PNok" in line for line in r.t.rows_text()), "keys reach the pane again")
+
+
 CASES = {
     "rows": case_rows,
     "clear": case_clear,
     "clear_not_focused": case_clear_not_focused,
     "break": case_break,
     "break_alone": case_break_alone,
+    "move": case_move,
+    "move_not_focused": case_move_not_focused,
+    "move_session": case_move_session,
+    "picker_nothing": case_picker_nothing,
 }
 
 

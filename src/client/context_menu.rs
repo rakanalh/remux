@@ -67,6 +67,9 @@ pub enum MenuAction {
     },
     /// Disconnect a remote, as the session manager's disconnect does.
     DisconnectRemote(String),
+    /// Open the tab picker for this pane, as `PaneMoveToTab` does for the
+    /// focused one.
+    MoveToTab { pane_id: PaneId },
     /// Hand a request to the client, as a sidebar plugin does.
     Request(PluginRequest),
     /// Copy text to the clipboard.
@@ -142,7 +145,7 @@ impl RenameFor {
     }
 }
 
-fn on_pane(pane_id: PaneId, command: RemuxCommand) -> RemuxCommand {
+pub(crate) fn on_pane(pane_id: PaneId, command: RemuxCommand) -> RemuxCommand {
     RemuxCommand::OnPane {
         pane_id,
         command: Box::new(command),
@@ -603,6 +606,10 @@ pub fn items_for(target: &ContextTarget, hint: &dyn Fn(&str) -> Option<String>) 
                 RemuxCommand::PaneSplitHorizontal,
             ));
             items.push(
+                MenuItem::new("Move to tab\u{2026}", MenuAction::MoveToTab { pane_id })
+                    .hint(hint("PaneMoveToTab")),
+            );
+            items.push(
                 MenuItem::new(
                     "Break into new tab",
                     MenuAction::Command(on_pane(
@@ -757,6 +764,7 @@ mod tests {
                 "Float zoom",
                 "Split right",
                 "Split down",
+                "Move to tab\u{2026}",
                 "Break into new tab",
                 "Clear",
                 "Rename",
@@ -814,7 +822,7 @@ mod tests {
             items[0].action,
             MenuAction::Command(on_pane(7, RemuxCommand::PaneToggleZoom))
         );
-        assert_eq!(items.len(), 7, "Unzoom replaces the zoom rows");
+        assert_eq!(items.len(), 8, "Unzoom replaces the zoom rows");
     }
 
     #[test]
@@ -860,6 +868,9 @@ mod tests {
             MenuAction::Command(on_pane(7, RemuxCommand::PaneClear))
         );
         assert!(row(&items, "Break into new tab").enabled);
+        let move_to = row(&items, "Move to tab\u{2026}");
+        assert_eq!(move_to.action, MenuAction::MoveToTab { pane_id: 7 });
+        assert!(move_to.enabled);
     }
 
     #[test]
@@ -890,6 +901,10 @@ mod tests {
         let items = items_for(&pane(false, ZoomMode::Fullscreen, false), &hint);
         assert_eq!(row(&items, "Clear").hint.as_deref(), Some("<PaneClear>"));
         assert_eq!(row(&items, "Break into new tab").hint, None);
+        assert_eq!(
+            row(&items, "Move to tab\u{2026}").hint.as_deref(),
+            Some("<PaneMoveToTab>")
+        );
     }
 
     #[test]

@@ -474,12 +474,14 @@ pub enum InputAction {
     /// Tab picker confirmed: move the focused pane on `conn` to the tab with
     /// this id in `session`, or to a new tab in `session` when `tab_id` is
     /// `None`. `current` is the session the pane is in, as the picker's tree
-    /// named it.
+    /// named it. `pane` is the pane the picker was opened for, `None` for the
+    /// focused one.
     TabPickerConfirm {
         conn: ConnId,
         session: String,
         tab_id: Option<u64>,
         current: String,
+        pane: Option<crate::protocol::PaneId>,
     },
     /// Tab picker closed without a move.
     TabPickerClose,
@@ -1379,6 +1381,7 @@ impl AgentSwitchOverlay {
 #[derive(Debug)]
 pub struct TabPickerOverlay {
     conn: ConnId,
+    pane: Option<crate::protocol::PaneId>,
     /// `None` until the first tree from `conn` arrives.
     sessions: Option<Vec<SessionChoice>>,
     /// Indexes the SELECTABLE rows only, in render order; headers are not rows
@@ -1416,8 +1419,15 @@ pub enum TabPickerTree {
 
 impl TabPickerOverlay {
     pub fn new(conn: ConnId) -> Self {
+        Self::for_pane(conn, None)
+    }
+
+    /// A picker that moves `pane` rather than whichever pane is focused when
+    /// Enter is pressed.
+    pub fn for_pane(conn: ConnId, pane: Option<crate::protocol::PaneId>) -> Self {
         Self {
             conn,
+            pane,
             sessions: None,
             nav: crate::client::sidebar::nav::NavList::new(),
         }
@@ -3697,6 +3707,7 @@ impl InputHandler {
                         (Some((session, tab_id)), Some(current)) => {
                             let conn = overlay.conn().clone();
                             let current = current.to_owned();
+                            let pane = overlay.pane;
                             close(
                                 self,
                                 InputAction::TabPickerConfirm {
@@ -3704,6 +3715,7 @@ impl InputHandler {
                                     session,
                                     tab_id,
                                     current,
+                                    pane,
                                 },
                             )
                         }
@@ -7968,10 +7980,40 @@ mod tab_picker_tests {
                 session: "main".to_string(),
                 tab_id: Some(3),
                 current: "main".to_string(),
+                pane: None,
             }
         );
         assert!(h.tab_picker.is_none());
         assert_eq!(h.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn a_picker_opened_for_a_pane_confirms_with_that_pane() {
+        let tree = [session(
+            "main",
+            true,
+            vec![tab(1, "a", true, 2), tab(2, "b", false, 1)],
+        )];
+        let mut p = TabPickerOverlay::for_pane(ConnId::Local, Some(9));
+        p.apply_tree(&[], &tree);
+        let mut h = handler_with(p);
+        assert_eq!(
+            h.handle_key(key(KeyCode::Enter)),
+            InputAction::TabPickerConfirm {
+                conn: ConnId::Local,
+                session: "main".to_string(),
+                tab_id: Some(2),
+                current: "main".to_string(),
+                pane: Some(9),
+            }
+        );
+        let mut p = TabPickerOverlay::new(ConnId::Local);
+        p.apply_tree(&[], &tree);
+        let mut h = handler_with(p);
+        assert!(matches!(
+            h.handle_key(key(KeyCode::Enter)),
+            InputAction::TabPickerConfirm { pane: None, .. }
+        ));
     }
 
     #[test]
@@ -7993,6 +8035,7 @@ mod tab_picker_tests {
                 session: "other".to_string(),
                 tab_id: Some(4),
                 current: "main".to_string(),
+                pane: None,
             }
         );
 
@@ -8014,6 +8057,7 @@ mod tab_picker_tests {
                 session: "other".to_string(),
                 tab_id: None,
                 current: "main".to_string(),
+                pane: None,
             }
         );
     }
@@ -8030,6 +8074,7 @@ mod tab_picker_tests {
                 session: "main".to_string(),
                 tab_id: None,
                 current: "main".to_string(),
+                pane: None,
             }
         );
     }
@@ -8092,6 +8137,7 @@ mod tab_picker_tests {
                 session: "other".to_string(),
                 tab_id: Some(4),
                 current: "main".to_string(),
+                pane: None,
             }
         );
     }
