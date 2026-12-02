@@ -3535,6 +3535,19 @@ mod drag_tests {
     }
 
     #[test]
+    fn an_edge_drag_that_would_drop_a_panel_stops_at_the_last_good_size() {
+        let mut c = Chrome::from_config(&[
+            bar(SidebarEdge::Left, 30, &[1]),
+            bar(SidebarEdge::Bottom, 8, &[1, 1, 1]),
+        ]);
+        for x in 30..140 {
+            c.drag_edge_to(0, x, 5, 140, 40);
+        }
+        assert_eq!(c.sidebars[0].size, 112);
+        assert_eq!(c.panel_rects(140, 40).len(), 4);
+    }
+
+    #[test]
     fn an_edge_drag_stops_before_it_would_force_hide_another_sidebar() {
         let mut c = Chrome::from_config(&[
             bar(SidebarEdge::Left, 30, &[1]),
