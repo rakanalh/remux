@@ -39,7 +39,9 @@ from rundirs import relay_pids, run_dir  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 STUB = os.path.join(HERE, "mouse_stub.sh")
 WINCH = os.path.join(HERE, "winch_report.sh")
-COLS, ROWS = 120, 32
+# 107 content columns, so a drag of 7 is not a whole percent of a split and a
+# client that sent percent steps could not land it exactly.
+COLS, ROWS = 127, 32
 SIDEBAR = 20
 VIEW = "VD"
 ANY_REPORT = re.compile(rb"\x1b\[<\d+;\d+;\d+[Mm]")
@@ -386,14 +388,15 @@ def no_focus():
 
 
 def app():
-    """The stub runs in the RIGHT cell. Its left border is the band in zellij
-    style; a press there must reach neither the stub nor focus."""
+    """The stub runs in the RIGHT cell. The press is on its left frame line,
+    the band's second column in zellij style, so the cell under the press is
+    the stub's: a press there must not reach it."""
     r = Rig("app", app=True)
     if not wait_ready(r):
         return r.finish()
     stub0 = read(r.stub)
     left = r.size(r.ids[0])
-    x = SIDEBAR + left[1] + 2 - 1
+    x = SIDEBAR + left[1] + 2
     n0 = r.ratios()
     r.drag((x, 5), x + 3)
     r.t.pump(0.8)
