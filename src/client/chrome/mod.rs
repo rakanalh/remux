@@ -1037,8 +1037,12 @@ impl Chrome {
 
         // Along the stack axis: the focused panel's weight. `amount` is a cell
         // count, which means nothing to a proportional weight, so a press is
-        // one unit.
+        // one unit. Once a rule drag has made the weights cell counts, it
+        // does mean something, and a press moves the rule `amount` cells.
         let grow = matches!(dir, Down | Right);
+        if self.weights_are_cells(i, term_cols, term_rows) {
+            return self.step_rule(i, p, grow, amount, term_cols, term_rows);
+        }
         let old_weight = self.sidebars[i].panels[p].weight;
         let new_weight = if grow {
             old_weight.saturating_add(WEIGHT_STEP)
@@ -1053,9 +1057,24 @@ impl Chrome {
         // makes a NEIGHBOUR disappear -- or, shrinking, the focused panel
         // itself, which then ejects the user from the sidebar.
         let before = self.laid_out_panels(term_cols, term_rows);
+        let rects_before = self.panel_rects(term_cols, term_rows);
         self.sidebars[i].panels[p].weight = new_weight;
         if !none_vanished(&before, &self.laid_out_panels(term_cols, term_rows)) {
             self.sidebars[i].panels[p].weight = old_weight;
+            return false;
+        }
+        // Large weights, such as cell counts from a drag at another terminal
+        // size, can absorb a one-unit step in `split_panels`' rounding. A key
+        // that moves nothing reads as broken, so the step becomes a rule move.
+        if self.panel_rects(term_cols, term_rows) == rects_before {
+            self.sidebars[i].panels[p].weight = old_weight;
+            let Some(old) = self.rescale_weights_to_cells(i, term_cols, term_rows) else {
+                return false;
+            };
+            if self.step_rule(i, p, grow, amount, term_cols, term_rows) {
+                return true;
+            }
+            self.restore_weights(i, &old);
             return false;
         }
         true
@@ -1289,8 +1308,7 @@ impl Chrome {
 
     /// Move the rule between panels `before` and `after` to the pointer at
     /// `(x, y)`, after [`Chrome::rescale_weights_to_cells`] made weights cell
-    /// counts. Each panel keeps at least its minimum on the stack axis, so a
-    /// drag past it stops at the minimum instead of being refused far from it.
+    /// counts.
     #[allow(clippy::too_many_arguments)]
     pub fn drag_rule_to(
         &mut self,
@@ -1307,6 +1325,32 @@ impl Chrome {
         };
         let vertical = !matches!(sb.edge, SidebarEdge::Bottom);
         let rects = self.sidebar_panel_rects(sidebar, term_cols, term_rows);
+        let Some((_, ra)) = rects.iter().find(|(q, _)| *q == before) else {
+            return false;
+        };
+        let (start, pointer) = if vertical { (ra.y, y) } else { (ra.x, x) };
+        let want = i32::from(pointer) - i32::from(start);
+        self.place_rule(sidebar, before, after, want, term_cols, term_rows)
+    }
+
+    /// Put the rule between laid-out panels `before` and `after` where
+    /// `before` is `want` cells long, with weights that are cell counts. Each
+    /// panel keeps at least its minimum on the stack axis, so a request past
+    /// it stops at the minimum instead of being refused far from it.
+    fn place_rule(
+        &mut self,
+        sidebar: usize,
+        before: usize,
+        after: usize,
+        want: i32,
+        term_cols: u16,
+        term_rows: u16,
+    ) -> bool {
+        let Some(sb) = self.sidebars.get(sidebar) else {
+            return false;
+        };
+        let vertical = !matches!(sb.edge, SidebarEdge::Bottom);
+        let rects = self.sidebar_panel_rects(sidebar, term_cols, term_rows);
         let rect_of = |p: usize| rects.iter().find(|(q, _)| *q == p).map(|(_, r)| *r);
         let (Some(ra), Some(rb)) = (rect_of(before), rect_of(after)) else {
             return false;
@@ -1315,17 +1359,17 @@ impl Chrome {
             let (cols, rows) = sb.panels[p].plugin.min_size();
             if vertical { rows } else { cols }.max(1)
         };
-        let (a, b, start, pointer) = if vertical {
-            (ra.height, rb.height, ra.y, y)
+        let (a, b) = if vertical {
+            (ra.height, rb.height)
         } else {
-            (ra.width, rb.width, ra.x, x)
+            (ra.width, rb.width)
         };
         let (min_a, min_b) = (min_of(before), min_of(after));
         let span = a + b;
         if span < min_a + min_b {
             return false;
         }
-        let new_a = pointer.saturating_sub(start).clamp(min_a, span - min_b);
+        let new_a = want.clamp(i32::from(min_a), i32::from(span - min_b)) as u16;
         if new_a == a {
             return false;
         }
@@ -1338,6 +1382,49 @@ impl Chrome {
             term_cols,
             term_rows,
         )
+    }
+
+    /// Whether every laid-out panel of sidebar `i` has a weight equal to its
+    /// extent, as a rule drag leaves them.
+    fn weights_are_cells(&self, i: usize, term_cols: u16, term_rows: u16) -> bool {
+        let vertical = !matches!(self.sidebars[i].edge, SidebarEdge::Bottom);
+        let rects = self.sidebar_panel_rects(i, term_cols, term_rows);
+        rects.len() >= 2
+            && rects.iter().all(|(p, r)| {
+                self.sidebars[i].panels[*p].weight == if vertical { r.height } else { r.width }
+            })
+    }
+
+    /// Grow or shrink laid-out panel `p` by `cells` against its next laid-out
+    /// neighbour (the previous one for the last panel), with weights that are
+    /// cell counts.
+    fn step_rule(
+        &mut self,
+        i: usize,
+        p: usize,
+        grow: bool,
+        cells: u16,
+        term_cols: u16,
+        term_rows: u16,
+    ) -> bool {
+        let vertical = !matches!(self.sidebars[i].edge, SidebarEdge::Bottom);
+        let rects = self.sidebar_panel_rects(i, term_cols, term_rows);
+        let Some(pos) = rects.iter().position(|(q, _)| *q == p) else {
+            return false;
+        };
+        let (before, after) = match (rects.get(pos + 1), pos.checked_sub(1)) {
+            (Some(&(next, _)), _) => (p, next),
+            (None, Some(prev)) => (rects[prev].0, p),
+            (None, None) => return false,
+        };
+        let extent = |r: &Rect| i32::from(if vertical { r.height } else { r.width });
+        let Some((_, rb)) = rects.iter().find(|(q, _)| *q == before) else {
+            return false;
+        };
+        let delta = i32::from(cells.max(1));
+        let towards_before = (before == p) == grow;
+        let want = extent(rb) + if towards_before { delta } else { -delta };
+        self.place_rule(i, before, after, want, term_cols, term_rows)
     }
 
     /// The `(sidebar, panel)` pairs currently laid out, for the no-vanish check.
@@ -3648,24 +3735,69 @@ mod drag_tests {
         assert_eq!(rects_of(&c, 0).len(), 2);
     }
 
-    #[test]
-    fn after_a_rescale_a_shrinking_key_moves_a_rule_by_one_cell() {
-        let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[1, 1])]);
-        c.rescale_weights_to_cells(0, 100, 30).expect("rescaled");
-        assert!(c.focus_edge(SidebarEdge::Left, 100, 30));
-        let before = rects_of(&c, 0)[0].1.height;
-        assert!(c.resize_focused(Up, 1, 100, 30));
-        assert_eq!(rects_of(&c, 0)[0].1.height, before - 1);
-        assert_eq!(rects_of(&c, 0).len(), 2);
+    fn rule_rows(c: &Chrome) -> Vec<u16> {
+        rects_of(c, 0).iter().map(|(_, r)| r.y).collect()
     }
 
     #[test]
-    fn after_a_rescale_a_growing_key_on_the_first_panel_is_absorbed_by_rounding() {
+    fn after_a_rule_drag_both_keys_move_the_rule_by_their_amount() {
+        for focus in [0usize, 1] {
+            let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[1, 1])]);
+            c.rescale_weights_to_cells(0, 100, 30).expect("rescaled");
+            let rule = rects_of(&c, 0)[0].1.y + rects_of(&c, 0)[0].1.height;
+            assert!(c.drag_rule_to(0, 0, 1, 5, rule + 1, 100, 30));
+            c.focus = ChromeFocus::Sidebar {
+                sidebar: 0,
+                panel: focus,
+            };
+            let start = rule_rows(&c)[1];
+            assert!(c.resize_focused(Down, 1, 100, 30), "focus {focus}");
+            let down = rule_rows(&c)[1];
+            assert!(c.resize_focused(Up, 1, 100, 30), "focus {focus}");
+            let up = rule_rows(&c)[1];
+            // Down grows the upper panel and shrinks the lower one, so it
+            // moves the rule down when the upper is focused and up when the
+            // lower is; Up undoes it either way.
+            let expect = if focus == 0 { start + 1 } else { start - 1 };
+            assert_eq!(down, expect, "focus {focus}");
+            assert_eq!(up, start, "focus {focus}");
+            assert!(c.resize_focused(Down, 5, 100, 30));
+            assert_eq!(
+                rule_rows(&c)[1],
+                if focus == 0 { start + 5 } else { start - 5 }
+            );
+            assert_eq!(rects_of(&c, 0).len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_step_that_rounding_would_absorb_still_moves_the_rule() {
+        let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[1, 1])]);
+        c.rescale_weights_to_cells(0, 100, 40).expect("rescaled");
+        assert!(!c.weights_are_cells(0, 100, 30), "a smaller terminal");
+        c.focus = ChromeFocus::Sidebar {
+            sidebar: 0,
+            panel: 0,
+        };
+        for (dir, step) in [(Down, 1i32), (Up, -1)] {
+            let start = i32::from(rule_rows(&c)[1]);
+            let name = format!("{dir:?}");
+            assert!(c.resize_focused(dir, 1, 100, 30), "{name}");
+            assert_eq!(i32::from(rule_rows(&c)[1]), start + step, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_key_at_a_minimum_moves_nothing_and_says_so() {
         let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[1, 1])]);
         c.rescale_weights_to_cells(0, 100, 30).expect("rescaled");
-        assert!(c.focus_edge(SidebarEdge::Left, 100, 30));
+        assert!(c.drag_rule_to(0, 0, 1, 5, 200, 100, 30));
+        c.focus = ChromeFocus::Sidebar {
+            sidebar: 0,
+            panel: 0,
+        };
         let before = rects_of(&c, 0);
-        assert!(c.resize_focused(Down, 1, 100, 30));
+        assert!(!c.resize_focused(Down, 1, 100, 30));
         assert_eq!(rects_of(&c, 0), before);
     }
 }
