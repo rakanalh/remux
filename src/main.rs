@@ -2239,10 +2239,10 @@ async fn send_view_ratio(mgr: &mut ConnectionManager, drag: &mut ResizeDrag) -> 
 
 /// Apply the pointer at `at` to a View split drag. `false` when the View on
 /// screen no longer has the split: another View was entered, or a `ViewList`
-/// re-laid this one.
+/// re-laid this one. A ratio still owed then is dropped, because the split it
+/// was asked for may now sit at another path.
 fn move_view_drag(
-    renderer: &Renderer,
-    chrome: &crate::client::chrome::Chrome,
+    content: crate::server::layout::Rect,
     views: &[crate::client::view::ClientView],
     active_view: Option<usize>,
     drag: &mut ResizeDrag,
@@ -2257,35 +2257,36 @@ fn move_view_drag(
     else {
         return true;
     };
-    let Some(v) = active_view
-        .and_then(|av| views.get(av))
-        .filter(|v| v.id == *view)
-    else {
-        return false;
+    let PressState::View { ratio, sides } = &mut drag.press else {
+        return true;
     };
-    let (tc, tr) = renderer.size();
-    let content = chrome.content_rect(tc, tr);
     let area = crate::server::layout::Rect {
         x: 0,
         y: 0,
         width: content.width,
         height: content.height,
     };
-    let Some(split) = crate::client::view::view_split_by_path(v, area, path, direction) else {
+    let split = active_view
+        .and_then(|av| views.get(av))
+        .filter(|v| v.id == *view)
+        .filter(|v| crate::client::view::view_split_sides(v, path).as_ref() == Some(&*sides))
+        .and_then(|v| crate::client::view::view_split_by_path(v, area, path, direction));
+    let Some(split) = split else {
+        *ratio = None;
         return false;
     };
-    let PressState::View { ratio, sides } = &mut drag.press else {
-        return false;
-    };
-    if crate::client::view::view_split_sides(v, path).as_ref() != Some(&*sides) {
-        return false;
-    }
     let x =
         at.0.saturating_sub(content.x)
             .min(content.width.saturating_sub(1));
     let y =
         at.1.saturating_sub(content.y)
             .min(content.height.saturating_sub(1));
+    // Until a ratio is asked for, a pointer that would leave the boundary
+    // where it is asks for nothing. `ratio_for` is in cells, not the stored
+    // ratio, so sending it would eject an automatic View with no cell moved.
+    if ratio.is_none() && crate::server::layout::grab_offset(&split, x, y) == *grab {
+        return true;
+    }
     let wanted = crate::client::view::view_split_ratio(&split, *grab, x, y);
     if *ratio != Some(wanted) {
         *ratio = Some(wanted);
@@ -2361,7 +2362,8 @@ async fn move_resize_drag(
             after,
         } => chrome.drag_rule_to(sidebar, before, after, x, y, tc, tr),
         ResizeTarget::ViewSplit { .. } => {
-            if !move_view_drag(renderer, chrome, views, active_view, drag, at) {
+            let content = chrome.content_rect(tc, tr);
+            if !move_view_drag(content, views, active_view, drag, at) {
                 return Ok(false);
             }
             if drag.gesture.send_due(Instant::now()) {
@@ -14115,6 +14117,156 @@ mod tests {
                 &attached
             ));
             assert_eq!(popup_box_now(&popup, &chrome, &renderer, &attached), before);
+        }
+    }
+
+    mod view_drag {
+        use super::super::*;
+        use crate::client::view::{view_split_at, view_split_sides, ClientView, ViewCell};
+        use crate::server::layout::{grab_offset, ColumnsLayout, LayoutMode, Rect};
+
+        const CONTENT: Rect = Rect {
+            x: 20,
+            y: 0,
+            width: 107,
+            height: 30,
+        };
+
+        fn columns(n: u64) -> ClientView {
+            let mut v = ClientView::new("v".into());
+            v.layout = LayoutMode::Columns(ColumnsLayout);
+            v.cells = (1..=n)
+                .map(|id| ViewCell {
+                    id,
+                    conn: ConnId::Local,
+                    pane_id: id,
+                    snapshot: None,
+                    exited: false,
+                    disconnected: false,
+                    unavailable: None,
+                    pending: None,
+                    title: None,
+                })
+                .collect();
+            v
+        }
+
+        /// A press on the first band of `v`, in content-local `(x, y)`.
+        fn press(v: &ClientView, x: u16, y: u16) -> ResizeDrag {
+            let area = Rect {
+                x: 0,
+                y: 0,
+                ..CONTENT
+            };
+            let split = view_split_at(v, area, &crate::config::BorderStyle::TmuxStyle, x, y)
+                .expect("a band at the press");
+            let sides = view_split_sides(v, &split.path).expect("sides");
+            let grab = grab_offset(&split, x, y);
+            ResizeDrag::view_split(v.id, split, sides, grab, (CONTENT.x + x, y))
+        }
+
+        fn asked(drag: &ResizeDrag) -> Option<f32> {
+            match drag.press {
+                PressState::View { ratio, .. } => ratio,
+                PressState::Sidebar(_) => None,
+            }
+        }
+
+        #[test]
+        fn a_motion_along_the_divider_asks_for_nothing() {
+            let views = [columns(2)];
+            let mut drag = press(&views[0], 53, 5);
+            for y in [6, 9, 2] {
+                assert!(move_view_drag(
+                    CONTENT,
+                    &views,
+                    Some(0),
+                    &mut drag,
+                    (CONTENT.x + 53, y)
+                ));
+            }
+            assert_eq!(asked(&drag), None);
+            assert_eq!(drag.gesture.deadline(), None);
+            assert!(move_view_drag(
+                CONTENT,
+                &views,
+                Some(0),
+                &mut drag,
+                (CONTENT.x + 56, 5)
+            ));
+            assert!(asked(&drag).is_some());
+            assert!(drag.gesture.deadline().is_some());
+        }
+
+        #[test]
+        fn a_motion_back_to_the_press_after_a_send_still_asks() {
+            let views = [columns(2)];
+            let mut drag = press(&views[0], 53, 5);
+            assert!(move_view_drag(
+                CONTENT,
+                &views,
+                Some(0),
+                &mut drag,
+                (CONTENT.x + 58, 5)
+            ));
+            let away = asked(&drag);
+            assert!(move_view_drag(
+                CONTENT,
+                &views,
+                Some(0),
+                &mut drag,
+                (CONTENT.x + 53, 5)
+            ));
+            assert!(asked(&drag).is_some() && asked(&drag) != away);
+        }
+
+        #[test]
+        fn an_owed_ratio_is_dropped_when_the_split_holds_other_cells() {
+            let mut views = [columns(3)];
+            let mut drag = press(&views[0], 35, 5);
+            assert!(move_view_drag(
+                CONTENT,
+                &views,
+                Some(0),
+                &mut drag,
+                (CONTENT.x + 40, 5)
+            ));
+            assert!(drag.gesture.deadline().is_some(), "a ratio is owed");
+            views[0].cells.remove(0);
+            assert!(!move_view_drag(
+                CONTENT,
+                &views,
+                Some(0),
+                &mut drag,
+                (CONTENT.x + 41, 5)
+            ));
+            assert_eq!(
+                asked(&drag),
+                None,
+                "the owed ratio must not reach another split"
+            );
+        }
+
+        #[test]
+        fn a_drag_ends_when_another_view_is_on_screen() {
+            let mut other = columns(2);
+            other.id = 9;
+            let views = [columns(2), other];
+            let mut drag = press(&views[0], 53, 5);
+            assert!(!move_view_drag(
+                CONTENT,
+                &views,
+                Some(1),
+                &mut drag,
+                (CONTENT.x + 58, 5)
+            ));
+            assert!(!move_view_drag(
+                CONTENT,
+                &views,
+                None,
+                &mut drag,
+                (CONTENT.x + 58, 5)
+            ));
         }
     }
 }
