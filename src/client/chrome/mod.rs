@@ -1057,24 +1057,9 @@ impl Chrome {
         // makes a NEIGHBOUR disappear -- or, shrinking, the focused panel
         // itself, which then ejects the user from the sidebar.
         let before = self.laid_out_panels(term_cols, term_rows);
-        let rects_before = self.panel_rects(term_cols, term_rows);
         self.sidebars[i].panels[p].weight = new_weight;
         if !none_vanished(&before, &self.laid_out_panels(term_cols, term_rows)) {
             self.sidebars[i].panels[p].weight = old_weight;
-            return false;
-        }
-        // Large weights, such as cell counts from a drag at another terminal
-        // size, can absorb a one-unit step in `split_panels`' rounding. A key
-        // that moves nothing reads as broken, so the step becomes a rule move.
-        if self.panel_rects(term_cols, term_rows) == rects_before {
-            self.sidebars[i].panels[p].weight = old_weight;
-            let Some(old) = self.rescale_weights_to_cells(i, term_cols, term_rows) else {
-                return false;
-            };
-            if self.step_rule(i, p, grow, amount, term_cols, term_rows) {
-                return true;
-            }
-            self.restore_weights(i, &old);
             return false;
         }
         true
@@ -3771,20 +3756,22 @@ mod drag_tests {
     }
 
     #[test]
-    fn a_step_that_rounding_would_absorb_still_moves_the_rule() {
-        let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[1, 1])]);
-        c.rescale_weights_to_cells(0, 100, 40).expect("rescaled");
-        assert!(!c.weights_are_cells(0, 100, 30), "a smaller terminal");
+    fn a_sidebar_never_dragged_keeps_the_one_unit_weight_step() {
+        let mut c = Chrome::from_config(&[bar(SidebarEdge::Left, 30, &[100, 100])]);
         c.focus = ChromeFocus::Sidebar {
             sidebar: 0,
             panel: 0,
         };
-        for (dir, step) in [(Down, 1i32), (Up, -1)] {
-            let start = i32::from(rule_rows(&c)[1]);
-            let name = format!("{dir:?}");
-            assert!(c.resize_focused(dir, 1, 100, 30), "{name}");
-            assert_eq!(i32::from(rule_rows(&c)[1]), start + step, "{name}");
-        }
+        let before = c.panel_rects(100, 30);
+        assert!(c.resize_focused(Down, 5, 100, 30));
+        assert_eq!(weights(&c, 0), vec![101, 100]);
+        assert_eq!(
+            c.panel_rects(100, 30),
+            before,
+            "one unit of 201 is absorbed"
+        );
+        assert!(c.resize_focused(Up, 5, 100, 30));
+        assert_eq!(weights(&c, 0), vec![100, 100]);
     }
 
     #[test]
