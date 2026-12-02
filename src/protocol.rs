@@ -262,6 +262,11 @@ pub enum ConnDescriptor {
 /// DECODES a `RightClick` and drops `force_menu`, so a press the user aimed at
 /// remux would reach the pane's application. The bump makes the new client
 /// refuse that server at the handshake.
+///
+/// 30 also carries `alone_in_tab` on [`ContextTarget::Pane`], `#[serde(default)]`
+/// with no bump: an older server sends none and the client offers "Break into
+/// new tab" for a lone pane, which the server refuses when it is the session's
+/// only pane and otherwise only renumbers the tabs. Nothing is misdirected.
 pub const PROTOCOL_VERSION: u32 = 30;
 
 /// `text` as a paste to a pane whose bracketed-paste (2004) flag is `wrap`.
