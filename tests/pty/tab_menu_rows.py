@@ -335,8 +335,8 @@ def case_clear(r, behind=False):
         check(case, r.g.focused() == left, "the frame client moved focus to LEFT behind the menu")
         check(case, menu_up(r.t), "the menu is still open")
     check(case, pick(r.t, "Clear"), "Clear is picked")
-    gone = wait_for(lambda: not marker_cols(r.t, rm), r.t, 4.0)
-    check(case, gone, "the right pane's marker is gone")
+    gone = wait_for(lambda: not menu_up(r.t) and not marker_cols(r.t, rm), r.t, 4.0)
+    check(case, gone, "the menu is closed and the right pane's marker is gone")
     check(case, bool(marker_cols(r.t, lm)), "the left pane's marker is still there")
     r.g.focus(right)
     after = print_marker(r, right, "CLRA")
@@ -569,8 +569,8 @@ def case_key_trigger(r):
     labels = [label for _, _, label in menu_rows(r.t)]
     check(case, labels == EXPECTED, f"the same rows ({labels})")
     check(case, pick(r.t, "Clear"), "Clear is picked")
-    gone = wait_for(lambda: not marker_cols(r.t, rm), r.t, 4.0)
-    check(case, gone, "the focused (right) pane is cleared")
+    gone = wait_for(lambda: not menu_up(r.t) and not marker_cols(r.t, rm), r.t, 4.0)
+    check(case, gone, "the menu is closed and the focused (right) pane is cleared")
     check(case, bool(marker_cols(r.t, lm)), "the left pane is not")
 
 
