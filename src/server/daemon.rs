@@ -9307,6 +9307,8 @@ async fn handle_command(
             if moved {
                 settle_focus_change(&session_name, state, panes, clients, config, prev_frames)
                     .await?;
+                repaint_scrolled_requester(client_id, state, panes, clients, config, prev_frames)
+                    .await;
             }
             if foreign_under_popup {
                 log::debug!(
@@ -14148,6 +14150,7 @@ async fn open_pane_menu(
                 zoomed: tab.zoomed_pane.is_some(),
                 zoom_mode: config.zoom.mode,
                 monocle: matches!(tab.layout_mode, LayoutMode::Monocle(_)),
+                alone_in_tab: tab.pane_order.len() == 1,
             },
         )
     };
@@ -24447,6 +24450,7 @@ mod popup_tests {
                     zoomed: false,
                     zoom_mode: crate::config::ZoomMode::Fullscreen,
                     monocle: false,
+                    alone_in_tab: false,
                 }
             )]
         );
@@ -25026,6 +25030,140 @@ mod popup_tests {
         let focused = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
         assert_eq!(focused, left);
         assert!(renders(&rig.drain()) >= 1, "the focus change was painted");
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn the_pane_menu_says_whether_the_pane_is_alone_in_its_tab() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        rig.drain();
+
+        right(&rig, 5, 10, false, false).await;
+        let alone = menus(&rig.drain());
+        assert!(
+            matches!(
+                alone.as_slice(),
+                [(
+                    _,
+                    _,
+                    crate::protocol::ContextTarget::Pane {
+                        alone_in_tab: true,
+                        ..
+                    }
+                )]
+            ),
+            "{alone:?}"
+        );
+
+        rig.split(dir.path()).await;
+        rig.drain();
+        right(&rig, 5, 10, false, false).await;
+        let shared = menus(&rig.drain());
+        assert!(
+            matches!(
+                shared.as_slice(),
+                [(
+                    _,
+                    _,
+                    crate::protocol::ContextTarget::Pane {
+                        alone_in_tab: false,
+                        ..
+                    }
+                )]
+            ),
+            "{shared:?}"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn on_pane_breaks_the_named_pane_into_a_new_tab_while_another_is_focused() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, None, dir.path()).await;
+        let left = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
+        let right = rig.split(dir.path()).await;
+        rig.command(on_pane(left, RemuxCommand::EnterNormal)).await;
+
+        rig.command(on_pane(
+            right,
+            RemuxCommand::PaneMoveToTabTarget {
+                tab_id: None,
+                session: None,
+            },
+        ))
+        .await;
+
+        let st = rig.state.lock().await;
+        let tabs = &st.sessions["main"].tabs;
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].pane_order, vec![left]);
+        assert_eq!(tabs[1].pane_order, vec![right]);
+        drop(st);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn on_pane_sends_a_frame_to_a_requester_scrolled_in_the_pane_it_focuses() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let left = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
+        let right = rig.split(dir.path()).await;
+        {
+            let mut ps = rig.panes.lock().await;
+            let lines: String = (0..80).map(|i| format!("line {i}\r\n")).collect();
+            ps.get_mut(&right)
+                .unwrap()
+                .screen
+                .process_output(lines.as_bytes());
+        }
+        rig.clients
+            .lock()
+            .await
+            .get_mut(&CLIENT)
+            .unwrap()
+            .set_scroll(right, 3);
+        rig.command(on_pane(left, RemuxCommand::EnterNormal)).await;
+        rig.drain_until_quiet().await;
+
+        rig.command(on_pane(right, RemuxCommand::EnterNormal)).await;
+
+        assert_eq!(
+            rig.state.lock().await.sessions["main"].tabs[0].focused_pane,
+            right
+        );
+        assert_eq!(
+            frames_in(&mut rig.rx),
+            1,
+            "the scrolled requester sees the focus move"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn on_pane_clears_the_named_pane_while_another_is_focused() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, None, dir.path()).await;
+        let left = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
+        let right = rig.split(dir.path()).await;
+        for pane in [left, right] {
+            write_to_pane(&rig.panes, pane, b"cat -v\n")
+                .await
+                .expect("write");
+            assert!(output_has(&rig, pane, &["cat -v"], 5000).await);
+        }
+        rig.command(on_pane(left, RemuxCommand::EnterNormal)).await;
+
+        rig.command(on_pane(right, RemuxCommand::PaneClear)).await;
+
+        assert!(
+            output_has(&rig, right, &["^L"], 5000).await,
+            "the named pane got the clear key"
+        );
+        assert!(
+            !output_has(&rig, left, &["^L"], 1000).await,
+            "the focused pane did not"
+        );
         rig.finish().await;
     }
 

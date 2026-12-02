@@ -67,6 +67,12 @@ pub enum MenuAction {
     },
     /// Disconnect a remote, as the session manager's disconnect does.
     DisconnectRemote(String),
+    /// Open the tab picker for this pane, as `PaneMoveToTab` does for the
+    /// focused one.
+    MoveToTab { pane_id: PaneId },
+    /// Enter Visual mode on this pane, as `EnterVisualMode` does on the
+    /// focused one.
+    CopyMode { pane_id: PaneId },
     /// Hand a request to the client, as a sidebar plugin does.
     Request(PluginRequest),
     /// Copy text to the clipboard.
@@ -142,7 +148,7 @@ impl RenameFor {
     }
 }
 
-fn on_pane(pane_id: PaneId, command: RemuxCommand) -> RemuxCommand {
+pub(crate) fn on_pane(pane_id: PaneId, command: RemuxCommand) -> RemuxCommand {
     RemuxCommand::OnPane {
         pane_id,
         command: Box::new(command),
@@ -549,6 +555,7 @@ pub fn items_for(target: &ContextTarget, hint: &dyn Fn(&str) -> Option<String>) 
             zoomed,
             zoom_mode,
             monocle,
+            alone_in_tab,
         } => {
             let row = |label: &str, action: &str, command: RemuxCommand| {
                 MenuItem::new(label, MenuAction::Command(on_pane(pane_id, command)))
@@ -601,6 +608,28 @@ pub fn items_for(target: &ContextTarget, hint: &dyn Fn(&str) -> Option<String>) 
                 "PaneSplitHorizontal",
                 RemuxCommand::PaneSplitHorizontal,
             ));
+            items.push(
+                MenuItem::new("Move to tab\u{2026}", MenuAction::MoveToTab { pane_id })
+                    .hint(hint("PaneMoveToTab")),
+            );
+            items.push(
+                MenuItem::new(
+                    "Break into new tab",
+                    MenuAction::Command(on_pane(
+                        pane_id,
+                        RemuxCommand::PaneMoveToTabTarget {
+                            tab_id: None,
+                            session: None,
+                        },
+                    )),
+                )
+                .enabled(!alone_in_tab),
+            );
+            items.push(
+                MenuItem::new("Copy mode", MenuAction::CopyMode { pane_id })
+                    .hint(hint("EnterVisualMode")),
+            );
+            items.push(row("Clear", "PaneClear", RemuxCommand::PaneClear));
             items.push(
                 MenuItem::new("Rename", MenuAction::Rename(RenameFor::Pane(pane_id)))
                     .hint(hint("PaneRename")),
@@ -710,6 +739,17 @@ mod tests {
             zoomed,
             zoom_mode,
             monocle,
+            alone_in_tab: false,
+        }
+    }
+
+    fn alone() -> ContextTarget {
+        ContextTarget::Pane {
+            pane_id: 7,
+            zoomed: false,
+            zoom_mode: ZoomMode::Fullscreen,
+            monocle: false,
+            alone_in_tab: true,
         }
     }
 
@@ -731,6 +771,10 @@ mod tests {
                 "Float zoom",
                 "Split right",
                 "Split down",
+                "Move to tab\u{2026}",
+                "Break into new tab",
+                "Copy mode",
+                "Clear",
                 "Rename",
                 "Close"
             ]
@@ -786,7 +830,7 @@ mod tests {
             items[0].action,
             MenuAction::Command(on_pane(7, RemuxCommand::PaneToggleZoom))
         );
-        assert_eq!(items.len(), 5, "Unzoom replaces the zoom rows");
+        assert_eq!(items.len(), 9, "Unzoom replaces the zoom rows");
     }
 
     #[test]
@@ -805,6 +849,77 @@ mod tests {
         let close = items.iter().find(|i| i.label == "Close").unwrap();
         assert_eq!(close.hint.as_deref(), Some("Ctrl-a p x"));
         assert!(items.iter().filter(|i| i.hint.is_some()).count() == 1);
+    }
+
+    fn row<'a>(items: &'a [MenuItem], label: &str) -> &'a MenuItem {
+        items
+            .iter()
+            .find(|i| i.label == label)
+            .unwrap_or_else(|| panic!("no {label} row in {:?}", labels(items)))
+    }
+
+    #[test]
+    fn break_and_clear_act_on_the_menus_pane() {
+        let items = items_for(&pane(false, ZoomMode::Fullscreen, false), &no_hints);
+        assert_eq!(
+            row(&items, "Break into new tab").action,
+            MenuAction::Command(on_pane(
+                7,
+                RemuxCommand::PaneMoveToTabTarget {
+                    tab_id: None,
+                    session: None
+                }
+            ))
+        );
+        assert_eq!(
+            row(&items, "Clear").action,
+            MenuAction::Command(on_pane(7, RemuxCommand::PaneClear))
+        );
+        assert!(row(&items, "Break into new tab").enabled);
+        let move_to = row(&items, "Move to tab\u{2026}");
+        assert_eq!(move_to.action, MenuAction::MoveToTab { pane_id: 7 });
+        assert!(move_to.enabled);
+        let copy = row(&items, "Copy mode");
+        assert_eq!(copy.action, MenuAction::CopyMode { pane_id: 7 });
+        assert!(copy.enabled);
+    }
+
+    #[test]
+    fn break_is_disabled_for_a_pane_alone_in_its_tab_and_enter_skips_it() {
+        let items = items_for(&alone(), &no_hints);
+        let at = items
+            .iter()
+            .position(|i| i.label == "Break into new tab")
+            .unwrap();
+        assert!(!items[at].enabled);
+        assert!(items.iter().filter(|i| !i.enabled).count() == 1);
+        let mut menu = ContextMenu::open(items.clone(), (10, 5), (80, 24)).unwrap();
+        assert_eq!(
+            menu.click(12, 6 + at as u16),
+            MenuOutcome::Ignored,
+            "a click on the disabled row does nothing"
+        );
+        while menu.selected() != Some(at - 1) {
+            menu.key(key(KeyCode::Char('j')));
+        }
+        menu.key(key(KeyCode::Char('j')));
+        assert_eq!(menu.selected(), Some(at + 1), "j steps over it");
+    }
+
+    #[test]
+    fn the_new_rows_carry_their_bindings() {
+        let hint = |a: &str| Some(format!("<{a}>"));
+        let items = items_for(&pane(false, ZoomMode::Fullscreen, false), &hint);
+        assert_eq!(row(&items, "Clear").hint.as_deref(), Some("<PaneClear>"));
+        assert_eq!(row(&items, "Break into new tab").hint, None);
+        assert_eq!(
+            row(&items, "Move to tab\u{2026}").hint.as_deref(),
+            Some("<PaneMoveToTab>")
+        );
+        assert_eq!(
+            row(&items, "Copy mode").hint.as_deref(),
+            Some("<EnterVisualMode>")
+        );
     }
 
     #[test]
