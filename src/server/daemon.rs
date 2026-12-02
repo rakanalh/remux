@@ -11195,6 +11195,25 @@ async fn handle_command(
         }
         RemuxCommand::PaneCloseById { session, pane_id } => {
             log::debug!("server: PaneCloseById session={session:?} pane_id={pane_id}");
+            // Pane ids are server-global, and the caller's session name can be
+            // older than a pane move or a session rename: a View cell's menu
+            // names the session from a tree it read before the close.
+            let session = {
+                let st = state.lock().await;
+                let holds = st
+                    .sessions
+                    .get(&session)
+                    .is_some_and(|s| s.tabs.iter().any(|t| t.pane_order.contains(&pane_id)));
+                match st.session_of_pane(pane_id) {
+                    Some(owner) if !holds => {
+                        log::info!(
+                            "PaneCloseById: pane {pane_id} is not in session '{session}'; closing it in '{owner}'"
+                        );
+                        owner.to_string()
+                    }
+                    _ => session,
+                }
+            };
             // If the pane is in the target session's active tab, reuse close_pane
             // (which handles layout collapse, tab removal, last-session removal,
             // client switch, and its own resize/broadcast). If it lives in a
@@ -23811,6 +23830,28 @@ mod popup_tests {
         let tab = &st.sessions["main"].tabs[1];
         assert!(!tab.pane_order.contains(&third));
         assert_eq!(tab.focused_pane, first);
+        drop(st);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn closing_by_id_under_a_stale_session_name_closes_the_pane_where_it_lives() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, Some((50, 10)), dir.path()).await;
+        rig.new_tab(dir.path()).await;
+        let second = rig.split_tab(1, dir.path()).await;
+        rig.command(RemuxCommand::TabGoto(0)).await;
+        rig.command(RemuxCommand::PaneCloseById {
+            session: "renamed-away".to_string(),
+            pane_id: second,
+        })
+        .await;
+        let st = rig.state.lock().await;
+        assert!(
+            !st.sessions["main"].tabs[1].pane_order.contains(&second),
+            "the pane is closed in the session that holds it"
+        );
+        assert_eq!(st.sessions["main"].tabs[1].pane_order.len(), 1);
         drop(st);
         rig.finish().await;
     }
