@@ -1181,24 +1181,6 @@ fn move_follow_for(conn: &ConnId, current: &str, target: &str) -> Option<(ConnId
 #[derive(Debug, Default)]
 struct MoveFollow(Option<(ConnId, String)>);
 
-/// A Copy mode row waiting for its focus step to land.
-///
-/// Visual mode is scoped to the client's `focused_pane_rect`, which comes from
-/// the server's frames, so it can be entered only once the frame for the
-/// focus step has arrived. The row sends `OnPane { EnterNormal }`, then
-/// `ListSessionTree`, then a `Ping`; a connection answers in order, so the
-/// `Pong` comes after that frame and that tree. A frame comes only when the
-/// focus moved, and the tree says whether the pane IS focused: a pane that
-/// closed, or one under a visible popup, keeps the old focus, and Visual mode
-/// on that pane is not what the row asked for.
-#[derive(Debug)]
-struct CopyModeWait {
-    conn: ConnId,
-    pane_id: crate::protocol::PaneId,
-    nonce: u64,
-    focused: bool,
-}
-
 impl MoveFollow {
     fn arm(&mut self, follow: (ConnId, String)) {
         self.0 = Some(follow);
@@ -1241,6 +1223,26 @@ impl MoveFollow {
     fn is_idle(&self) -> bool {
         self.0.is_none()
     }
+}
+
+/// A Copy mode row waiting for its focus step to land.
+///
+/// Visual mode is scoped to the client's `focused_pane_rect`, which comes from
+/// the server's frames, so it can be entered only once the frame for the
+/// focus step has arrived. The row sends `OnPane { EnterNormal }`, then
+/// `ListSessionTree`, then a `Ping`; a connection answers in order, so the
+/// `Pong` comes after any frame the focus step sent and after that tree. When
+/// the focus did not move, the client's rect is already the pane's. The tree
+/// says whether the pane IS focused: a pane that closed, or one under a
+/// visible popup, keeps the old focus, and Visual mode on that pane is not what
+/// the row asked for. A key or a click before the `Pong` drops the wait, so a
+/// late `Pong` never enters Visual mode after the user has moved on.
+#[derive(Debug)]
+struct CopyModeWait {
+    conn: ConnId,
+    pane_id: crate::protocol::PaneId,
+    nonce: u64,
+    focused: bool,
 }
 
 /// The rect the server composites into: the terminal minus the visible
@@ -6011,6 +6013,9 @@ async fn run_client_loop(
                     Some(Ok(crossterm::event::Event::Key(key)))
                         if key.kind == KeyEventKind::Press =>
                     {
+                        if copy_mode_wait.take().is_some() {
+                            log::debug!("copy mode: a key arrived before the focus step landed; not entered");
+                        }
                         // Any key ends a notice before it is handled, so a key
                         // that refuses again shows a fresh one.
                         if input.view_notice.take().is_some() {
@@ -8491,6 +8496,9 @@ async fn run_client_loop(
                         }
                     }
                     Some(Ok(crossterm::event::Event::Mouse(mouse))) => {
+                        if matches!(mouse.kind, MouseEventKind::Down(_)) && copy_mode_wait.take().is_some() {
+                            log::debug!("copy mode: a click arrived before the focus step landed; not entered");
+                        }
                         if matches!(mouse.kind, MouseEventKind::Down(_))
                             && input.view_notice.take().is_some()
                         {
@@ -10892,7 +10900,7 @@ async fn run_client_loop(
                             }
                             other => {
                                 copy_mode_wait = other;
-                                log::warn!("client: an unexpected Pong on the TUI connection; ignored");
+                                log::debug!("client: a Pong for no pending copy mode; ignored");
                             }
                         }
                     }
