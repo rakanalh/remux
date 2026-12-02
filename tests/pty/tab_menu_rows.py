@@ -582,6 +582,100 @@ def case_key_trigger(r):
     check(case, wait_for(lambda: bar_mode(r.t) == "NORMAL", r.t, 3.0), "Esc returns to Normal")
 
 
+def case_move_picker_focus(r):
+    """Focus moves while the PICKER is open: only the confirm's OnPane wrap
+    keeps the move on the menu's pane."""
+    case = "move_picker_focus"
+    left, right, other = move_rig(r)
+    check(case, open_menu(r.t, RIGHT_AT), "the menu opens on the right pane")
+    check(case, pick(r.t, MOVE), "Move to tab... is picked")
+    sel = wait_for(lambda: picker_selected(r.t), r.t, 3.0)
+    check(case, sel is not None and sel[1].startswith("2:"), f"tab 2 is highlighted ({sel})")
+    r.g.focus(left)
+    r.t.pump(0.4)
+    check(case, r.g.focused() == left, "the frame client moved focus to LEFT behind the picker")
+    check(case, bool(picker_rows(r.t)), "the picker is still open")
+    r.t.send(b"\r", 0.8)
+    moved = wait_tabs(r, [[left], [other, right]])
+    check(case, moved, f"the RIGHT pane moved to tab 2 ({r.g.tabs()})")
+
+
+def case_move_tab_switch(r):
+    """Another client switches tab behind the menu: only the focus step makes
+    the picker's source tab the menu pane's tab."""
+    case = "move_tab_switch"
+    left, right, other = move_rig(r)
+    check(case, open_menu(r.t, RIGHT_AT), "the menu opens on the right pane")
+    r.g.goto_tab(1)
+    r.t.pump(0.4)
+    check(case, r.g.active_tab() == 1, "the frame client switched to tab 2 behind the menu")
+    check(case, menu_up(r.t), "the menu is still open")
+    check(case, pick(r.t, MOVE), "Move to tab... is picked")
+    wait_for(lambda: picker_selected(r.t), r.t, 3.0)
+    items = [text for _, kind, text, _ in picker_rows(r.t) if kind == "item"]
+    check(case, any(t.startswith("2:") for t in items) and not any(t.startswith("1:") for t in items),
+          f"the picker offers tab 2, not the pane's own tab 1 ({items})")
+    sel = picker_selected(r.t)
+    check(case, sel is not None and sel[1].startswith("2:"), f"tab 2 is highlighted ({sel})")
+    r.t.send(b"\r", 0.8)
+    moved = wait_tabs(r, [[left], [other, right]])
+    check(case, moved, f"the RIGHT pane moved to tab 2 ({r.g.tabs()})")
+
+
+def case_copy_gone(r):
+    case = "copy_gone"
+    left, right = two_panes(r)
+    before = r.t.log("client").count("is not focused after the focus step")
+    check(case, open_menu(r.t, RIGHT_AT), "the menu opens on the right pane")
+    r.g.command({"OnPane": {"pane_id": right, "command": "PaneClose"}})
+    r.t.pump(0.4)
+    check(case, r.g.tabs() == [[left]], f"the frame client closed RIGHT ({r.g.tabs()})")
+    up = menu_up(r.t)
+    check(case, up, "the menu is still open")
+    if not up:
+        return
+    check(case, pick(r.t, "Copy mode"), "Copy mode is picked")
+    logged = wait_for(lambda: r.t.log("client").count("is not focused after the focus step") > before,
+                      r.t, 4.0)
+    check(case, logged, "client.log says the pane was not focused, so Visual was not entered")
+    r.t.pump(0.6)
+    check(case, bar_mode(r.t) == "NORMAL", f"the bar stays Normal ({bar(r.t).strip()!r})")
+
+
+def case_copy_scrolled(r):
+    """The menu's pane is scrolled back, so the server's broadcast skips this
+    client when the focus step refocuses it; only the requester's own repaint
+    carries the pane's rect."""
+    case = "copy_scrolled"
+    left, right = two_panes(r)
+    r.t.send(b"seq 1 200\r", 1.0)
+    x, y = RIGHT_AT
+    for _ in range(3):
+        r.t.send(f"\x1b[<64;{x};{y}M".encode(), 0.3)
+    r.t.pump(0.5)
+    scrolled = not any(re.search(r"\b200\b", line[COLS // 2:]) for line in r.t.rows_text()[:ROWS - 1])
+    check(case, scrolled, "the right pane is scrolled back")
+    check(case, open_menu(r.t, RIGHT_AT), "the menu opens on the scrolled right pane")
+    r.g.focus(left)
+    r.t.pump(0.4)
+    check(case, r.g.focused() == left, "the frame client moved focus to LEFT behind the menu")
+    check(case, pick(r.t, "Copy mode"), "Copy mode is picked")
+    entered = wait_for(lambda: f"copy mode: entered on pane {right}" in r.t.log("client"), r.t, 4.0)
+    check(case, entered, "client.log says Visual was entered on the RIGHT pane")
+    check(case, r.g.focused() == right, f"the server's focus is the RIGHT pane ({r.g.focused()})")
+    # A scrolled client gets no frame for a mode change, so neither the bar nor
+    # the copy cursor is drawn until the cursor moves; Prefix v behaves the same.
+    r.t.pump(0.4)
+    before = colours(r.t)
+    r.t.send(b"k", 0.6)
+    after = colours(r.t)
+    cells = sorted(k for k, v in after.items() if before[k] != v)
+    check(case, bool(cells), "k draws the copy cursor")
+    check(case, bool(cells) and all(x >= COLS // 2 for _, x in cells),
+          f"the copy cursor is in the RIGHT pane's columns ({cells[:6]})")
+    r.t.send(b"\x1b", 0.6)
+
+
 CASES = {
     "rows": case_rows,
     "clear": case_clear,
@@ -595,6 +689,10 @@ CASES = {
     "copy_mode": case_copy_mode,
     "copy_not_focused": case_copy_not_focused,
     "key_trigger": case_key_trigger,
+    "move_picker_focus": case_move_picker_focus,
+    "move_tab_switch": case_move_tab_switch,
+    "copy_gone": case_copy_gone,
+    "copy_scrolled": case_copy_scrolled,
 }
 
 
