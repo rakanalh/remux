@@ -40,6 +40,7 @@ LEFT_EDGE, RIGHT_EDGE, BOTTOM_EDGE, LEFT_RULE = 29, 120, 31, 19
 CFG = """
 [keybindings.command]
 "Alt-9" = "ResizeUp 1"
+"Alt-0" = "ResizeDown 1"
 
 [[sidebar]]
 edge = "left"
@@ -534,19 +535,19 @@ def end_on_prefix():
 
 
 def keyboard_after():
-    """After a rule drag the weights are cell counts, so one `Resize` key moves
-    the rule by one row. It shrinks the focused upper panel: with weights that
-    sum to the extent, growing the FIRST panel by one is absorbed by the
-    layout's rounding, which a unit test pins."""
+    """After a rule drag the weights are cell counts, so a `Resize` key moves
+    the rule by its amount in cells, in both directions."""
     c = Case("keyboard_after")
     c.send(press(5, LEFT_RULE))
     c.send("".join(motion(5, y) for y in range(LEFT_RULE + 1, LEFT_RULE + 4)) + release(5, LEFT_RULE + 3), 1.0)
     hs = c.headers(0, LEFT_EDGE)
     c.check(hs == [1, LEFT_RULE + 4], f"headers after the drag {hs}")
     c.send(press(5, 5) + release(5, 5), 0.6)
-    c.send("\x1b9", 1.0)
-    hs2 = c.headers(0, LEFT_EDGE)
-    c.check(hs2 == [1, LEFT_RULE + 3], f"headers after ResizeUp {hs2}, wanted [1, {LEFT_RULE + 3}]")
+    for key, name, want in (("\x1b9", "ResizeUp", LEFT_RULE + 3), ("\x1b0", "ResizeDown", LEFT_RULE + 4),
+                            ("\x1b0", "ResizeDown", LEFT_RULE + 5)):
+        c.send(key, 0.8)
+        hs = c.headers(0, LEFT_EDGE)
+        c.check(hs == [1, want], f"headers after {name} {hs}, wanted [1, {want}]")
     return c.finish()
 
 
