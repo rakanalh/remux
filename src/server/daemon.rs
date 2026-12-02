@@ -5736,6 +5736,10 @@ struct PaneDragTarget {
     direction: layout::Direction,
     sides: (Vec<PaneId>, Vec<PaneId>),
     grab: i32,
+    /// Set by the release before its own apply. A motion or trailing apply
+    /// that took its position before the release but reaches the `state`
+    /// lock after it must not move the border away from the release's.
+    released: Arc<AtomicBool>,
 }
 
 /// A divider drag in progress, from the press on a split's border until its
@@ -14521,6 +14525,7 @@ async fn divider_press_target(
         direction: split.direction.clone(),
         sides: split_sides(&tab.layout, &split.path)?,
         grab: layout::grab_offset(split, x, y),
+        released: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -14545,8 +14550,8 @@ enum PaneDragApplied {
 async fn apply_pane_drag(
     client_id: u64,
     target: &PaneDragTarget,
-    x: u16,
-    y: u16,
+    (x, y): (u16, u16),
+    is_final: bool,
     state: &Arc<Mutex<ServerState>>,
     panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
     clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
@@ -14573,6 +14578,9 @@ async fn apply_pane_drag(
         let Some(split) = split.filter(|_| alive) else {
             return Ok(PaneDragApplied::Gone);
         };
+        if !is_final && target.released.load(Ordering::Acquire) {
+            return Ok(PaneDragApplied::Unchanged);
+        }
         let ratio = layout::ratio_for(split, 0, target.grab, x, y);
         let current = layout::split_ratio(&tab.layout, &target.path).unwrap_or(ratio);
         if layout::split_first_size(split, ratio, 0) == layout::split_first_size(split, current, 0)
@@ -14679,6 +14687,7 @@ async fn pane_drag_motion(
             return Ok(false);
         };
         if is_final {
+            g.target.released.store(true, Ordering::Release);
             match client.resize_drag.take() {
                 Some(g) => PaneDragStep::Final(g),
                 None => PaneDragStep::Ignore,
@@ -14709,8 +14718,8 @@ async fn pane_drag_motion(
             let applied = apply_pane_drag(
                 client_id,
                 &target,
-                x,
-                y,
+                (x, y),
+                false,
                 state,
                 panes,
                 clients,
@@ -14747,8 +14756,8 @@ async fn pane_drag_motion(
                 let applied = apply_pane_drag(
                     client_id,
                     &g.target,
-                    x,
-                    y,
+                    (x, y),
+                    true,
                     state,
                     panes,
                     clients,
@@ -14800,8 +14809,8 @@ async fn pane_drag_trailing(
     match apply_pane_drag(
         client_id,
         &target,
-        x,
-        y,
+        (x, y),
+        false,
         state,
         panes,
         clients,
@@ -26773,6 +26782,55 @@ mod popup_tests {
             58,
             "a released gesture's task does nothing"
         );
+        rig.finish().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pane_drag_a_stale_apply_after_the_release_does_not_move_the_border() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, None, dir.path()).await;
+        two_panes(&rig, dir.path()).await;
+        rig.message(left_click(50, 5, false)).await;
+        let target = rig.clients.lock().await[&CLIENT]
+            .resize_drag
+            .as_ref()
+            .unwrap()
+            .target
+            .clone();
+
+        rig.message(left_drag((50, 5), (58, 5), true)).await;
+        assert_eq!(left_width(&rig).await, 58);
+        apply_pane_drag(
+            CLIENT,
+            &target,
+            (65, 5),
+            false,
+            &rig.state,
+            &rig.panes,
+            &rig.clients,
+            &rig.config,
+            &rig.prev_frames,
+        )
+        .await
+        .expect("apply");
+
+        assert_eq!(left_width(&rig).await, 58);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn pane_drag_ends_on_attach() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, None, dir.path()).await;
+        two_panes(&rig, dir.path()).await;
+        rig.new_session("other", dir.path()).await;
+        rig.message(left_click(50, 5, false)).await;
+        assert!(holds_drag(&rig).await);
+        rig.message(ClientMessage::Attach {
+            session_name: "other".to_string(),
+        })
+        .await;
+        assert!(!holds_drag(&rig).await);
         rig.finish().await;
     }
 }
