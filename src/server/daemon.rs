@@ -15401,8 +15401,8 @@ async fn handle_pane_right_click(
                 sgr,
                 motion,
                 ButtonPhase::Release,
-                x + 1,
-                y + 1,
+                x.saturating_add(1),
+                y.saturating_add(1),
             )
             .await?;
         }
@@ -15421,8 +15421,8 @@ async fn handle_pane_right_click(
                 sgr,
                 motion,
                 ButtonPhase::Press,
-                x + 1,
-                y + 1,
+                x.saturating_add(1),
+                y.saturating_add(1),
             )
             .await
         }
@@ -25216,6 +25216,25 @@ mod popup_tests {
             "neither half reached the app"
         );
         assert_eq!(focused_of(&rig).await, focused);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_pane_scoped_right_click_at_the_largest_coordinate_does_not_overflow() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        subscribe(&rig, left).await;
+        rig.drain();
+
+        pane_right(&rig, left, u16::MAX, u16::MAX, false, false).await;
+        pane_right(&rig, left, u16::MAX, u16::MAX, true, false).await;
+
+        assert!(
+            output_has(&rig, left, &["<2;65535;65535M", "<2;65535;65535m"], 5000).await,
+            "the report saturates at the largest coordinate"
+        );
         rig.finish().await;
     }
 
