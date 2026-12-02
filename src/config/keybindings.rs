@@ -1524,6 +1524,7 @@ fn build_command(name: &str, args: &[String]) -> Option<RemuxCommand> {
         "PaneToggleZoom" => Some(RemuxCommand::PaneToggleZoom),
         "PaneToggleZoomFullscreen" => Some(RemuxCommand::PaneToggleZoomFullscreen),
         "PaneToggleZoomFloat" => Some(RemuxCommand::PaneToggleZoomFloat),
+        "PaneMenu" => Some(RemuxCommand::PaneMenu),
         "PaneClear" => Some(RemuxCommand::PaneClear),
         "PaneClearScrollback" => Some(RemuxCommand::PaneClearScrollback),
         "PopupToggle" => crate::config::PopupPlacement::from_args(args)

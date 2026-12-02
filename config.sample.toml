@@ -745,6 +745,8 @@
 #                                     [zoom] mode says (refused in Monocle)
 #   PaneToggleZoomFloat             — Toggle a float zoom for the focused pane, whatever
 #                                     [zoom] mode says
+#   PaneMenu                        — Open the pane menu for the focused pane, at its
+#                                     top-left corner, driven by the keyboard
 #   PaneClear                       — Send ^L to the focused pane and keep its scrollback.
 #                                     A running command reads the ^L as input
 #   PaneClearScrollback             — Clear the focused pane and drop its scrollback. At a

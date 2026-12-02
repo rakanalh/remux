@@ -9239,6 +9239,7 @@ async fn run_client_loop(
                                     y: cy,
                                     release: false,
                                     popup: popup_flag,
+                                    force_menu: false,
                                 })
                                 .await?;
                             }
@@ -9249,6 +9250,7 @@ async fn run_client_loop(
                                     y: cy,
                                     release: true,
                                     popup: popup_flag,
+                                    force_menu: false,
                                 })
                                 .await?;
                             }
