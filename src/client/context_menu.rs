@@ -14,7 +14,7 @@ use crate::client::tree_model::{JumpTarget, TreeModel};
 use crate::client::whichkey::DrawCommand;
 use crate::config::theme::Theme;
 use crate::config::ZoomMode;
-use crate::protocol::{ContextTarget, PaneId, RemuxCommand};
+use crate::protocol::{CellId, ContextTarget, PaneId, RemuxCommand, ViewId};
 use crate::server::layout::Rect;
 
 /// What choosing a row does. Every variant maps to a path the keyboard already
@@ -77,8 +77,29 @@ pub enum MenuAction {
     Request(PluginRequest),
     /// Copy text to the clipboard.
     CopyText(String),
+    /// Act on one cell of a View, by the cell's id, so a cell that moved or a
+    /// focus that changed since the menu opened does not redirect it.
+    ViewCell {
+        view: ViewId,
+        cell: CellId,
+        op: ViewCellOp,
+    },
     /// Close the menu. The "Cancel" row of a confirmation.
     Cancel,
+}
+
+/// What a View cell's menu row does to its cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewCellOp {
+    /// Focus the cell, then toggle the View's zoom: `None` in the configured
+    /// mode, `Some` in that mode.
+    Zoom(Option<ZoomMode>),
+    /// Leave the View for the cell's own pane.
+    GotoTab,
+    /// Drop the cell from the View; the pane lives on.
+    Remove,
+    /// Close the cell's real pane, then drop the cell.
+    ClosePane,
 }
 
 /// The entity the rename prompt renames. It names its target, so the new name
@@ -226,6 +247,8 @@ pub enum MenuOutcome {
     Close,
     /// Close the menu and run the action.
     Run(MenuAction),
+    /// A click on this disabled row: nothing runs and the menu stays open.
+    Refused(usize),
 }
 
 /// An open menu.
@@ -312,7 +335,7 @@ impl ContextMenu {
     pub fn click(&mut self, col: u16, row: u16) -> MenuOutcome {
         match self.item_at(col, row) {
             Some(i) if self.items[i].enabled => self.activate(i),
-            Some(_) => MenuOutcome::Ignored,
+            Some(i) => MenuOutcome::Refused(i),
             None if self.contains(col, row) => MenuOutcome::Ignored,
             None => MenuOutcome::Close,
         }
@@ -658,6 +681,76 @@ pub fn items_for(target: &ContextTarget, hint: &dyn Fn(&str) -> Option<String>) 
     }
 }
 
+/// What a View cell's menu needs to know about its cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewCellFacts {
+    pub view: ViewId,
+    pub cell: CellId,
+    /// The View is zoomed on this cell.
+    pub zoomed: bool,
+    /// The configured `[zoom] mode`, or the current one while zoomed.
+    pub zoom_mode: ZoomMode,
+    /// The server refuses a fullscreen zoom here.
+    pub monocle: bool,
+    /// Why the cell has no pane to go to or close, in a notice's words.
+    pub blocked: Option<String>,
+}
+
+/// The rows of a View cell's menu: the zoom rows a tab's pane menu shows, then
+/// Go to tab, Remove from view and Close pane. No row reshapes or addresses a
+/// tab the View does not show.
+pub fn view_cell_items(f: &ViewCellFacts, hint: &dyn Fn(&str) -> Option<String>) -> Vec<MenuItem> {
+    let row = |label: &str, action: &str, op: ViewCellOp| {
+        MenuItem::new(
+            label,
+            MenuAction::ViewCell {
+                view: f.view,
+                cell: f.cell,
+                op,
+            },
+        )
+        .hint(hint(action))
+    };
+    let zoom = |label: &str, action: &str, mode: Option<ZoomMode>| {
+        row(label, action, ViewCellOp::Zoom(mode))
+    };
+    let fullscreen = |action: &str, mode| zoom("Fullscreen zoom", action, mode).enabled(!f.monocle);
+    let mut items = if f.zoomed {
+        vec![zoom("Unzoom", "PaneToggleZoom", None)]
+    } else {
+        match f.zoom_mode {
+            ZoomMode::Fullscreen => vec![
+                fullscreen("PaneToggleZoom", None),
+                zoom("Float zoom", "PaneToggleZoomFloat", Some(ZoomMode::Float)),
+            ],
+            ZoomMode::Float => vec![
+                zoom("Float zoom", "PaneToggleZoom", None),
+                fullscreen("PaneToggleZoomFullscreen", Some(ZoomMode::Fullscreen)),
+            ],
+        }
+    };
+    let live = f.blocked.is_none();
+    items.push(row("Go to tab", "ViewGotoTab", ViewCellOp::GotoTab).enabled(live));
+    items.push(row(
+        "Remove from view",
+        "ViewRemovePane",
+        ViewCellOp::Remove,
+    ));
+    items.push(
+        MenuItem::new(
+            "Close pane",
+            MenuAction::ViewCell {
+                view: f.view,
+                cell: f.cell,
+                op: ViewCellOp::ClosePane,
+            },
+        )
+        .confirm()
+        .enabled(live),
+    );
+    items
+}
+
 fn row_text_width(item: &MenuItem) -> usize {
     let label = item.label.chars().count();
     let hint = item.hint.as_ref().map_or(0, |h| h.chars().count() + 2);
@@ -896,8 +989,8 @@ mod tests {
         let mut menu = ContextMenu::open(items.clone(), (10, 5), (80, 24)).unwrap();
         assert_eq!(
             menu.click(12, 6 + at as u16),
-            MenuOutcome::Ignored,
-            "a click on the disabled row does nothing"
+            MenuOutcome::Refused(at),
+            "a click on the disabled row runs nothing"
         );
         while menu.selected() != Some(at - 1) {
             menu.key(key(KeyCode::Char('j')));
@@ -1103,7 +1196,143 @@ mod tests {
             m.click(12, 6),
             MenuOutcome::Run(MenuAction::Command(RemuxCommand::PaneToggleZoom))
         );
-        assert_eq!(m.click(12, 8), MenuOutcome::Ignored);
+        assert_eq!(m.click(12, 8), MenuOutcome::Refused(2));
+        assert!(m.contains(12, 8), "a refused click leaves the menu open");
+    }
+
+    fn cell_facts(zoomed: bool, zoom_mode: ZoomMode, monocle: bool) -> ViewCellFacts {
+        ViewCellFacts {
+            view: 3,
+            cell: 8,
+            zoomed,
+            zoom_mode,
+            monocle,
+            blocked: None,
+        }
+    }
+
+    fn op(item: &MenuItem) -> ViewCellOp {
+        match item.action {
+            MenuAction::ViewCell {
+                view: 3,
+                cell: 8,
+                op,
+            } => op,
+            ref other => panic!("not this cell's row: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_view_cell_menu_offers_zoom_goto_remove_and_close_in_order() {
+        let items = view_cell_items(&cell_facts(false, ZoomMode::Fullscreen, false), &no_hints);
+        assert_eq!(
+            labels(&items),
+            vec![
+                "Fullscreen zoom",
+                "Float zoom",
+                "Go to tab",
+                "Remove from view",
+                "Close pane"
+            ]
+        );
+        assert_eq!(
+            items.iter().map(op).collect::<Vec<_>>(),
+            vec![
+                ViewCellOp::Zoom(None),
+                ViewCellOp::Zoom(Some(ZoomMode::Float)),
+                ViewCellOp::GotoTab,
+                ViewCellOp::Remove,
+                ViewCellOp::ClosePane,
+            ]
+        );
+        assert!(items.iter().all(|i| i.enabled));
+        assert_eq!(
+            items.iter().map(|i| i.confirm).collect::<Vec<_>>(),
+            vec![false, false, false, false, true]
+        );
+    }
+
+    #[test]
+    fn a_view_cell_menu_puts_the_configured_zoom_first_and_unzooms_a_zoomed_cell() {
+        let float = view_cell_items(&cell_facts(false, ZoomMode::Float, false), &no_hints);
+        assert_eq!(labels(&float)[..2], ["Float zoom", "Fullscreen zoom"]);
+        assert_eq!(op(&float[0]), ViewCellOp::Zoom(None));
+        assert_eq!(op(&float[1]), ViewCellOp::Zoom(Some(ZoomMode::Fullscreen)));
+        for mode in [ZoomMode::Float, ZoomMode::Fullscreen] {
+            let zoomed = view_cell_items(&cell_facts(true, mode, false), &no_hints);
+            assert_eq!(labels(&zoomed)[..2], ["Unzoom", "Go to tab"]);
+            assert_eq!(op(&zoomed[0]), ViewCellOp::Zoom(None));
+        }
+    }
+
+    #[test]
+    fn a_view_cell_menu_disables_fullscreen_zoom_in_monocle_only() {
+        for mode in [ZoomMode::Float, ZoomMode::Fullscreen] {
+            let items = view_cell_items(&cell_facts(false, mode, true), &no_hints);
+            for item in &items {
+                assert_eq!(
+                    item.enabled,
+                    item.label != "Fullscreen zoom",
+                    "{mode:?} {}",
+                    item.label
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocked_cell_disables_go_to_tab_and_close_pane_and_a_click_there_is_refused() {
+        let mut f = cell_facts(false, ZoomMode::Fullscreen, false);
+        f.blocked = Some("pane closed".to_string());
+        let items = view_cell_items(&f, &no_hints);
+        let disabled: Vec<&str> = items
+            .iter()
+            .filter(|i| !i.enabled)
+            .map(|i| i.label.as_str())
+            .collect();
+        assert_eq!(disabled, vec!["Go to tab", "Close pane"]);
+        let mut m = ContextMenu::open(items, (10, 5), (80, 24)).unwrap();
+        assert_eq!(m.click(12, 10), MenuOutcome::Refused(4));
+        for _ in 0..8 {
+            m.key(key(KeyCode::Char('j')));
+            let at = m.selected().unwrap();
+            assert!(
+                m.items()[at].enabled,
+                "the keyboard never lands on a disabled row"
+            );
+        }
+    }
+
+    #[test]
+    fn close_pane_asks_first_and_the_confirmation_rests_on_cancel() {
+        let items = view_cell_items(&cell_facts(false, ZoomMode::Fullscreen, false), &no_hints);
+        let mut m = ContextMenu::open(items, (10, 5), (80, 24)).unwrap();
+        assert_eq!(m.click(12, 10), MenuOutcome::Redraw);
+        assert_eq!(labels(m.items()), vec!["Confirm: Close pane", "Cancel"]);
+        assert_eq!(m.key(key(KeyCode::Enter)), MenuOutcome::Close);
+        let items = view_cell_items(&cell_facts(false, ZoomMode::Fullscreen, false), &no_hints);
+        let mut m = ContextMenu::open(items, (10, 5), (80, 24)).unwrap();
+        m.click(12, 10);
+        m.key(key(KeyCode::Char('k')));
+        assert_eq!(
+            m.key(key(KeyCode::Enter)),
+            MenuOutcome::Run(MenuAction::ViewCell {
+                view: 3,
+                cell: 8,
+                op: ViewCellOp::ClosePane
+            })
+        );
+    }
+
+    #[test]
+    fn view_cell_rows_carry_the_live_keybinding() {
+        let hint = |a: &str| (a == "ViewRemovePane").then(|| "C-a w x".to_string());
+        let items = view_cell_items(&cell_facts(false, ZoomMode::Fullscreen, false), &hint);
+        let remove = items
+            .iter()
+            .find(|i| i.label == "Remove from view")
+            .unwrap();
+        assert_eq!(remove.hint.as_deref(), Some("C-a w x"));
     }
 
     #[test]
