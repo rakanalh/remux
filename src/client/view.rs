@@ -40,7 +40,8 @@ use crate::server::compositor::{
     tab_strip_layout, HitRegions,
 };
 use crate::server::layout::{
-    compute_layout, focus_in_direction, FocusDirection, LayoutMode, LayoutNode, Rect,
+    self, compute_layout, focus_in_direction, Direction, FocusDirection, LayoutMode, LayoutNode,
+    Rect, SplitGeom,
 };
 
 // ---------------------------------------------------------------------------
@@ -543,9 +544,14 @@ fn cell_on_top(view: &ClientView, rects: &[Option<Rect>], x: u16, y: u16) -> Opt
         .or_else(|| rects.iter().position(holds))
 }
 
-/// Where the layout puts each cell, ignoring any zoom. See [`cell_rects`].
-fn layout_rects(view: &ClientView, area: Rect) -> Vec<Option<Rect>> {
-    let n = view.cells.len();
+/// Cells sit edge to edge: a zellij frame or a tmux divider is drawn inside a
+/// cell's rect.
+const VIEW_GAP: u16 = 0;
+
+/// The tree the cells are laid out from and the area it is laid out over,
+/// ignoring any zoom. [`layout_rects`] and [`view_splits`] both start here, so
+/// a divider is always found where the cells were put.
+fn layout_frame(view: &ClientView, area: Rect) -> (std::borrow::Cow<'_, LayoutNode>, Rect) {
     let mut inner = cells_area(area);
     // Monocle reserves the top row of the cell area for the title strip, so the
     // focused cell tiles the region BELOW it (never overwriting the strip).
@@ -553,12 +559,107 @@ fn layout_rects(view: &ClientView, area: Rect) -> Vec<Option<Rect>> {
         inner.y = inner.y.saturating_add(strip.height);
         inner.height = inner.height.saturating_sub(strip.height);
     }
-    // Persistent manual arrangement wins; otherwise recompute automatically.
-    let tree = match &view.custom_tree {
+    (view_tree(view), inner)
+}
+
+/// The persistent manual arrangement if there is one, else the automatic tree.
+fn view_tree(view: &ClientView) -> std::borrow::Cow<'_, LayoutNode> {
+    match &view.custom_tree {
         Some(t) => std::borrow::Cow::Borrowed(t),
         None => std::borrow::Cow::Owned(view.auto_tree()),
+    }
+}
+
+/// Every split a border drag can move: none under a zoom, in an automatic
+/// Monocle, or with fewer than two cells.
+fn view_splits(view: &ClientView, area: Rect) -> Vec<SplitGeom> {
+    let monocle = view.custom_tree.is_none() && matches!(view.layout, LayoutMode::Monocle(_));
+    if view.zoom.is_some() || monocle || view.cells.len() < 2 {
+        return Vec::new();
+    }
+    let (tree, inner) = layout_frame(view, area);
+    layout::compute_splits(&tree, inner, VIEW_GAP)
+}
+
+/// The split whose divider band holds `(x, y)`, by the band a tab's divider
+/// uses ([`crate::server::compositor::divider_at`]).
+pub fn view_split_at(
+    view: &ClientView,
+    area: Rect,
+    style: &BorderStyle,
+    x: u16,
+    y: u16,
+) -> Option<SplitGeom> {
+    let splits = view_splits(view, area);
+    if splits.is_empty() {
+        return None;
+    }
+    let content: Vec<(PaneId, Rect)> = layout_rects(view, area)
+        .into_iter()
+        .zip(&view.cells)
+        .filter_map(|(rect, cell)| {
+            let r = rect?;
+            let (ix, iy, iw, ih) = cell_interior(
+                r.x as usize,
+                r.y as usize,
+                r.width as usize,
+                r.height as usize,
+                style,
+            );
+            Some((
+                cell.id,
+                Rect {
+                    x: ix as u16,
+                    y: iy as u16,
+                    width: iw as u16,
+                    height: ih as u16,
+                },
+            ))
+        })
+        .collect();
+    crate::server::compositor::divider_at(&splits, style, &content, x, y).cloned()
+}
+
+/// The split at `path`, if the view on screen still has one of `direction`
+/// there. A drag re-reads it on every motion, because a `ViewList` may have
+/// re-laid the view since the press.
+pub fn view_split_by_path(
+    view: &ClientView,
+    area: Rect,
+    path: &[bool],
+    direction: &Direction,
+) -> Option<SplitGeom> {
+    view_splits(view, area)
+        .into_iter()
+        .find(|s| s.path == path && s.direction == *direction)
+}
+
+/// The cells on each side of the split at `path`. A drag keeps them from its
+/// press: a tree re-laid by another terminal can put a different split at the
+/// same path with the same direction, and only its cells tell the two apart.
+pub fn view_split_sides(view: &ClientView, path: &[bool]) -> Option<(Vec<u64>, Vec<u64>)> {
+    let side = |node: &LayoutNode| {
+        let mut ids = layout::all_pane_ids(node);
+        ids.sort_unstable();
+        ids
     };
-    let placed = compute_layout(&tree, inner, 0);
+    match layout::node_at(&view_tree(view), path)? {
+        LayoutNode::Split { first, second, .. } => Some((side(first), side(second))),
+        LayoutNode::Stack { .. } => None,
+    }
+}
+
+/// The ratio a border drag at `(x, y)` asks for, `grab` cells off the boundary
+/// as it was pressed.
+pub fn view_split_ratio(split: &SplitGeom, grab: i32, x: u16, y: u16) -> f32 {
+    layout::ratio_for(split, VIEW_GAP, grab, x, y)
+}
+
+/// Where the layout puts each cell, ignoring any zoom. See [`cell_rects`].
+fn layout_rects(view: &ClientView, area: Rect) -> Vec<Option<Rect>> {
+    let n = view.cells.len();
+    let (tree, inner) = layout_frame(view, area);
+    let placed = compute_layout(&tree, inner, VIEW_GAP);
     let mut out = vec![None; n];
     for (id, rect) in placed {
         if let Some(idx) = view.index_of_id(id) {
@@ -3949,5 +4050,182 @@ mod tests {
         assert_eq!(tsegs[0].start, 0, "tmux tab bar starts flush left");
         // A click on the first tab still resolves to cell 0 in tmux style.
         assert_eq!(cell_at(&view, a, strip.x, strip.y, &tmx(), &tt()), Some(0));
+    }
+
+    // -- Border drag ----------------------------------------------------------
+
+    fn columnsv() -> LayoutMode {
+        LayoutMode::Columns(crate::server::layout::ColumnsLayout)
+    }
+
+    fn with_snapshots(mut v: ClientView, a: Rect, style: &BorderStyle) -> ClientView {
+        let rects = cell_rects(&v, a);
+        for (cell, rect) in v.cells.iter_mut().zip(rects) {
+            let (w, h) = cell_content_size(rect.unwrap(), style);
+            cell.snapshot = Some(snap_filled(w, h, 'x'));
+        }
+        v
+    }
+
+    #[test]
+    fn a_border_press_hits_the_band_and_misses_either_side() {
+        let a = area(100, 31);
+        let v = view_n(2, columnsv(), 0);
+        for (style, hits, misses) in [
+            (tmx(), vec![49], vec![48, 50]),
+            (zj(), vec![49, 50], vec![48, 51]),
+        ] {
+            for x in hits {
+                let s =
+                    view_split_at(&v, a, &style, x, 10).unwrap_or_else(|| panic!("{style:?} {x}"));
+                assert_eq!(
+                    (s.path.as_slice(), &s.direction),
+                    (&[][..], &Direction::Vertical)
+                );
+            }
+            for x in misses {
+                assert!(
+                    view_split_at(&v, a, &style, x, 10).is_none(),
+                    "{style:?} {x}"
+                );
+            }
+        }
+        let v = view_n(2, LayoutMode::Rows(RowsLayout), 0);
+        for (style, hits, misses) in [
+            (tmx(), vec![14], vec![13, 15]),
+            (zj(), vec![14, 15], vec![13, 16]),
+        ] {
+            for y in hits {
+                let s =
+                    view_split_at(&v, a, &style, 40, y).unwrap_or_else(|| panic!("{style:?} {y}"));
+                assert_eq!(s.direction, Direction::Horizontal);
+            }
+            for y in misses {
+                assert!(
+                    view_split_at(&v, a, &style, 40, y).is_none(),
+                    "{style:?} {y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_border_drag_under_a_zoom_in_monocle_or_with_one_cell() {
+        let a = area(100, 31);
+        let mut full = view_n(2, columnsv(), 0);
+        full.zoom = Some(ZoomMode::Fullscreen);
+        let float = floated(2, columnsv(), 0);
+        let mono = view_n(2, monoclev(), 0);
+        let one = view_n(1, columnsv(), 0);
+        for v in [&full, &float, &mono, &one] {
+            assert!(view_splits(v, a).is_empty(), "{:?} {:?}", v.layout, v.zoom);
+            for x in 0..a.width {
+                for y in 0..a.height {
+                    assert!(view_split_at(v, a, &zj(), x, y).is_none());
+                    assert!(view_split_at(v, a, &tmx(), x, y).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_zellij_band_never_takes_a_content_cell() {
+        let a = area(90, 31);
+        let style = zj();
+        for layout in [gridv(), columnsv(), LayoutMode::Rows(RowsLayout)] {
+            let v = with_snapshots(view_n(5, layout, 0), a, &style);
+            let mut band = 0;
+            for x in 0..a.width {
+                for y in 0..a.height {
+                    if view_split_at(&v, a, &style, x, y).is_some() {
+                        band += 1;
+                        assert!(cell_content_at(&v, a, x, y, &style).is_none(), "({x}, {y})");
+                        assert!(cell_at(&v, a, x, y, &style, &tt()).is_some(), "({x}, {y})");
+                    }
+                }
+            }
+            assert!(band > 0);
+        }
+    }
+
+    /// A tmux divider is drawn over the content's last column or row, as in a
+    /// tab, so there the band is exactly the cells the divider is drawn on.
+    #[test]
+    fn a_tmux_band_is_exactly_the_drawn_divider() {
+        let a = area(90, 31);
+        for layout in [gridv(), columnsv(), LayoutMode::Rows(RowsLayout)] {
+            let v = view_n(5, layout, 0);
+            let rects: Vec<(PaneId, Rect)> = cell_rects(&v, a)
+                .into_iter()
+                .zip(&v.cells)
+                .map(|(r, c)| (c.id, r.unwrap()))
+                .collect();
+            let blank = vec![vec![RenderCell::default(); a.width as usize]; a.height as usize];
+            let mut drawn = blank.clone();
+            draw_tmux_dividers(&mut drawn, &rects, &tt());
+            for x in 0..a.width {
+                for y in 0..a.height {
+                    let divider = drawn[y as usize][x as usize] != blank[y as usize][x as usize];
+                    let band = view_split_at(&v, a, &tmx(), x, y).is_some();
+                    assert_eq!(band, divider, "({x}, {y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_splits_children_are_the_cells_rects() {
+        let a = area(90, 31);
+        for layout in [gridv(), columnsv(), LayoutMode::Rows(RowsLayout)] {
+            let v = view_n(5, layout, 2);
+            let splits = view_splits(&v, a);
+            let rects: Vec<Rect> = cell_rects(&v, a).into_iter().flatten().collect();
+            let areas: Vec<Rect> = splits.iter().map(|s| s.area).collect();
+            let mut children = Vec::new();
+            for s in &splits {
+                for child in [s.first, s.second] {
+                    assert!(
+                        rects.contains(&child) || areas.contains(&child),
+                        "{child:?} is neither a cell nor a split"
+                    );
+                    children.push(child);
+                }
+            }
+            for r in &rects {
+                assert!(children.contains(r), "{r:?} is no split's child");
+            }
+        }
+    }
+
+    #[test]
+    fn a_split_is_found_again_by_path_only_with_its_direction() {
+        let a = area(90, 31);
+        let v = view_n(3, columnsv(), 0);
+        let s = view_split_at(&v, a, &tmx(), 29, 5).unwrap();
+        assert_eq!(
+            view_split_by_path(&v, a, &s.path, &s.direction),
+            Some(s.clone())
+        );
+        assert_eq!(
+            view_split_by_path(&v, a, &s.path, &Direction::Horizontal),
+            None
+        );
+        assert_eq!(
+            view_split_by_path(&v, a, &[true, true, true], &s.direction),
+            None
+        );
+        let grab = layout::grab_offset(&s, 29, 5);
+        let r = view_split_ratio(&s, grab, 36, 5);
+        assert!((r * f32::from(s.area.width) - f32::from(s.first.width + 7)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_splits_sides_name_the_cells_under_it() {
+        let mut v = view_n(3, columnsv(), 0);
+        assert_eq!(view_split_sides(&v, &[]), Some((vec![1], vec![2, 3])));
+        assert_eq!(view_split_sides(&v, &[true]), Some((vec![2], vec![3])));
+        assert_eq!(view_split_sides(&v, &[false]), None);
+        v.cells.remove(0);
+        assert_eq!(view_split_sides(&v, &[]), Some((vec![2], vec![3])));
     }
 }

@@ -267,7 +267,13 @@ pub enum ConnDescriptor {
 /// with no bump: an older server sends none and the client offers "Break into
 /// new tab" for a lone pane, which the server refuses when it is the session's
 /// only pane and otherwise only renumbers the tabs. Nothing is misdirected.
-pub const PROTOCOL_VERSION: u32 = 30;
+///
+/// 30 -> 31: dragging the border between two View cells. Adds
+/// [`ClientMessage::ViewSetSplitRatio`], which sets one split of a View's tree
+/// by path: the relative `ViewResizeCell` cannot address a split that is no
+/// cell's nearest ancestor, and its whole-percent steps cannot follow the
+/// pointer. An older server cannot decode it and drops the connection.
+pub const PROTOCOL_VERSION: u32 = 31;
 
 /// `text` as a paste to a pane whose bracketed-paste (2004) flag is `wrap`.
 ///
@@ -911,6 +917,18 @@ pub enum ClientMessage {
         cell_id: CellId,
         dir: FocusDirection,
         amount: u16,
+    },
+    /// Set the ratio of the split at `path` in view `id`'s tree, ejecting an
+    /// automatic layout to a custom one. `direction` must be the split's, and
+    /// `first_cells` / `second_cells` the cells under its two children in any
+    /// order, so a path read off a tree that has since changed is refused.
+    ViewSetSplitRatio {
+        id: ViewId,
+        path: Vec<bool>,
+        direction: crate::server::layout::Direction,
+        first_cells: Vec<CellId>,
+        second_cells: Vec<CellId>,
+        ratio: f32,
     },
     /// Move the cell `cell_id` in view `id` toward `dir` (swap with the spatial
     /// neighbor, else relocate to that edge).
@@ -4812,6 +4830,14 @@ mod tests {
                 dir: FocusDirection::Right,
                 amount: 5,
             },
+            ClientMessage::ViewSetSplitRatio {
+                id: 7,
+                path: vec![true, false],
+                direction: crate::server::layout::Direction::Horizontal,
+                first_cells: vec![3],
+                second_cells: vec![1, 2],
+                ratio: 0.25,
+            },
             ClientMessage::ViewMoveCell {
                 id: 7,
                 cell_id: 2,
@@ -5022,17 +5048,41 @@ mod tests {
         serde_json::from_slice(&encoded[4..4 + len]).unwrap()
     }
 
+    /// A split ratio is checked against the cells on each side of the split,
+    /// so a message without them is not a request the server can verify.
+    #[test]
+    fn a_split_ratio_without_its_cells_does_not_decode() {
+        let bare = r#"{"ViewSetSplitRatio":{"id":1,"path":[],"direction":"Vertical","ratio":0.5}}"#;
+        assert!(serde_json::from_str::<ClientMessage>(bare).is_err());
+        let full = r#"{"ViewSetSplitRatio":{"id":1,"path":[true],"direction":"Vertical",
+            "first_cells":[2],"second_cells":[3,4],"ratio":0.5}}"#;
+        let Ok(ClientMessage::ViewSetSplitRatio {
+            path,
+            first_cells,
+            second_cells,
+            ..
+        }) = serde_json::from_str::<ClientMessage>(full)
+        else {
+            panic!("a full split ratio decodes");
+        };
+        assert_eq!(
+            (path, first_cells, second_cells),
+            (vec![true], vec![2], vec![3, 4])
+        );
+    }
+
     /// A peer on 23 drops the `mode` of a `ViewToggleZoom` without an error,
     /// a peer on 24 cannot decode `TabMoveToSession`, a peer on 25 cannot
     /// decode the pane clears, a peer on 26 cannot decode
     /// `ViewCellsVerified`, and a peer on 27 has no mirror pin, so it would
     /// deliver mirrored `Input` to one pane, and a peer on 28 drops a
     /// `SessionSwitchPane`'s `hide_popup`, and a peer on 29 cannot decode
-    /// `PaneMenu` and drops a `RightClick`'s `force_menu`. The handshake has to
-    /// refuse each pairing.
+    /// `PaneMenu` and drops a `RightClick`'s `force_menu`, and a peer on 30 or
+    /// below cannot decode `ViewSetSplitRatio`. The handshake has to refuse
+    /// each pairing.
     #[test]
-    fn protocol_version_is_30_for_the_menu_triggers() {
-        assert_eq!(PROTOCOL_VERSION, 30);
+    fn protocol_version_is_31_for_view_split_ratios() {
+        assert_eq!(PROTOCOL_VERSION, 31);
     }
 
     #[test]

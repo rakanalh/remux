@@ -8275,6 +8275,34 @@ entries={} error={:?} truncated={}",
             }
             Ok(())
         }
+        ClientMessage::ViewSetSplitRatio {
+            id,
+            path,
+            direction,
+            first_cells,
+            second_cells,
+            ratio,
+        } => {
+            let changed = {
+                let mut st = state.lock().await;
+                st.view_set_split_ratio(
+                    id,
+                    &path,
+                    direction.clone(),
+                    (&first_cells, &second_cells),
+                    ratio,
+                )
+            };
+            if changed {
+                view_registry_changed_soon(state, panes, clients, config, dormant).await;
+            } else {
+                log::debug!(
+                    "view {id}: split ratio {ratio} at {path:?} ({direction:?}) not applied: \
+                     refused or unchanged"
+                );
+            }
+            Ok(())
+        }
         ClientMessage::ViewMoveCell { id, cell_id, dir } => {
             let area = view_reference_area(clients).await;
             let changed = {

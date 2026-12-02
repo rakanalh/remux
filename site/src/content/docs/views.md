@@ -43,6 +43,7 @@ A view takes over the keyboard while it's on screen. The familiar pane keys act 
 | Zoom the focused cell | `Alt-z`, `Ctrl-a z` or `Ctrl-a p z` |
 | Move the focused cell | `Alt-H` / `Alt-J` / `Alt-K` / `Alt-L` |
 | Resize the focused cell | `Ctrl-a p R` then `h` / `j` / `k` / `l` |
+| Resize two cells with the mouse | drag the border between them |
 | Make the focused cell the master | `Alt-m` or `Ctrl-a p m` |
 | Remove the focused cell from the view | `Ctrl-a w x` or `Ctrl-a p x` |
 
@@ -55,6 +56,8 @@ Removing a cell never closes the pane. `Ctrl-a p x`, which closes a pane in a no
 ## Layouts in a view
 
 A view uses the same layout engine as a tab (see [Layouts](/remux/layouts/)). It starts in **Grid**, or in the first enabled layout if `[layouts]` turns Grid off, and cycles through whichever automatic layouts are enabled. The layout switcher (`Alt-g`) lists the same layouts, with the current one marked, and applies the one you pick. Moving or resizing a cell switches the view to `custom` until you next cycle or pick a layout; `custom` is never offered in the list, because the view does not remember the arrangement once it leaves it.
+
+You can also drag the border between two cells with the left mouse button, as in a tab: the border is the same divider line (tmux style) or the two facing frame lines (zellij style), and it can reach every border, including one between two groups of cells that the keyboard resize cannot. The border moves when your local server has applied the change, so every terminal showing the view follows. A click on a border does nothing. Like a keyboard resize, a drag switches the view to `custom`, and it stays `custom` even if you drag the border back to where it began. No drag starts while a cell is zoomed or in Monocle; with a float zoom up, the first press outside the box only ends the float, and the next one can drag.
 
 In Monocle, a title strip along the top names every cell:
 

@@ -2048,7 +2048,7 @@ async fn apply_sidebar_intent(ctx: SidebarApply<'_>, intent: SidebarIntent) -> R
 }
 
 /// What a resize drag is moving.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ResizeTarget {
     SidebarEdge {
         sidebar: usize,
@@ -2057,6 +2057,15 @@ enum ResizeTarget {
         sidebar: usize,
         before: usize,
         after: usize,
+    },
+    /// A split of a View's tree, which lives on the local server.
+    ViewSplit {
+        view: ViewId,
+        path: Vec<bool>,
+        direction: crate::server::layout::Direction,
+        /// How far the press was past the split's boundary, kept so the
+        /// boundary does not jump to the pointer.
+        grab: i32,
     },
 }
 
@@ -2082,6 +2091,7 @@ impl ResizeTarget {
             ResizeTarget::SidebarEdge { sidebar } | ResizeTarget::PanelRule { sidebar, .. } => {
                 Some(sidebar)
             }
+            ResizeTarget::ViewSplit { .. } => None,
         }
     }
 }
@@ -2100,6 +2110,12 @@ struct SidebarPress {
 /// What a resize gesture remembers from its press, by kind of target.
 enum PressState {
     Sidebar(SidebarPress),
+    /// The ratio the pointer last asked for. The View is not laid out from it:
+    /// the divider moves when the local server's `ViewList` comes back.
+    View {
+        ratio: Option<f32>,
+        sides: (Vec<u64>, Vec<u64>),
+    },
 }
 
 /// A live resize drag, from press to release.
@@ -2136,7 +2152,7 @@ impl ResizeDrag {
                 };
                 Some(old)
             }
-            ResizeTarget::SidebarEdge { .. } => None,
+            ResizeTarget::SidebarEdge { .. } | ResizeTarget::ViewSplit { .. } => None,
         };
         log::debug!("sidebar drag: start {target:?} at ({}, {})", at.0, at.1);
         Some(Self {
@@ -2150,6 +2166,171 @@ impl ResizeDrag {
             resizes_sent: 0,
         })
     }
+
+    /// A drag of the View split `split`, pressed at `at` (terminal
+    /// coordinates) and `grab` cells past its boundary. A View's layout is the
+    /// local server's whichever connection is in the foreground.
+    fn view_split(
+        view: ViewId,
+        split: crate::server::layout::SplitGeom,
+        sides: (Vec<u64>, Vec<u64>),
+        grab: i32,
+        at: (u16, u16),
+    ) -> Self {
+        let target = ResizeTarget::ViewSplit {
+            view,
+            path: split.path,
+            direction: split.direction,
+            grab,
+        };
+        log::debug!("view drag: start {target:?} at ({}, {})", at.0, at.1);
+        Self {
+            gesture: crate::client::drag::DragGesture::press(target, at),
+            press: PressState::View { ratio: None, sides },
+            conn: ConnId::Local,
+            resizes_sent: 0,
+        }
+    }
+
+    /// Whether this drag can no longer apply: a prompt, an overlay or a menu
+    /// owns the screen, or what it resizes is gone from it.
+    fn interrupted(&self, input: &InputHandler, foreground: &ConnId, view: Option<ViewId>) -> bool {
+        let screen_taken =
+            input.mode != Mode::Normal || input.has_overlay() || input.context_menu.is_some();
+        screen_taken
+            || match &self.gesture.target {
+                ResizeTarget::ViewSplit { view: id, .. } => view != Some(*id),
+                ResizeTarget::SidebarEdge { .. } | ResizeTarget::PanelRule { .. } => {
+                    foreground != &self.conn
+                }
+            }
+    }
+}
+
+/// The split a View drag holds, if the View on screen still has it at the
+/// same path, with the same direction and the same cells on each side as at
+/// the press. `content` is the rect the View is drawn in.
+fn view_drag_split(
+    content: crate::server::layout::Rect,
+    views: &[crate::client::view::ClientView],
+    active_view: Option<usize>,
+    drag: &ResizeDrag,
+) -> Option<crate::server::layout::SplitGeom> {
+    let (
+        ResizeTarget::ViewSplit {
+            view,
+            path,
+            direction,
+            ..
+        },
+        PressState::View { sides, .. },
+    ) = (&drag.gesture.target, &drag.press)
+    else {
+        return None;
+    };
+    let area = crate::server::layout::Rect {
+        x: 0,
+        y: 0,
+        width: content.width,
+        height: content.height,
+    };
+    active_view
+        .and_then(|av| views.get(av))
+        .filter(|v| v.id == *view)
+        .filter(|v| crate::client::view::view_split_sides(v, path).as_ref() == Some(sides))
+        .and_then(|v| crate::client::view::view_split_by_path(v, area, path, direction))
+}
+
+/// The message for the ratio a View drag still owes, if it owes one and the
+/// split is still the one it was asked for. A ratio for a split that has gone
+/// is dropped: the path may name another split by now.
+fn owed_view_ratio(
+    content: crate::server::layout::Rect,
+    views: &[crate::client::view::ClientView],
+    active_view: Option<usize>,
+    drag: &mut ResizeDrag,
+) -> Option<ClientMessage> {
+    let valid = view_drag_split(content, views, active_view, drag).is_some();
+    let (
+        ResizeTarget::ViewSplit {
+            view,
+            path,
+            direction,
+            ..
+        },
+        PressState::View { ratio, sides },
+    ) = (&drag.gesture.target, &mut drag.press)
+    else {
+        return None;
+    };
+    if !valid {
+        *ratio = None;
+    }
+    let ratio = (*ratio)?;
+    Some(ClientMessage::ViewSetSplitRatio {
+        id: *view,
+        path: path.clone(),
+        direction: direction.clone(),
+        first_cells: sides.0.clone(),
+        second_cells: sides.1.clone(),
+        ratio,
+    })
+}
+
+/// Send a View drag's owed ratio to the local server, whatever connection is
+/// in the foreground, because a View's layout is the local server's.
+async fn send_view_ratio(
+    mgr: &mut ConnectionManager,
+    content: crate::server::layout::Rect,
+    views: &[crate::client::view::ClientView],
+    active_view: Option<usize>,
+    drag: &mut ResizeDrag,
+) -> Result<()> {
+    if let Some(msg) = owed_view_ratio(content, views, active_view, drag) {
+        mgr.send(&ConnId::Local, msg).await?;
+        drag.resizes_sent += 1;
+    }
+    Ok(())
+}
+
+/// Apply the pointer at `at` to a View split drag. `false` when the View on
+/// screen no longer has the split: another View was entered, or a `ViewList`
+/// re-laid this one. A ratio still owed then is dropped.
+fn move_view_drag(
+    content: crate::server::layout::Rect,
+    views: &[crate::client::view::ClientView],
+    active_view: Option<usize>,
+    drag: &mut ResizeDrag,
+    at: (u16, u16),
+) -> bool {
+    let split = view_drag_split(content, views, active_view, drag);
+    let (ResizeTarget::ViewSplit { grab, .. }, PressState::View { ratio, .. }) =
+        (&drag.gesture.target, &mut drag.press)
+    else {
+        return true;
+    };
+    let Some(split) = split else {
+        *ratio = None;
+        return false;
+    };
+    let x =
+        at.0.saturating_sub(content.x)
+            .min(content.width.saturating_sub(1));
+    let y =
+        at.1.saturating_sub(content.y)
+            .min(content.height.saturating_sub(1));
+    // Until a ratio is asked for, a pointer that would leave the boundary
+    // where it is asks for nothing. `ratio_for` is in cells, not the stored
+    // ratio, so sending it would eject an automatic View with no cell moved.
+    if ratio.is_none() && crate::server::layout::grab_offset(&split, x, y) == *grab {
+        return true;
+    }
+    let wanted = crate::client::view::view_split_ratio(&split, *grab, x, y);
+    if *ratio != Some(wanted) {
+        *ratio = Some(wanted);
+        drag.gesture.mark_dirty();
+    }
+    true
 }
 
 /// Tell `conn` the content size, and re-demand a View's cells, which are
@@ -2180,14 +2361,15 @@ async fn send_drag_resize(
     Ok(())
 }
 
-/// Apply the pointer at `at` to a live drag: the layout follows at once, and
-/// the server hears of a content change at most once per
-/// [`crate::client::drag::RESIZE_INTERVAL`].
+/// Apply the pointer at `at` to a live drag: a sidebar's layout follows at
+/// once, and the server hears of a change at most once per
+/// [`crate::client::drag::RESIZE_INTERVAL`]. `false` when the drag can no
+/// longer apply and must end.
 async fn move_resize_drag(
     ctx: SidebarApply<'_>,
     drag: &mut ResizeDrag,
     at: (u16, u16),
-) -> Result<()> {
+) -> Result<bool> {
     let SidebarApply {
         renderer,
         chrome,
@@ -2205,7 +2387,7 @@ async fn move_resize_drag(
         ..
     } = ctx;
     if !drag.gesture.moved(at) {
-        return Ok(());
+        return Ok(true);
     }
     let (tc, tr) = renderer.size();
     let before = chrome.content_rect(tc, tr);
@@ -2217,9 +2399,19 @@ async fn move_resize_drag(
             before,
             after,
         } => chrome.drag_rule_to(sidebar, before, after, x, y, tc, tr),
+        ResizeTarget::ViewSplit { .. } => {
+            let content = chrome.content_rect(tc, tr);
+            if !move_view_drag(content, views, active_view, drag, at) {
+                return Ok(false);
+            }
+            if drag.gesture.send_due(Instant::now()) {
+                send_view_ratio(mgr, content, views, active_view, drag).await?;
+            }
+            return Ok(true);
+        }
     };
     if !changed {
-        return Ok(());
+        return Ok(true);
     }
     let content = chrome.content_rect(tc, tr);
     if content != before {
@@ -2258,12 +2450,19 @@ async fn move_resize_drag(
             renderer.flush()?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The trailing send of a drag whose pointer stopped inside an interval.
 async fn tick_resize_drag(ctx: SidebarApply<'_>, drag: &mut ResizeDrag) -> Result<()> {
-    if drag.gesture.send_due(Instant::now()) {
+    if !drag.gesture.send_due(Instant::now()) {
+        return Ok(());
+    }
+    if let ResizeTarget::ViewSplit { .. } = drag.gesture.target {
+        let (tc, tr) = ctx.renderer.size();
+        let content = ctx.chrome.content_rect(tc, tr);
+        send_view_ratio(ctx.mgr, content, ctx.views, ctx.active_view, drag).await?;
+    } else {
         send_drag_resize(
             &drag.conn,
             ctx.mgr,
@@ -2283,6 +2482,29 @@ async fn tick_resize_drag(ctx: SidebarApply<'_>, drag: &mut ResizeDrag) -> Resul
 /// motionless rule press's weights put back, and `sidebar.json` written if the
 /// state changed since the press.
 async fn finish_resize_drag(ctx: SidebarApply<'_>, drag: ResizeDrag, why: &str) -> Result<()> {
+    let ResizeDrag {
+        gesture,
+        press,
+        conn,
+        mut resizes_sent,
+    } = drag;
+    let SidebarPress {
+        persisted,
+        weights,
+        panels,
+    } = match press {
+        PressState::Sidebar(p) => p,
+        press @ PressState::View { .. } => {
+            let drag = ResizeDrag {
+                gesture,
+                press,
+                conn,
+                resizes_sent,
+            };
+            finish_view_drag(ctx, drag, why).await;
+            return Ok(());
+        }
+    };
     let SidebarApply {
         renderer,
         chrome,
@@ -2292,12 +2514,6 @@ async fn finish_resize_drag(ctx: SidebarApply<'_>, drag: ResizeDrag, why: &str) 
         view_border_style,
         ..
     } = ctx;
-    let ResizeDrag {
-        gesture,
-        press,
-        conn,
-        mut resizes_sent,
-    } = drag;
     let (tc, tr) = renderer.size();
     let (target, owed) = gesture.finish();
     if owed {
@@ -2318,39 +2534,50 @@ async fn finish_resize_drag(ctx: SidebarApply<'_>, drag: ResizeDrag, why: &str) 
             Err(e) => log::warn!("sidebar drag: the final Resize to {conn:?} failed: {e:#}"),
         }
     }
-    match press {
-        PressState::Sidebar(SidebarPress {
-            persisted,
-            weights,
-            panels,
-        }) => {
-            if let (ResizeTarget::PanelRule { sidebar, .. }, Some(weights)) = (target, weights) {
-                if chrome.panel_rects(tc, tr) == panels {
-                    chrome.restore_weights(sidebar, &weights);
-                }
-            }
-            let saved =
-                crate::client::sidebar_state::SidebarState::from_chrome(chrome) != persisted;
-            if saved {
-                crate::client::sidebar_state::save(chrome);
-            }
-            let (size, weights) = target
-                .sidebar()
-                .and_then(|i| chrome.sidebars.get(i))
-                .map(|s| {
-                    (
-                        s.size,
-                        s.panels.iter().map(|p| p.weight).collect::<Vec<_>>(),
-                    )
-                })
-                .unwrap_or_default();
-            log::debug!(
-                "sidebar drag: end ({why}) size={size} weights={weights:?} saved={saved} \
-                 resizes_sent={resizes_sent}"
-            );
+    if let (ResizeTarget::PanelRule { sidebar, .. }, Some(weights)) = (&target, weights) {
+        if chrome.panel_rects(tc, tr) == panels {
+            chrome.restore_weights(*sidebar, &weights);
         }
     }
+    let saved = crate::client::sidebar_state::SidebarState::from_chrome(chrome) != persisted;
+    if saved {
+        crate::client::sidebar_state::save(chrome);
+    }
+    let (size, weights) = target
+        .sidebar()
+        .and_then(|i| chrome.sidebars.get(i))
+        .map(|s| {
+            (
+                s.size,
+                s.panels.iter().map(|p| p.weight).collect::<Vec<_>>(),
+            )
+        })
+        .unwrap_or_default();
+    log::debug!(
+        "sidebar drag: end ({why}) size={size} weights={weights:?} saved={saved} \
+         resizes_sent={resizes_sent}"
+    );
     Ok(())
+}
+
+/// End a View split drag: the owed ratio goes to the local server. A press
+/// released without motion owes nothing, so a click on a border changes
+/// nothing.
+async fn finish_view_drag(ctx: SidebarApply<'_>, mut drag: ResizeDrag, why: &str) {
+    if drag.gesture.deadline().is_some() {
+        let (tc, tr) = ctx.renderer.size();
+        let content = ctx.chrome.content_rect(tc, tr);
+        if let Err(e) =
+            send_view_ratio(ctx.mgr, content, ctx.views, ctx.active_view, &mut drag).await
+        {
+            log::warn!("view drag: the final ratio failed: {e:#}");
+        }
+    }
+    log::debug!(
+        "view drag: end ({why}) {:?} sent={}",
+        drag.gesture.target,
+        drag.resizes_sent
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6297,12 +6524,9 @@ async fn run_client_loop(
         // A prompt, an overlay or a menu now owns the screen, or the content
         // beside the sidebar now belongs to another server than the one the
         // drag has been resizing.
-        if let Some(drag) = resize_drag.take_if(|d| {
-            input.mode != Mode::Normal
-                || input.has_overlay()
-                || input.context_menu.is_some()
-                || mgr.foreground() != &d.conn
-        }) {
+        if let Some(drag) =
+            resize_drag.take_if(|d| d.interrupted(&input, mgr.foreground(), active_view_id))
+        {
             mouse_grab = None;
             finish_resize_drag(sidebar_apply!(), drag, "interrupted").await?;
         }
@@ -8858,14 +9082,25 @@ async fn run_client_loop(
                             let at = (mouse.column, mouse.row);
                             match mouse.kind {
                                 MouseEventKind::Drag(_) => {
-                                    move_resize_drag(sidebar_apply!(), &mut drag, at).await?;
-                                    resize_drag = Some(drag);
+                                    if move_resize_drag(sidebar_apply!(), &mut drag, at).await? {
+                                        resize_drag = Some(drag);
+                                    } else {
+                                        mouse_grab = None;
+                                        finish_resize_drag(sidebar_apply!(), drag, "target gone")
+                                            .await?;
+                                    }
                                     continue;
                                 }
                                 MouseEventKind::Up(_) => {
-                                    move_resize_drag(sidebar_apply!(), &mut drag, at).await?;
+                                    let why = if move_resize_drag(sidebar_apply!(), &mut drag, at)
+                                        .await?
+                                    {
+                                        "release"
+                                    } else {
+                                        "target gone"
+                                    };
                                     mouse_grab = None;
-                                    finish_resize_drag(sidebar_apply!(), drag, "release").await?;
+                                    finish_resize_drag(sidebar_apply!(), drag, why).await?;
                                     continue;
                                 }
                                 MouseEventKind::Down(_) => {
@@ -9125,13 +9360,15 @@ async fn run_client_loop(
                             // is cleared here too, so that the hit tests below
                             // see the tiles and not the box. The `ViewList`
                             // answering the release says the same.
-                            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-                                && crate::client::view::press_ends_float(
-                                    &views[av],
-                                    area,
-                                    inside.then_some((mx, my)),
-                                )
-                            {
+                            let ended_float = matches!(
+                                mouse.kind,
+                                MouseEventKind::Down(MouseButton::Left)
+                            ) && crate::client::view::press_ends_float(
+                                &views[av],
+                                area,
+                                inside.then_some((mx, my)),
+                            );
+                            if ended_float {
                                 let id = views[av].id;
                                 mgr.send(&ConnId::Local, ClientMessage::ViewReleaseFloat { id })
                                     .await?;
@@ -9174,6 +9411,37 @@ async fn run_client_loop(
                                         focused_pane_rect.as_ref(),
                                     )?;
                                     renderer.flush()?;
+                                }
+                                // The zoom this press ended is already cleared,
+                                // so without `ended_float` the press would find
+                                // a divider under the float it just ended.
+                                let border = (!ended_float
+                                    && input.mode == Mode::Normal
+                                    && !input.has_overlay()
+                                    && !menu_was_open)
+                                    .then(|| {
+                                        crate::client::view::view_split_at(
+                                            &views[av],
+                                            area,
+                                            &view_border_style,
+                                            mx,
+                                            my,
+                                        )
+                                    })
+                                    .flatten();
+                                let sides = border.as_ref().and_then(|split| {
+                                    crate::client::view::view_split_sides(&views[av], &split.path)
+                                });
+                                if let (Some(split), Some(sides)) = (border, sides) {
+                                    let grab = crate::server::layout::grab_offset(&split, mx, my);
+                                    resize_drag = Some(ResizeDrag::view_split(
+                                        views[av].id,
+                                        split,
+                                        sides,
+                                        grab,
+                                        (mouse.column, mouse.row),
+                                    ));
+                                    continue;
                                 }
                                 if let Some(idx) = crate::client::view::cell_at(
                                     &views[av],
@@ -13893,6 +14161,204 @@ mod tests {
                 &attached
             ));
             assert_eq!(popup_box_now(&popup, &chrome, &renderer, &attached), before);
+        }
+    }
+
+    mod view_drag {
+        use super::super::*;
+        use crate::client::view::{view_split_at, view_split_sides, ClientView, ViewCell};
+        use crate::server::layout::{grab_offset, ColumnsLayout, LayoutMode, Rect};
+
+        const CONTENT: Rect = Rect {
+            x: 20,
+            y: 0,
+            width: 107,
+            height: 30,
+        };
+
+        fn columns(n: u64) -> ClientView {
+            let mut v = ClientView::new("v".into());
+            v.layout = LayoutMode::Columns(ColumnsLayout);
+            v.cells = (1..=n)
+                .map(|id| ViewCell {
+                    id,
+                    conn: ConnId::Local,
+                    pane_id: id,
+                    snapshot: None,
+                    exited: false,
+                    disconnected: false,
+                    unavailable: None,
+                    pending: None,
+                    title: None,
+                })
+                .collect();
+            v
+        }
+
+        /// A press on the first band of `v`, in content-local `(x, y)`.
+        fn press(v: &ClientView, x: u16, y: u16) -> ResizeDrag {
+            let area = Rect {
+                x: 0,
+                y: 0,
+                ..CONTENT
+            };
+            let split = view_split_at(v, area, &crate::config::BorderStyle::TmuxStyle, x, y)
+                .expect("a band at the press");
+            let sides = view_split_sides(v, &split.path).expect("sides");
+            let grab = grab_offset(&split, x, y);
+            ResizeDrag::view_split(v.id, split, sides, grab, (CONTENT.x + x, y))
+        }
+
+        fn asked(drag: &ResizeDrag) -> Option<f32> {
+            match drag.press {
+                PressState::View { ratio, .. } => ratio,
+                PressState::Sidebar(_) => None,
+            }
+        }
+
+        #[test]
+        fn a_motion_along_the_divider_asks_for_nothing() {
+            let views = [columns(2)];
+            let mut drag = press(&views[0], 53, 5);
+            for y in [6, 9, 2] {
+                assert!(move_view_drag(
+                    CONTENT,
+                    &views,
+                    Some(0),
+                    &mut drag,
+                    (CONTENT.x + 53, y)
+                ));
+            }
+            assert_eq!(asked(&drag), None);
+            assert_eq!(drag.gesture.deadline(), None);
+            assert!(move_view_drag(
+                CONTENT,
+                &views,
+                Some(0),
+                &mut drag,
+                (CONTENT.x + 56, 5)
+            ));
+            assert!(asked(&drag).is_some());
+            assert!(drag.gesture.deadline().is_some());
+        }
+
+        #[test]
+        fn a_motion_back_to_the_press_after_a_send_still_asks() {
+            let views = [columns(2)];
+            let mut drag = press(&views[0], 53, 5);
+            assert!(move_view_drag(
+                CONTENT,
+                &views,
+                Some(0),
+                &mut drag,
+                (CONTENT.x + 58, 5)
+            ));
+            let away = asked(&drag);
+            assert!(move_view_drag(
+                CONTENT,
+                &views,
+                Some(0),
+                &mut drag,
+                (CONTENT.x + 53, 5)
+            ));
+            assert!(asked(&drag).is_some() && asked(&drag) != away);
+        }
+
+        #[test]
+        fn an_owed_ratio_is_dropped_when_the_split_holds_other_cells() {
+            let mut views = [columns(3)];
+            let mut drag = press(&views[0], 35, 5);
+            assert!(move_view_drag(
+                CONTENT,
+                &views,
+                Some(0),
+                &mut drag,
+                (CONTENT.x + 40, 5)
+            ));
+            assert!(drag.gesture.deadline().is_some(), "a ratio is owed");
+            views[0].cells.remove(0);
+            assert!(!move_view_drag(
+                CONTENT,
+                &views,
+                Some(0),
+                &mut drag,
+                (CONTENT.x + 41, 5)
+            ));
+            assert_eq!(
+                asked(&drag),
+                None,
+                "the owed ratio must not reach another split"
+            );
+        }
+
+        /// The tick and the release send through `owed_view_ratio`, with no
+        /// motion of their own, so a cell removed inside the interval reaches
+        /// them first.
+        #[test]
+        fn the_owed_send_rechecks_the_split() {
+            let mut views = [columns(3)];
+            let mut drag = press(&views[0], 35, 5);
+            assert!(move_view_drag(
+                CONTENT,
+                &views,
+                Some(0),
+                &mut drag,
+                (CONTENT.x + 40, 5)
+            ));
+            let msg = owed_view_ratio(CONTENT, &views, Some(0), &mut drag);
+            let Some(ClientMessage::ViewSetSplitRatio {
+                first_cells,
+                second_cells,
+                ..
+            }) = msg
+            else {
+                panic!("a ratio is owed: {msg:?}");
+            };
+            assert_eq!((first_cells, second_cells), (vec![1], vec![2, 3]));
+            views[0].cells.remove(0);
+            assert!(owed_view_ratio(CONTENT, &views, Some(0), &mut drag).is_none());
+            assert_eq!(asked(&drag), None);
+            views[0] = columns(3);
+            assert!(
+                owed_view_ratio(CONTENT, &views, Some(0), &mut drag).is_none(),
+                "a dropped ratio stays dropped"
+            );
+        }
+
+        #[test]
+        fn the_owed_send_is_dropped_on_another_view() {
+            let views = [columns(3)];
+            let mut drag = press(&views[0], 35, 5);
+            assert!(move_view_drag(
+                CONTENT,
+                &views,
+                Some(0),
+                &mut drag,
+                (CONTENT.x + 40, 5)
+            ));
+            assert!(owed_view_ratio(CONTENT, &views, None, &mut drag).is_none());
+        }
+
+        #[test]
+        fn a_drag_ends_when_another_view_is_on_screen() {
+            let mut other = columns(2);
+            other.id = 9;
+            let views = [columns(2), other];
+            let mut drag = press(&views[0], 53, 5);
+            assert!(!move_view_drag(
+                CONTENT,
+                &views,
+                Some(1),
+                &mut drag,
+                (CONTENT.x + 58, 5)
+            ));
+            assert!(!move_view_drag(
+                CONTENT,
+                &views,
+                None,
+                &mut drag,
+                (CONTENT.x + 58, 5)
+            ));
         }
     }
 }
