@@ -420,6 +420,25 @@ def case_app_priority(r):
     check(len(PRESS1.findall(got)) == 1, f"{r.style}: a press one column inside reached the app ({got!r})")
 
 
+def case_release_back(r):
+    """The client ends a drag with `MouseClick { release }` when the pointer
+    is released on the cell it was pressed on, motion or not: the border must
+    go back there, whatever the last motion or a pending one said."""
+    left, right = side_by_side(r)
+    lc0 = r.size(left)[1]
+    x = band(r, lc0)[0]
+    r.press(x, 10)
+    r.drag((x, 10), (x + 10, 10))
+    time.sleep(0.1)
+    r.drag((x, 10), (x + 5, 10))
+    check(wait_for(lambda: r.size(left)[1] == lc0 + 5), f"release_back: the drag moved the border ({lc0}->{r.size(left)[1]})")
+    r.drag((x, 10), (x + 8, 10))
+    r.release(x, 10)
+    ok = wait_for(lambda: r.size(left)[1] == lc0)
+    time.sleep(0.3)
+    check(ok and r.size(left)[1] == lc0, f"release_back: released on the press cell, the border is back ({r.size(left)[1]}, wanted {lc0})")
+
+
 def case_coalesce(r):
     left, right = side_by_side(r)
     lc0 = r.size(left)[1]
@@ -454,14 +473,19 @@ def case_trailing(r):
 
 
 def case_bystander(r):
+    """B is SMALLER than A, so the session renders at B's size and A's press
+    is mapped in that smaller frame, as every hit test is."""
     left, right = side_by_side(r)
     b = r.client()
     bg = Grid()
     b.send({"Attach": {"session_name": "main"}})
-    b.send({"Resize": {"cols": COLS, "rows": ROWS}})
+    b.send({"Resize": {"cols": 80, "rows": 24}})
     for m in b.drain(0.8):
         bg.apply(m)
+    r.settle([left, right])
     lc0 = r.size(left)[1]
+    check(lc0 + r.size(right)[1] + 2 * r.frame == 80 and r.size(left)[0] == 23 - r.frame,
+          f"bystander: the panes run at B's size ({r.size(left)}, {r.size(right)})")
     col = band(r, lc0)[0]
     r.gesture((col, 10), (col + 12, 10))
     wait_for(lambda: r.size(left)[1] == lc0 + 12)
@@ -469,6 +493,7 @@ def case_bystander(r):
         bg.apply(m)
     vline = "│"
     new_col = band(r, lc0 + 12)[0]
+    check(r.size(left)[1] == lc0 + 12, f"bystander: the border moved 12 ({lc0}->{r.size(left)[1]})")
     check(bg.col(new_col)[3:20].count(vline) == 17 and bg.col(col)[3:20].count(vline) < 17,
           f"bystander: B's pushed frames show the border at {new_col}, not {col}")
     b.close()
@@ -524,12 +549,9 @@ def case_box(r, box):
     r.gesture((x, 0), (x + 10, 0))
     time.sleep(0.6)
     r.settle([left, right])
-    st = r.tab()
     check((r.size(left), r.size(right)) == before, f"{box}: both sides kept their size ({r.size(left)}, {r.size(right)})")
     check(" bsp " in r.status(), f"{box}: still bsp")
     check(r.srv.log().count("pane drag start") == starts, f"{box}: no gesture started")
-    r.pump(0.2)
-    check(st is not None, f"{box}: server answers")
 
 
 def case_popup(r):
@@ -666,7 +688,9 @@ STYLED = {
     "click_only": case_click_only,
     "app_priority": case_app_priority,
 }
-GUARDS = {
+TWO_RIGS = {
+    "release_back": case_release_back,
+    "stack_label": case_stack_label,
     "zoomed": case_zoomed,
     "monocle": case_monocle,
     "popup": case_popup,
@@ -678,7 +702,6 @@ PLAIN = {
     "coalesce": case_coalesce,
     "trailing": case_trailing,
     "bystander": case_bystander,
-    "stack_label": case_stack_label,
     "persist": case_persist,
     "layout_changed": case_layout_changed,
 }
@@ -700,8 +723,8 @@ def main():
     """`--rig=zellij_style`, `--rig=tmux_style-t` and so on narrow the rigs a
     styled case runs on; by default it runs on all four."""
     rigs = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--rig=")]
-    names = [a for a in sys.argv[1:] if not a.startswith("--")] or list(STYLED) + list(GUARDS) + list(PLAIN)
-    known = list(STYLED) + list(GUARDS) + list(PLAIN)
+    names = [a for a in sys.argv[1:] if not a.startswith("--")] or list(STYLED) + list(TWO_RIGS) + list(PLAIN)
+    known = list(STYLED) + list(TWO_RIGS) + list(PLAIN)
     for n in names:
         if n not in known:
             raise SystemExit(f"unknown case {n}; known: {', '.join(known)}")
@@ -713,7 +736,7 @@ def main():
             rig = f"{config_style}{'-t' if toggle else ''}"
             if rigs and rig not in rigs:
                 continue
-            run(f"{n}-{rig}", STYLED.get(n) or GUARDS[n], (config_style, toggle))
+            run(f"{n}-{rig}", STYLED.get(n) or TWO_RIGS[n], (config_style, toggle))
     print()
     if FAILS:
         print(f"FAILED {len(FAILS)}:")
