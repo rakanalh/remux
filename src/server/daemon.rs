@@ -7564,8 +7564,22 @@ async fn handle_client_message(
             x,
             y,
             release,
+            popup: _,
+            force_menu,
+            pane_id: Some(pane_id),
+        } => {
+            handle_pane_right_click(
+                client_id, pane_id, x, y, release, force_menu, panes, clients,
+            )
+            .await
+        }
+        ClientMessage::RightClick {
+            x,
+            y,
+            release,
             popup,
             force_menu,
+            pane_id: None,
         } => {
             handle_right_click(
                 client_id,
@@ -15346,6 +15360,82 @@ async fn handle_pane_mouse_click(
     Ok(())
 }
 
+/// A right-button press or release inside a View cell, in that pane's content
+/// coordinates.
+///
+/// A press goes to an application that tracks the mouse, unless `force_menu`;
+/// any other press is answered with [`ServerMessage::PaneRightUnclaimed`], so
+/// the client opens its own menu for the cell. A release reaches the pane only
+/// when this client's last press was forwarded to that pane. Nothing here moves
+/// a session's focus or renders: a View cell is an alias, and its session is
+/// not on this client's screen. Only a client subscribed to the pane may drive
+/// it, as in [`handle_pane_mouse_click`], whose lock order this keeps: each
+/// lock is taken and dropped on its own, never nested.
+#[allow(clippy::too_many_arguments)]
+async fn handle_pane_right_click(
+    client_id: u64,
+    pane_id: PaneId,
+    x: u16,
+    y: u16,
+    release: bool,
+    force_menu: bool,
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+) -> Result<()> {
+    let pressed = {
+        let mut cls = clients.lock().await;
+        match cls.get_mut(&client_id) {
+            Some(conn) if conn.subscribed_panes.contains_key(&pane_id) => conn.right_press.take(),
+            _ => return Ok(()),
+        }
+    };
+    let route = route_of_pane(panes, pane_id, MouseGesture::Button, false).await;
+    if release {
+        if let (Some(MouseRoute::App { sgr, motion }), Some(true)) =
+            (route, pressed.map(|p| p == pane_id))
+        {
+            forward_button_as(
+                panes,
+                pane_id,
+                Button::Right,
+                sgr,
+                motion,
+                ButtonPhase::Release,
+                x + 1,
+                y + 1,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+    match route {
+        None => Ok(()),
+        Some(MouseRoute::App { sgr, motion }) if !force_menu => {
+            if let Some(c) = clients.lock().await.get_mut(&client_id) {
+                c.right_press = Some(pane_id);
+            }
+            forward_button_as(
+                panes,
+                pane_id,
+                Button::Right,
+                sgr,
+                motion,
+                ButtonPhase::Press,
+                x + 1,
+                y + 1,
+            )
+            .await
+        }
+        Some(_) => {
+            if let Some(c) = clients.lock().await.get(&client_id) {
+                let _ =
+                    c.tx.send(ServerMessage::PaneRightUnclaimed { pane_id, x, y });
+            }
+            Ok(())
+        }
+    }
+}
+
 /// A left-drag inside a View cell: select text in that cell's source pane.
 ///
 /// The pane-scoped counterpart of [`handle_mouse_drag`], and deliberately built
@@ -17033,7 +17123,7 @@ fn build_view_list_message(st: &ServerState, zoom: &crate::config::ZoomConfig) -
             custom_tree: v.custom_tree.clone(),
             focused: v.focused,
             zoomed: v.zoom.is_some(),
-            zoom_mode: v.zoom.unwrap_or_default(),
+            zoom_mode: v.zoom.unwrap_or(zoom.mode),
             float_pct: zoom.float_pct(),
         })
         .collect();
@@ -25022,6 +25112,133 @@ mod popup_tests {
             !output_has(&rig, left, &["<2;"], 1000).await,
             "neither half reached the app"
         );
+        rig.finish().await;
+    }
+
+    async fn pane_right(rig: &Rig, pane: PaneId, x: u16, y: u16, release: bool, force: bool) {
+        handle_pane_right_click(CLIENT, pane, x, y, release, force, &rig.panes, &rig.clients)
+            .await
+            .expect("pane right click");
+    }
+
+    async fn subscribe(rig: &Rig, pane: PaneId) {
+        rig.clients
+            .lock()
+            .await
+            .get_mut(&CLIENT)
+            .expect("client")
+            .subscribed_panes
+            .insert(pane, None);
+    }
+
+    fn unclaimed(msgs: &[ServerMessage]) -> Vec<(PaneId, u16, u16)> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                ServerMessage::PaneRightUnclaimed { pane_id, x, y } => Some((*pane_id, *x, *y)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn focused_of(rig: &Rig) -> PaneId {
+        rig.state.lock().await.sessions["main"].tabs[0].focused_pane
+    }
+
+    #[tokio::test]
+    async fn a_pane_scoped_right_click_on_a_tracking_app_is_forwarded_with_its_release() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        subscribe(&rig, left).await;
+        let focused = focused_of(&rig).await;
+        rig.drain();
+
+        pane_right(&rig, left, 3, 4, false, false).await;
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, Some(left));
+        pane_right(&rig, left, 3, 4, true, false).await;
+
+        assert!(
+            output_has(&rig, left, &["<2;4;5M", "<2;4;5m"], 5000).await,
+            "the press and the release reached the app, 1-based"
+        );
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, None);
+        let msgs = rig.drain();
+        assert!(
+            unclaimed(&msgs).is_empty() && menus(&msgs).is_empty(),
+            "{msgs:?}"
+        );
+        assert_eq!(focused_of(&rig).await, focused);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_pane_scoped_right_click_on_a_shell_is_unclaimed_and_writes_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        subscribe(&rig, left).await;
+        let focused = focused_of(&rig).await;
+        assert_ne!(focused, left);
+        rig.drain();
+
+        pane_right(&rig, left, 2, 7, false, false).await;
+        pane_right(&rig, left, 2, 7, true, false).await;
+
+        let msgs = rig.drain();
+        assert_eq!(unclaimed(&msgs), vec![(left, 2, 7)]);
+        assert!(menus(&msgs).is_empty());
+        assert!(
+            !output_has(&rig, left, &["<2;"], 1000).await,
+            "nothing reached the shell"
+        );
+        assert_eq!(focused_of(&rig).await, focused);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_forced_pane_scoped_right_click_is_unclaimed_and_neither_half_is_forwarded() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        subscribe(&rig, left).await;
+        let focused = focused_of(&rig).await;
+        rig.drain();
+
+        pane_right(&rig, left, 3, 4, false, true).await;
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, None);
+        pane_right(&rig, left, 3, 4, true, true).await;
+
+        assert_eq!(unclaimed(&rig.drain()), vec![(left, 3, 4)]);
+        assert!(
+            !output_has(&rig, left, &["<2;"], 1000).await,
+            "neither half reached the app"
+        );
+        assert_eq!(focused_of(&rig).await, focused);
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_pane_scoped_right_click_on_a_closed_or_unsubscribed_pane_does_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, middle, _right) = three_panes(&rig, dir.path()).await;
+        let focused = focused_of(&rig).await;
+        subscribe(&rig, 9999).await;
+        rig.drain();
+
+        pane_right(&rig, 9999, 1, 1, false, false).await;
+        pane_right(&rig, middle, 1, 1, false, false).await;
+        track_mouse(&rig, left).await;
+        pane_right(&rig, left, 1, 1, false, false).await;
+
+        assert!(unclaimed(&rig.drain()).is_empty());
+        assert!(
+            !output_has(&rig, left, &["<2;"], 1000).await,
+            "an unsubscribed client drives nothing"
+        );
+        assert_eq!(focused_of(&rig).await, focused);
         rig.finish().await;
     }
 

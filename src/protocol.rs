@@ -273,7 +273,16 @@ pub enum ConnDescriptor {
 /// by path: the relative `ViewResizeCell` cannot address a split that is no
 /// cell's nearest ancestor, and its whole-percent steps cannot follow the
 /// pointer. An older server cannot decode it and drops the connection.
-pub const PROTOCOL_VERSION: u32 = 31;
+///
+/// 31 -> 32: a right-click menu for View cells. Adds `pane_id` on
+/// [`ClientMessage::RightClick`] and [`ServerMessage::PaneRightUnclaimed`]. A
+/// 31 server DECODES a pane-scoped `RightClick`, drops `pane_id` and treats it
+/// as a press from a detached client, which does nothing: the application in
+/// the cell never gets the click and the menu never opens. A `ViewInfo`'s
+/// `zoom_mode` now names the configured `[zoom] mode` while nothing is zoomed,
+/// so the menu can order its zoom rows; a 31 client reads it only while zoomed.
+/// The bump makes the new client refuse that server at the handshake.
+pub const PROTOCOL_VERSION: u32 = 32;
 
 /// `text` as a paste to a pane whose bracketed-paste (2004) flag is `wrap`.
 ///
@@ -521,6 +530,12 @@ pub enum ClientMessage {
         popup: bool,
         #[serde(default)]
         force_menu: bool,
+        /// `Some` for a View cell: `x`/`y` are content-relative to that pane,
+        /// as in [`ClientMessage::MouseClick`]'s pane-scoped form, and a press
+        /// the pane's application does not take is answered with
+        /// [`ServerMessage::PaneRightUnclaimed`] instead of a menu.
+        #[serde(default)]
+        pane_id: Option<PaneId>,
     },
     /// A mouse drag selection from start to end coordinates.
     ///
@@ -1338,6 +1353,12 @@ pub enum ServerMessage {
         y: u16,
         target: ContextTarget,
     },
+    /// Answer to a pane-scoped [`ClientMessage::RightClick`] press that the
+    /// pane's application did not take, so the client may open its own menu.
+    /// `x`/`y` echo the request. Not a [`ServerMessage::ContextMenu`], whose
+    /// client arm opens a tab's pane menu, which a reply that outlives the View
+    /// would do for the wrong pane.
+    PaneRightUnclaimed { pane_id: PaneId, x: u16, y: u16 },
     /// Response to a `RequestScrollback` request with the pane's text content.
     ScrollbackContent { lines: Vec<String> },
     /// Response to a `RequestScrollbackInfo` request with the total line count.
@@ -1727,7 +1748,8 @@ pub struct ViewInfo {
     /// Whether the focused cell is zoomed.
     #[serde(default)]
     pub zoomed: bool,
-    /// How the zoom is shown. Only meaningful while `zoomed` is set.
+    /// How the zoom is shown while `zoomed` is set, and the configured
+    /// `[zoom] mode` while it is not.
     #[serde(default)]
     pub zoom_mode: crate::config::ZoomMode,
     /// The server's `(width_pct, height_pct)` for a float. It travels here
@@ -2176,6 +2198,7 @@ impl ServerMessage {
             ServerMessage::ViewCreated { .. } => "ViewCreated",
             ServerMessage::ViewList { .. } => "ViewList",
             ServerMessage::ContextMenu { .. } => "ContextMenu",
+            ServerMessage::PaneRightUnclaimed { .. } => "PaneRightUnclaimed",
             ServerMessage::LayoutList { .. } => "LayoutList",
             ServerMessage::MirrorState { .. } => "MirrorState",
         }
@@ -2219,6 +2242,7 @@ impl ServerMessage {
             | ServerMessage::AgentSessionStored { .. }
             | ServerMessage::DirectoryListing { .. }
             | ServerMessage::ContextMenu { .. }
+            | ServerMessage::PaneRightUnclaimed { .. }
             | ServerMessage::LayoutList { .. }
             | ServerMessage::SessionTree { .. }
             | ServerMessage::ViewCreated { .. } => false,
@@ -5078,11 +5102,11 @@ mod tests {
     /// deliver mirrored `Input` to one pane, and a peer on 28 drops a
     /// `SessionSwitchPane`'s `hide_popup`, and a peer on 29 cannot decode
     /// `PaneMenu` and drops a `RightClick`'s `force_menu`, and a peer on 30 or
-    /// below cannot decode `ViewSetSplitRatio`. The handshake has to refuse
-    /// each pairing.
+    /// below cannot decode `ViewSetSplitRatio`, and a peer on 31 drops a
+    /// `RightClick`'s `pane_id`. The handshake has to refuse each pairing.
     #[test]
-    fn protocol_version_is_31_for_view_split_ratios() {
-        assert_eq!(PROTOCOL_VERSION, 31);
+    fn protocol_version_is_32_for_the_view_menu() {
+        assert_eq!(PROTOCOL_VERSION, 32);
     }
 
     #[test]
@@ -5247,6 +5271,7 @@ mod tests {
             release: true,
             popup: false,
             force_menu: true,
+            pane_id: Some(12),
         }) {
             ClientMessage::RightClick {
                 x,
@@ -5254,17 +5279,35 @@ mod tests {
                 release,
                 popup,
                 force_menu,
+                pane_id,
             } => assert_eq!(
-                (x, y, release, popup, force_menu),
-                (4, 9, true, false, true)
+                (x, y, release, popup, force_menu, pane_id),
+                (4, 9, true, false, true, Some(12))
             ),
             other => panic!("unexpected variant: {other:?}"),
         }
         let legacy = br#"{"RightClick":{"x":1,"y":2,"release":false}}"#;
         match serde_json::from_slice::<ClientMessage>(legacy).unwrap() {
             ClientMessage::RightClick {
-                popup, force_menu, ..
-            } => assert!(!popup && !force_menu),
+                popup,
+                force_menu,
+                pane_id,
+                ..
+            } => assert!(!popup && !force_menu && pane_id.is_none()),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        let unclaimed = ServerMessage::PaneRightUnclaimed {
+            pane_id: 5,
+            x: 2,
+            y: 7,
+        };
+        assert!(!unclaimed.is_push());
+        let encoded = encode_message(&unclaimed).unwrap();
+        let len = decode_message_length(encoded[..4].try_into().unwrap());
+        match serde_json::from_slice::<ServerMessage>(&encoded[4..4 + len]).unwrap() {
+            ServerMessage::PaneRightUnclaimed { pane_id, x, y } => {
+                assert_eq!((pane_id, x, y), (5, 2, 7))
+            }
             other => panic!("unexpected variant: {other:?}"),
         }
         let menu = ServerMessage::ContextMenu {

@@ -10080,6 +10080,7 @@ async fn run_client_loop(
                                     release: false,
                                     popup: popup_flag,
                                     force_menu,
+                                    pane_id: None,
                                 })
                                 .await?;
                             }
@@ -10091,6 +10092,7 @@ async fn run_client_loop(
                                     release: true,
                                     popup: popup_flag,
                                     force_menu,
+                                    pane_id: None,
                                 })
                                 .await?;
                             }
@@ -10736,6 +10738,9 @@ async fn run_client_loop(
                                 (last_cursor_x, last_cursor_y, last_cursor_visible),
                             )?;
                         }
+                    }
+                    Some(ServerMessage::PaneRightUnclaimed { pane_id, .. }) => {
+                        log::debug!("view menu: unclaimed right press on pane {pane_id} from {src:?} dropped");
                     }
                     Some(ServerMessage::CopyToClipboard { data }) => {
                         if let Err(e) = copy_to_clipboard(&data) {
