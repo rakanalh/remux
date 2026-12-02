@@ -8044,11 +8044,10 @@ entries={} error={:?} truncated={}",
                 MouseRoute::App { sgr, .. } => {
                     // Cell coordinates arrive content-relative; a report is
                     // 1-based.
-                    let bytes = wheel_report(sgr, up, x + 1, y + 1);
+                    let (col, row) = (x.saturating_add(1), y.saturating_add(1));
+                    let bytes = wheel_report(sgr, up, col, row);
                     log::debug!(
-                        "server: ScrollPane->app client_id={client_id} pane_id={pane_id} sgr={sgr} up={up} col={} row={}",
-                        x + 1,
-                        y + 1
+                        "server: ScrollPane->app client_id={client_id} pane_id={pane_id} sgr={sgr} up={up} col={col} row={row}"
                     );
                     return write_to_pane(panes, pane_id, &bytes).await;
                 }
@@ -25374,6 +25373,31 @@ mod popup_tests {
         assert!(
             !output_has(&rig, left, &["<2;4;5m"], 1000).await,
             "an unsubscribed client's release reaches nothing"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_pane_scoped_wheel_at_the_largest_coordinate_does_not_overflow() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        subscribe(&rig, left).await;
+        rig.drain();
+
+        rig.message(ClientMessage::ScrollPane {
+            pane_id: left,
+            up: true,
+            lines: 3,
+            x: u16::MAX,
+            y: u16::MAX,
+        })
+        .await;
+
+        assert!(
+            output_has(&rig, left, &["<64;65535;65535M"], 5000).await,
+            "the wheel report saturates at the largest coordinate"
         );
         rig.finish().await;
     }
