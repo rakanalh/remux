@@ -169,11 +169,16 @@ class Rig:
 
 
 def opens_menu_and_nothing_reaches(r, case, kind, label, release_kind=None):
+    """The press and the release go out in ONE write, so the release reaches
+    the client before the server's `ContextMenu` does. An open menu takes the
+    release itself, and a release sent after the menu opened would never test
+    the server's rule for it."""
     before = read(r.stub)
-    press(r.t, kind, r.at)
+    (x, y) = r.at
+    rk = release_kind or kind
+    r.t.send(f"\x1b[<{BUTTON[kind]};{x};{y}M\x1b[<{BUTTON[rk]};{x};{y}m".encode(), 0.3)
     up = wait_for(lambda: menu_up(r.t), r.t, 3.0)
     check(case, up, f"{label}: the menu is on screen")
-    release(r.t, release_kind or kind, r.at)
     r.t.send(b"\x1b", 0.5)
     check(case, not menu_up(r.t), f"{label}: Esc closes the menu")
     r.unchanged(case, before, label)
@@ -257,7 +262,13 @@ def case_key_over_app(r):
 
 def case_key_anchor(r):
     case = "key_anchor"
+    r.t.prefix(b"t", 0.3)
+    r.t.send(b"n", 1.0)
+    r.t.prefix(b"p", 0.3)
+    r.t.send(b"v", 1.0)
     cols = width(r.t, "KA")
+    check(case, cols is not None and cols < COLS // 2 + 2,
+          f"the focused pane is the right half of a split ({cols})")
     up = open_by_key(r.t)
     check(case, up, "the menu opens")
     left = menu_left(r.t)
@@ -351,8 +362,8 @@ def case_key_view(r):
 MOUSE = {"plain": ("alt", case_plain), "alt": ("alt", case_alt),
          "alt_release_bare": ("alt", case_alt_release_bare), "ctrl": ("ctrl", case_ctrl),
          "none": ("none", case_none), "bad_value": ("bad", case_bad_value)}
-# Run in this order on one rig: key_over_app splits the stub's tab, which is
-# what key_anchor needs, and key_pick moves to a fresh tab of its own.
+# Run in this order on one rig. key_over_app works in the stub's tab; key_anchor
+# and key_pick each open a fresh tab of their own.
 KEYS = {"key_over_app": case_key_over_app, "key_anchor": case_key_anchor,
         "key_pick": case_key_pick, "key_jk": case_key_jk, "key_popup": case_key_popup,
         "palette": case_palette, "key_view": case_key_view}
