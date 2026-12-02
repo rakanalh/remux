@@ -1285,9 +1285,6 @@ enum MouseGrab {
     /// The interior of the popup box. A drag that began there keeps feeding the
     /// popup and is clamped into its interior, never into the content rect.
     Popup,
-    /// A press on a resize handle. The gesture itself is the loop's
-    /// `resize_drag`, which every drag and release goes to first.
-    Resize,
 }
 
 /// The focus direction a `PaneFocus*` command asks for, if it is one.
@@ -2089,19 +2086,30 @@ impl ResizeTarget {
     }
 }
 
-/// A live drag of a sidebar's edge or rule, from press to release.
-struct ResizeDrag {
-    gesture: crate::client::drag::DragGesture<ResizeTarget>,
+/// What a press on a sidebar handle remembers until its release.
+struct SidebarPress {
     /// `sidebar.json` is written on release only when the state differs from
     /// this.
-    persisted_at_press: crate::client::sidebar_state::SidebarState,
+    persisted: crate::client::sidebar_state::SidebarState,
     /// The weights a rule press replaced with cell counts, put back when the
     /// release finds every panel where the press found it.
-    weights_at_press: Option<Vec<u16>>,
-    panels_at_press: Vec<(usize, usize, crate::server::layout::Rect)>,
-    /// The `Resize` goes to the foreground, so a gesture outlives no change of
-    /// foreground.
-    foreground_at_press: ConnId,
+    weights: Option<Vec<u16>>,
+    panels: Vec<(usize, usize, crate::server::layout::Rect)>,
+}
+
+/// What a resize gesture remembers from its press, by kind of target.
+enum PressState {
+    Sidebar(SidebarPress),
+}
+
+/// A live resize drag, from press to release.
+struct ResizeDrag {
+    gesture: crate::client::drag::DragGesture<ResizeTarget>,
+    press: PressState,
+    /// Where every `Resize` of the gesture goes: the foreground at the press.
+    /// A change of foreground ends the gesture, and its owed send still goes
+    /// here, to the server whose content it resized.
+    conn: ConnId,
     resizes_sent: u32,
 }
 
@@ -2111,33 +2119,44 @@ impl ResizeDrag {
         target: ResizeTarget,
         at: (u16, u16),
         (tc, tr): (u16, u16),
-        foreground: ConnId,
+        conn: ConnId,
     ) -> Option<Self> {
-        let persisted_at_press = crate::client::sidebar_state::SidebarState::from_chrome(chrome);
-        let panels_at_press = chrome.panel_rects(tc, tr);
+        let persisted = crate::client::sidebar_state::SidebarState::from_chrome(chrome);
+        let panels = chrome.panel_rects(tc, tr);
         // A rule drag without the rescale would set two weights to cell
         // counts beside weights that are not, which moves every other panel.
-        let weights_at_press = match target {
+        let weights = match target {
             ResizeTarget::PanelRule { sidebar, .. } => {
-                Some(chrome.rescale_weights_to_cells(sidebar, tc, tr)?)
+                let Some(old) = chrome.rescale_weights_to_cells(sidebar, tc, tr) else {
+                    log::debug!(
+                        "sidebar drag: refused {target:?}: its weights cannot be rescaled \
+                         without moving a panel"
+                    );
+                    return None;
+                };
+                Some(old)
             }
             ResizeTarget::SidebarEdge { .. } => None,
         };
         log::debug!("sidebar drag: start {target:?} at ({}, {})", at.0, at.1);
         Some(Self {
             gesture: crate::client::drag::DragGesture::press(target, at),
-            persisted_at_press,
-            weights_at_press,
-            panels_at_press,
-            foreground_at_press: foreground,
+            press: PressState::Sidebar(SidebarPress {
+                persisted,
+                weights,
+                panels,
+            }),
+            conn,
             resizes_sent: 0,
         })
     }
 }
 
-/// Tell the foreground server the content size, and re-demand a View's cells,
-/// which are sized to the content rect. The same pair the keyboard path sends.
+/// Tell `conn` the content size, and re-demand a View's cells, which are
+/// sized to the content rect. The same pair the keyboard path sends.
+#[allow(clippy::too_many_arguments)]
 async fn send_drag_resize(
+    conn: &ConnId,
     mgr: &mut ConnectionManager,
     chrome: &crate::client::chrome::Chrome,
     renderer: &Renderer,
@@ -2147,10 +2166,13 @@ async fn send_drag_resize(
 ) -> Result<()> {
     let (tc, tr) = renderer.size();
     let content = chrome.content_rect(tc, tr);
-    mgr.send_foreground(ClientMessage::Resize {
-        cols: content.width,
-        rows: content.height,
-    })
+    mgr.send(
+        conn,
+        ClientMessage::Resize {
+            cols: content.width,
+            rows: content.height,
+        },
+    )
     .await?;
     if let Some(av) = active_view {
         subscribe_view_cells(mgr, chrome, renderer, &mut views[av], view_border_style).await?;
@@ -2205,7 +2227,16 @@ async fn move_resize_drag(
         drag.gesture.mark_dirty();
     }
     if drag.gesture.send_due(Instant::now()) {
-        send_drag_resize(mgr, chrome, renderer, views, active_view, view_border_style).await?;
+        send_drag_resize(
+            &drag.conn,
+            mgr,
+            chrome,
+            renderer,
+            views,
+            active_view,
+            view_border_style,
+        )
+        .await?;
         drag.resizes_sent += 1;
     }
     match active_view {
@@ -2234,6 +2265,7 @@ async fn move_resize_drag(
 async fn tick_resize_drag(ctx: SidebarApply<'_>, drag: &mut ResizeDrag) -> Result<()> {
     if drag.gesture.send_due(Instant::now()) {
         send_drag_resize(
+            &drag.conn,
             ctx.mgr,
             ctx.chrome,
             ctx.renderer,
@@ -2262,42 +2294,62 @@ async fn finish_resize_drag(ctx: SidebarApply<'_>, drag: ResizeDrag, why: &str) 
     } = ctx;
     let ResizeDrag {
         gesture,
-        persisted_at_press,
-        weights_at_press,
-        panels_at_press,
+        press,
+        conn,
         mut resizes_sent,
-        ..
     } = drag;
     let (tc, tr) = renderer.size();
     let (target, owed) = gesture.finish();
-    if let (ResizeTarget::PanelRule { sidebar, .. }, Some(weights)) = (target, weights_at_press) {
-        if chrome.panel_rects(tc, tr) == panels_at_press {
-            chrome.restore_weights(sidebar, &weights);
+    if owed {
+        // The connection can be gone by now (a foreground change ends the
+        // gesture), and a lost `Resize` must not end the client.
+        match send_drag_resize(
+            &conn,
+            mgr,
+            chrome,
+            renderer,
+            views,
+            active_view,
+            view_border_style,
+        )
+        .await
+        {
+            Ok(()) => resizes_sent += 1,
+            Err(e) => log::warn!("sidebar drag: the final Resize to {conn:?} failed: {e:#}"),
         }
     }
-    if owed {
-        send_drag_resize(mgr, chrome, renderer, views, active_view, view_border_style).await?;
-        resizes_sent += 1;
+    match press {
+        PressState::Sidebar(SidebarPress {
+            persisted,
+            weights,
+            panels,
+        }) => {
+            if let (ResizeTarget::PanelRule { sidebar, .. }, Some(weights)) = (target, weights) {
+                if chrome.panel_rects(tc, tr) == panels {
+                    chrome.restore_weights(sidebar, &weights);
+                }
+            }
+            let saved =
+                crate::client::sidebar_state::SidebarState::from_chrome(chrome) != persisted;
+            if saved {
+                crate::client::sidebar_state::save(chrome);
+            }
+            let (size, weights) = target
+                .sidebar()
+                .and_then(|i| chrome.sidebars.get(i))
+                .map(|s| {
+                    (
+                        s.size,
+                        s.panels.iter().map(|p| p.weight).collect::<Vec<_>>(),
+                    )
+                })
+                .unwrap_or_default();
+            log::debug!(
+                "sidebar drag: end ({why}) size={size} weights={weights:?} saved={saved} \
+                 resizes_sent={resizes_sent}"
+            );
+        }
     }
-    let saved =
-        crate::client::sidebar_state::SidebarState::from_chrome(chrome) != persisted_at_press;
-    if saved {
-        crate::client::sidebar_state::save(chrome);
-    }
-    let (size, weights) = target
-        .sidebar()
-        .and_then(|i| chrome.sidebars.get(i))
-        .map(|s| {
-            (
-                s.size,
-                s.panels.iter().map(|p| p.weight).collect::<Vec<_>>(),
-            )
-        })
-        .unwrap_or_default();
-    log::debug!(
-        "sidebar drag: end ({why}) size={size} weights={weights:?} saved={saved} \
-         resizes_sent={resizes_sent}"
-    );
     Ok(())
 }
 
@@ -6242,13 +6294,14 @@ async fn run_client_loop(
             let (tc, tr) = renderer.size();
             chrome.next_poll(tc, tr)
         };
-        // A prompt, an overlay or a menu now owns the screen, or the `Resize`
-        // would go to another server than the one the drag has been resizing.
+        // A prompt, an overlay or a menu now owns the screen, or the content
+        // beside the sidebar now belongs to another server than the one the
+        // drag has been resizing.
         if let Some(drag) = resize_drag.take_if(|d| {
             input.mode != Mode::Normal
                 || input.has_overlay()
                 || input.context_menu.is_some()
-                || mgr.foreground() != &d.foreground_at_press
+                || mgr.foreground() != &d.conn
         }) {
             mouse_grab = None;
             finish_resize_drag(sidebar_apply!(), drag, "interrupted").await?;
@@ -8820,6 +8873,14 @@ async fn run_client_loop(
                                     finish_resize_drag(sidebar_apply!(), drag, "lost release")
                                         .await?;
                                 }
+                                // With any-motion tracking on, motion with no
+                                // button down means the release was lost.
+                                MouseEventKind::Moved => {
+                                    mouse_grab = None;
+                                    finish_resize_drag(sidebar_apply!(), drag, "lost release")
+                                        .await?;
+                                    continue;
+                                }
                                 _ => resize_drag = Some(drag),
                             }
                         }
@@ -9409,8 +9470,6 @@ async fn run_client_loop(
                                             (tc, tr),
                                             mgr.foreground().clone(),
                                         );
-                                        mouse_grab =
-                                            resize_drag.as_ref().map(|_| MouseGrab::Resize);
                                         continue;
                                     }
                                     // The collapse chip and a collapsed strip were
