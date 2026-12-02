@@ -15350,7 +15350,16 @@ async fn handle_pane_mouse_click(
         } else {
             ButtonPhase::Press
         };
-        return forward_button(panes, pane_id, sgr, motion, phase, x + 1, y + 1).await;
+        return forward_button(
+            panes,
+            pane_id,
+            sgr,
+            motion,
+            phase,
+            x.saturating_add(1),
+            y.saturating_add(1),
+        )
+        .await;
     }
     // Only repaint when something actually changed: a plain click-to-focus in a
     // view is the common case and should cost no extra frame.
@@ -15514,7 +15523,16 @@ async fn handle_pane_mouse_drag(
         } else {
             ButtonPhase::Motion
         };
-        return forward_button(panes, pane_id, sgr, motion, phase, end_x + 1, end_y + 1).await;
+        return forward_button(
+            panes,
+            pane_id,
+            sgr,
+            motion,
+            phase,
+            end_x.saturating_add(1),
+            end_y.saturating_add(1),
+        )
+        .await;
     }
     // No scrolling into the primary screen's history from an alt-screen cell,
     // and therefore no repeat timer either (see `MouseRoute::Remux`).
@@ -25234,6 +25252,51 @@ mod popup_tests {
         assert!(
             output_has(&rig, left, &["<2;65535;65535M", "<2;65535;65535m"], 5000).await,
             "the report saturates at the largest coordinate"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_pane_scoped_left_click_and_drag_at_the_largest_coordinate_do_not_overflow() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        subscribe(&rig, left).await;
+        rig.drain();
+
+        let max = u16::MAX;
+        handle_pane_mouse_click(
+            CLIENT,
+            left,
+            max,
+            max,
+            false,
+            &rig.state,
+            &rig.panes,
+            &rig.clients,
+        )
+        .await
+        .expect("click");
+        handle_pane_mouse_drag(
+            CLIENT,
+            left,
+            max,
+            max,
+            max,
+            max,
+            true,
+            &rig.state,
+            &rig.panes,
+            &rig.clients,
+            &rig.config,
+        )
+        .await
+        .expect("drag");
+
+        assert!(
+            output_has(&rig, left, &["<0;65535;65535M", "<0;65535;65535m"], 5000).await,
+            "both reports saturate at the largest coordinate"
         );
         rig.finish().await;
     }
