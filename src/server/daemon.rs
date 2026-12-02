@@ -5740,6 +5740,11 @@ struct PaneDragTarget {
     /// that took its position before the release but reaches the `state`
     /// lock after it must not move the border away from the release's.
     released: Arc<AtomicBool>,
+    /// Counted under the `state` lock by the apply that changed the layout,
+    /// so a trailing apply that lands after its gesture left the client map
+    /// still counts towards the save on release.
+    applied: Arc<std::sync::atomic::AtomicU32>,
+    ejected: Arc<AtomicBool>,
 }
 
 /// A divider drag in progress, from the press on a split's border until its
@@ -5751,8 +5756,6 @@ struct PaneResizeDrag {
     last_applied: Option<tokio::time::Instant>,
     pending: Option<(u16, u16)>,
     trailing_armed: bool,
-    applied: u32,
-    ejected: bool,
     ratio: Option<f32>,
     /// The split went away mid-drag. The rest of the gesture is swallowed
     /// rather than handed to selection or to an application, which never saw
@@ -7522,12 +7525,25 @@ async fn handle_client_message(
                     .get_mut(&client_id)
                     .and_then(|c| c.resize_drag.take());
                 if let Some(g) = held {
-                    end_pane_drag(&g, state, panes, config, dormant).await;
-                    // The application under a divider never saw the press, so
-                    // it must not see the release either.
                     if release {
-                        return Ok(());
+                        return finish_pane_drag(
+                            client_id,
+                            g,
+                            (x, y),
+                            state,
+                            panes,
+                            clients,
+                            config,
+                            prev_frames,
+                            dormant,
+                        )
+                        .await;
                     }
+                    // A press while a gesture is held means its release was
+                    // lost. The gesture ends where it is, and this press is
+                    // handled as a new one.
+                    g.target.released.store(true, Ordering::Release);
+                    end_pane_drag(&g, state, panes, config, dormant).await;
                 }
                 handle_mouse_click(
                     client_id,
@@ -13897,8 +13913,6 @@ async fn handle_mouse_button(
                     last_applied: None,
                     pending: None,
                     trailing_armed: false,
-                    applied: 0,
-                    ejected: false,
                     ratio: None,
                     dead: false,
                 });
@@ -14526,6 +14540,8 @@ async fn divider_press_target(
         sides: split_sides(&tab.layout, &split.path)?,
         grab: layout::grab_offset(split, x, y),
         released: Arc::new(AtomicBool::new(false)),
+        applied: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        ejected: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -14589,6 +14605,10 @@ async fn apply_pane_drag(
         } else {
             let ejected = eject_to_custom(tab);
             layout::set_split_ratio(&mut tab.layout, &target.path, ratio);
+            target.applied.fetch_add(1, Ordering::AcqRel);
+            if ejected {
+                target.ejected.store(true, Ordering::Release);
+            }
             PaneDragApplied::Changed { ratio, ejected }
         }
     };
@@ -14624,11 +14644,7 @@ async fn record_pane_drag(
 
 fn note_pane_drag(g: &mut PaneResizeDrag, applied: &PaneDragApplied) {
     match *applied {
-        PaneDragApplied::Changed { ratio, ejected } => {
-            g.applied += 1;
-            g.ejected |= ejected;
-            g.ratio = Some(ratio);
-        }
+        PaneDragApplied::Changed { ratio, .. } => g.ratio = Some(ratio),
         PaneDragApplied::Unchanged => {}
         PaneDragApplied::Gone => g.dead = true,
     }
@@ -14643,16 +14659,54 @@ async fn end_pane_drag(
     config: &Arc<Config>,
     dormant: &DormantStore,
 ) {
+    let applied = g.target.applied.load(Ordering::Acquire);
     log::debug!(
         "server: pane drag end tab={} ratio={:?} applied={} ejected={}",
         g.target.tab_id,
         g.ratio,
-        g.applied,
-        g.ejected
+        applied,
+        g.target.ejected.load(Ordering::Acquire)
     );
-    if g.applied > 0 {
+    if applied > 0 {
         save_if_enabled(state, panes, config, dormant).await;
     }
+}
+
+/// The release of a divider drag, by either message the client ends a drag
+/// with: `MouseDrag { is_final }`, or `MouseClick { release }` when the
+/// pointer was released on the cell it was pressed on, which a drag that
+/// went away and came back also does. Either way the border goes to the
+/// release's position at once, and the release is never forwarded.
+#[allow(clippy::too_many_arguments)]
+async fn finish_pane_drag(
+    client_id: u64,
+    mut g: PaneResizeDrag,
+    at: (u16, u16),
+    state: &Arc<Mutex<ServerState>>,
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    clients: &Arc<Mutex<HashMap<u64, ClientConnection>>>,
+    config: &Arc<Config>,
+    prev_frames: &PrevFrameCache,
+    dormant: &DormantStore,
+) -> Result<()> {
+    g.target.released.store(true, Ordering::Release);
+    if !g.dead {
+        let applied = apply_pane_drag(
+            client_id,
+            &g.target,
+            at,
+            true,
+            state,
+            panes,
+            clients,
+            config,
+            prev_frames,
+        )
+        .await?;
+        note_pane_drag(&mut g, &applied);
+    }
+    end_pane_drag(&g, state, panes, config, dormant).await;
+    Ok(())
 }
 
 enum PaneDragStep {
@@ -14687,7 +14741,6 @@ async fn pane_drag_motion(
             return Ok(false);
         };
         if is_final {
-            g.target.released.store(true, Ordering::Release);
             match client.resize_drag.take() {
                 Some(g) => PaneDragStep::Final(g),
                 None => PaneDragStep::Ignore,
@@ -14751,23 +14804,19 @@ async fn pane_drag_motion(
                 .await;
             });
         }
-        PaneDragStep::Final(mut g) => {
-            if !g.dead {
-                let applied = apply_pane_drag(
-                    client_id,
-                    &g.target,
-                    (x, y),
-                    true,
-                    state,
-                    panes,
-                    clients,
-                    config,
-                    prev_frames,
-                )
-                .await?;
-                note_pane_drag(&mut g, &applied);
-            }
-            end_pane_drag(&g, state, panes, config, dormant).await;
+        PaneDragStep::Final(g) => {
+            finish_pane_drag(
+                client_id,
+                g,
+                (x, y),
+                state,
+                panes,
+                clients,
+                config,
+                prev_frames,
+                dormant,
+            )
+            .await?;
         }
     }
     Ok(true)
@@ -26831,6 +26880,35 @@ mod popup_tests {
         })
         .await;
         assert!(!holds_drag(&rig).await);
+        rig.finish().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pane_drag_released_back_on_the_press_cell_returns_the_border() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, None, dir.path()).await;
+        two_panes(&rig, dir.path()).await;
+
+        rig.message(left_click(50, 5, false)).await;
+        rig.message(left_drag((50, 5), (60, 5), false)).await;
+        tokio::time::sleep(RESIZE_INTERVAL * 2).await;
+        rig.message(left_drag((50, 5), (55, 5), false)).await;
+        assert_eq!(left_width(&rig).await, 55);
+        rig.message(left_click(50, 5, true)).await;
+        assert_eq!(left_width(&rig).await, 50, "a release on the press cell");
+        assert!(!holds_drag(&rig).await);
+
+        rig.message(left_click(50, 5, false)).await;
+        rig.message(left_drag((50, 5), (60, 5), false)).await;
+        rig.message(left_drag((50, 5), (57, 5), false)).await;
+        rig.message(left_click(50, 5, true)).await;
+        assert_eq!(
+            left_width(&rig).await,
+            50,
+            "the pending position does not win"
+        );
+        tokio::time::sleep(RESIZE_INTERVAL * 2).await;
+        assert_eq!(left_width(&rig).await, 50, "nor does the trailing task");
         rig.finish().await;
     }
 }
