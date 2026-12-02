@@ -8277,7 +8277,6 @@ async fn run_client_loop(
                                     unsubscribe_view_cells(mgr, &views[av]).await?;
                                     active_view = None;
                                     active_view_id = None;
-                                    input.view_notice = None;
                                     broadcast_views(&mut chrome, &views, None);
                                     // The screen goes back to the content, so
                                     // focus and any mouse grab do too -- same
@@ -10956,7 +10955,6 @@ async fn run_client_loop(
                                     }
                                     active_view = None;
                                     active_view_id = None;
-                                    input.view_notice = None;
                                     broadcast_views(&mut chrome, &views, None);
                                     // The screen goes back to the content, so
                                     // focus and any mouse grab do too -- same
