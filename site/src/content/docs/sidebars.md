@@ -207,6 +207,10 @@ While a panel has focus, the pane-resize keys (`Ctrl-a p R` then `h`/`j`/`k`/`l`
 - Across the edge (left/right for a side sidebar, up/down for the bottom one) resizes the **sidebar**.
 - Along the edge adjusts the focused **panel's weight** against its siblings.
 
+With the mouse, drag the sidebar's inner frame line (the side facing the panes) to resize the sidebar, or drag the rule between two stacked panels to change how they share it. The sidebar follows the pointer, and the panes are resized as you drag. A sidebar stops at the smallest size its panels can use, and a drag never pushes a panel out of the sidebar. The new size or split is saved when you let go; a click without a drag changes nothing. A collapsed strip, and a sidebar too small to carry a frame, have no line to drag. Dragging works inside a [View](/remux/views/) too, but not while a prompt, an overlay or a menu is open.
+
+After a rule drag the panels' weights are saved as cell counts, so the keyboard then adjusts a panel's share in steps of about one cell.
+
 ## What is remembered
 
 Each sidebar's collapsed or expanded state, its size, and each panel's weight are saved to `$XDG_STATE_HOME/remux/sidebar.json` (by default `~/.local/state/remux/sidebar.json`) and restored the next time you start. At startup the saved state wins: the `size` and `visible` in your config are only the defaults for a sidebar with no saved state yet. While Remux is running, a value you change in the config takes effect when you save; values you did not touch keep what you last set at runtime.
