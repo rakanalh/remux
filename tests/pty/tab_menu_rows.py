@@ -32,7 +32,7 @@ LEFT_AT = (20, 10)
 RIGHT_AT = (75, 10)
 MOVE = "Move to tab\u2026"
 EXPECTED = ["Fullscreen zoom", "Float zoom", "Split right", "Split down",
-            MOVE, "Break into new tab", "Clear", "Rename", "Close"]
+            MOVE, "Break into new tab", "Copy mode", "Clear", "Rename", "Close"]
 PICKER_TITLE = "Move pane to tab"
 MENU_LABELS = EXPECTED + ["Unzoom"]
 
@@ -147,7 +147,14 @@ def picker_selected(t):
 
 
 class Ground:
-    """A frame-level client attached to the PTY client's session."""
+    """A frame-level client on the PTY client's server.
+
+    It is attached only while it sends a command. The server composites a
+    shared frame's status bar with the FIRST attached client's mode, so an
+    attached frame client in Normal would hide the PTY client's Visual label.
+    Its size is set once, larger than the PTY client's, so attaching it never
+    shrinks the layout.
+    """
 
     def __init__(self, sock, session):
         self.c = Client(sock)
@@ -155,6 +162,7 @@ class Ground:
         self.session = session
         self.c.send({"Attach": {"session_name": session}})
         self.c.send({"Resize": {"cols": COLS + 60, "rows": ROWS + 20}})
+        self.c.send("Detach")
         self.c.drain(0.5)
 
     def tree(self):
@@ -195,7 +203,9 @@ class Ground:
         return None
 
     def command(self, cmd):
+        self.c.send({"Attach": {"session_name": self.session}})
         self.c.send({"Command": cmd})
+        self.c.send("Detach")
         self.c.drain(0.4)
 
     def focus(self, pane_id):
@@ -366,16 +376,16 @@ def case_break_alone(r):
     by = {label: (y, x) for y, x, label in rows}
     check(case, "Break into new tab" in by, "the row is drawn")
     if "Break into new tab" in by:
-        pick_only(r.t, "Split down")
+        pick_only(r.t, MOVE)
         by_buf = r.t.screen.buffer
         bx = by["Break into new tab"]
         cx = by["Clear"]
         style = lambda p: (by_buf[p[0]][p[1]].fg, by_buf[p[0]][p[1]].bg)
         check(case, style(bx) != style(cx),
               f"Break is drawn unlike the enabled Clear row ({style(bx)} vs {style(cx)})")
-        check(case, selected(r.t) == "Split down", "the highlight is on the row above")
+        check(case, selected(r.t) == MOVE, "the highlight is on the row above")
         r.t.send(b"j", 0.4)
-        check(case, selected(r.t) == "Clear", f"j steps over it to Clear ({selected(r.t)})")
+        check(case, selected(r.t) == "Copy mode", f"j steps over it to Copy mode ({selected(r.t)})")
         y, x = bx
         r.t.send(f"\x1b[<0;{x + 2};{y + 1}M\x1b[<0;{x + 2};{y + 1}m".encode(), 0.6)
         check(case, menu_up(r.t), "a left click on it leaves the menu open")
@@ -441,7 +451,7 @@ def case_move_session(r):
     case = "move_session"
     left, right = two_panes(r)
     r.g.c.send({"CreateSession": {"name": "other", "folder": None}})
-    r.g.c.send({"Attach": {"session_name": r.g.session}})
+    r.g.c.send("Detach")
     r.g.c.drain(0.6)
     other = r.g.tabs("other")
     check(case, len(other) == 1 and len(other[0]) == 1, f"a second session with one pane ({other})")
@@ -479,6 +489,91 @@ def case_picker_nothing(r):
     check(case, any("PNok" in line for line in r.t.rows_text()), "keys reach the pane again")
 
 
+MODE = re.compile(r"\b(NORMAL|VISUAL|COPY|SEARCH|COMMAND)\b")
+
+
+def bar_mode(t):
+    m = MODE.search(bar(t))
+    return m.group(1) if m else None
+
+
+def colours(t):
+    """{(y, x): (fg, bg)} for every cell above the status row."""
+    buf = t.screen.buffer
+    return {(y, x): (buf[y][x].fg, buf[y][x].bg)
+            for y in range(ROWS - 1) for x in range(COLS)}
+
+
+def visual_cells(r, visual):
+    """Leave Visual mode with Esc and return the cells whose colours differ
+    from the `visual` snapshot: the copy cursor `render_visual_overlay` drew by
+    inverting them."""
+    r.t.send(b"\x1b", 0.6)
+    normal = wait_for(lambda: bar_mode(r.t) == "NORMAL", r.t, 3.0)
+    r.t.pump(0.4)
+    after = colours(r.t)
+    return normal, sorted(k for k, v in visual.items() if after[k] != v)
+
+
+def control_visual_label(r, case):
+    r.t.prefix(b"v", 0.8)
+    label = wait_for(lambda: (lambda m: m if m not in (None, "NORMAL", "COMMAND") else None)(bar_mode(r.t)),
+                     r.t, 3.0)
+    check(case, label is not None, f"control: Prefix v changes the bar ({bar(r.t).strip()!r})")
+    r.t.send(b"\x1b", 0.6)
+    check(case, wait_for(lambda: bar_mode(r.t) == "NORMAL", r.t, 3.0), "control: Esc returns to Normal")
+    return label
+
+
+def case_copy(r, behind=False):
+    case = "copy_not_focused" if behind else "copy_mode"
+    left, right = two_panes(r)
+    label = control_visual_label(r, case)
+    check(case, open_menu(r.t, RIGHT_AT), "the menu opens on the right pane")
+    if behind:
+        r.g.focus(left)
+        r.t.pump(0.4)
+        check(case, r.g.focused() == left, "the frame client moved focus to LEFT behind the menu")
+        check(case, menu_up(r.t), "the menu is still open")
+    check(case, pick(r.t, "Copy mode"), "Copy mode is picked")
+    entered = wait_for(lambda: bar_mode(r.t) == label, r.t, 3.0)
+    check(case, entered, f"the bar reads {label} as Prefix v makes it ({bar(r.t).strip()!r})")
+    check(case, r.g.focused() == right, f"the server's focus is the RIGHT pane ({r.g.focused()})")
+    r.t.pump(0.4)
+    visual = colours(r.t)
+    normal, cells = visual_cells(r, visual)
+    check(case, normal, f"Esc returns to Normal ({bar(r.t).strip()!r})")
+    xs = sorted({x for _, x in cells})
+    check(case, bool(cells), "a copy cursor was drawn")
+    check(case, bool(cells) and all(x >= COLS // 2 for x in xs),
+          f"the copy cursor is in the RIGHT pane's columns ({cells[:6]})")
+
+
+def case_copy_mode(r):
+    case_copy(r)
+
+
+def case_copy_not_focused(r):
+    case_copy(r, behind=True)
+
+
+def case_key_trigger(r):
+    case = "key_trigger"
+    left, right = two_panes(r)
+    lm = print_marker(r, left, "KTL")
+    rm = print_marker(r, right, "KTR")
+    r.t.prefix(b"p", 0.3)
+    r.t.send(b" ", 0.6)
+    up = wait_for(lambda: menu_up(r.t), r.t, 3.0)
+    check(case, up, "Prefix p Space opens the menu")
+    labels = [label for _, _, label in menu_rows(r.t)]
+    check(case, labels == EXPECTED, f"the same rows ({labels})")
+    check(case, pick(r.t, "Clear"), "Clear is picked")
+    gone = wait_for(lambda: not marker_cols(r.t, rm), r.t, 4.0)
+    check(case, gone, "the focused (right) pane is cleared")
+    check(case, bool(marker_cols(r.t, lm)), "the left pane is not")
+
+
 CASES = {
     "rows": case_rows,
     "clear": case_clear,
@@ -489,6 +584,9 @@ CASES = {
     "move_not_focused": case_move_not_focused,
     "move_session": case_move_session,
     "picker_nothing": case_picker_nothing,
+    "copy_mode": case_copy_mode,
+    "copy_not_focused": case_copy_not_focused,
+    "key_trigger": case_key_trigger,
 }
 
 

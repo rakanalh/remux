@@ -272,7 +272,7 @@ A right click opens a context menu at the pointer. Its rows depend on what you c
 
 | Where you click | Rows |
 |---|---|
-| A pane, or the label of a stacked pane | The zoom for `[zoom] mode` (`Fullscreen zoom` or `Float zoom`) first and the other mode second, `Split right`, `Split down`, `Rename`, `Close`. A zoomed pane shows `Unzoom` instead of the zoom rows. |
+| A pane, or the label of a stacked pane | The zoom for `[zoom] mode` (`Fullscreen zoom` or `Float zoom`) first and the other mode second, `Split right`, `Split down`, `Move to tab…`, `Break into new tab`, `Copy mode`, `Clear`, `Rename`, `Close`. A zoomed pane shows `Unzoom` instead of the zoom rows. |
 | A tab label in the status bar | `Rename`, `Close` (asks first), `Move left`, `Move right` |
 | A row of the [sessions panel](/remux/sidebars/) | Session: `Switch`, `Rename`, `Kill session`. Tab: `Switch`, `Rename`, `Close tab`. |
 | A row of the agents panel | `Go to pane`, `Zoom` (zooms that pane and never releases a zoom), `Close pane` |
@@ -286,7 +286,9 @@ Every row runs an action that already exists, so the menu adds no behaviour of i
 
 The menu opens at the pointer and is moved to stay on screen. It draws over everything, sidebars and the popup terminal included. Move the highlight with the mouse, `j`/`k` or the arrow keys, run a row with a left click or `Enter`, and close the menu with `Esc` or `q`. A left or right click outside the menu closes it, and the click then acts as if the menu had not been there. Only one menu is open at a time, and it does not close the popup terminal.
 
-A row that cannot apply is dimmed and cannot be chosen: `Move left` on the first tab, `Move right` on the last, and `Fullscreen zoom` in a Monocle layout, where every pane is already full-area. `Kill session` and `Close tab` in a sidebar, and `Close` on a tab label, ask for confirmation in the same menu, as `d` does in the session manager. A menu taller than the screen shows only the rows that fit.
+A row that cannot apply is dimmed and cannot be chosen: `Move left` on the first tab, `Move right` on the last, `Fullscreen zoom` in a Monocle layout, where every pane is already full-area, and `Break into new tab` for a pane alone in its tab. `Kill session` and `Close tab` in a sidebar, and `Close` on a tab label, ask for confirmation in the same menu, as `d` does in the session manager. A menu taller than the screen shows only the rows that fit.
+
+The pane rows act on the pane the menu was opened on, even if focus has moved since. `Move to tab…` opens the same tab picker as `Prefix p t` for that pane, `Break into new tab` moves it to a new tab of its session (the picker's `+ new tab`), `Copy mode` enters Visual mode on it as `Prefix v` does, and `Clear` clears it as `PaneClear` does.
 
 ### Right click and applications
 
