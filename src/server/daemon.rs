@@ -13739,6 +13739,12 @@ async fn handle_mouse_button(
         }
         // Either half of a click ends any in-progress edge auto-scroll.
         client.autoscroll_repeat = None;
+        // A forced press ends any earlier forwarded press here, before the
+        // mode gate or a vanished popup can drop it, so that its own release
+        // can never take a stale `right_press` and reach an application.
+        if button == Button::Right && !release && force_menu {
+            client.right_press = None;
+        }
         (
             client.session_name.clone(),
             client.mode.clone(),
@@ -13952,7 +13958,8 @@ async fn handle_mouse_button(
 /// it does nothing, as does a press outside a float zoom; a tab label still
 /// answers. A press that does nothing leaves the mouse selection alone.
 ///
-/// A forwarded press is remembered, and its release goes to that pane alone.
+/// A forwarded press is remembered, and its release goes to that pane alone. A
+/// forced press is never forwarded, so its release finds nothing remembered.
 #[allow(clippy::too_many_arguments)]
 async fn right_click_target(
     client_id: u64,
@@ -24462,6 +24469,30 @@ mod popup_tests {
             !output_has(&rig, left, &["<2;"], 1000).await,
             "neither half reached the app"
         );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_forced_press_still_ends_a_stale_forwarded_press() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, _middle, _right) = three_panes(&rig, dir.path()).await;
+        track_mouse(&rig, left).await;
+        rig.drain();
+
+        right(&rig, 5, 10, false, false).await;
+        assert_eq!(rig.clients.lock().await[&CLIENT].right_press, Some(left));
+        rig.clients.lock().await.get_mut(&CLIENT).unwrap().mode = COPY_MODE.to_string();
+        right(&rig, 5, 10, true, false).await;
+        right_as(&rig, 5, 10, false, false, true).await;
+        rig.clients.lock().await.get_mut(&CLIENT).unwrap().mode = "NORMAL".to_string();
+        right_as(&rig, 5, 10, true, false, true).await;
+
+        assert!(
+            !output_has(&rig, left, &["<2;5;10m"], 1500).await,
+            "no release reached the app"
+        );
+        assert!(menus(&rig.drain()).is_empty());
         rig.finish().await;
     }
 
