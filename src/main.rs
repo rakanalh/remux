@@ -2112,24 +2112,26 @@ impl ResizeDrag {
         at: (u16, u16),
         (tc, tr): (u16, u16),
         foreground: ConnId,
-    ) -> Self {
+    ) -> Option<Self> {
         let persisted_at_press = crate::client::sidebar_state::SidebarState::from_chrome(chrome);
         let panels_at_press = chrome.panel_rects(tc, tr);
+        // A rule drag without the rescale would set two weights to cell
+        // counts beside weights that are not, which moves every other panel.
         let weights_at_press = match target {
             ResizeTarget::PanelRule { sidebar, .. } => {
-                chrome.rescale_weights_to_cells(sidebar, tc, tr)
+                Some(chrome.rescale_weights_to_cells(sidebar, tc, tr)?)
             }
             ResizeTarget::SidebarEdge { .. } => None,
         };
         log::debug!("sidebar drag: start {target:?} at ({}, {})", at.0, at.1);
-        Self {
+        Some(Self {
             gesture: crate::client::drag::DragGesture::press(target, at),
             persisted_at_press,
             weights_at_press,
             panels_at_press,
             foreground_at_press: foreground,
             resizes_sent: 0,
-        }
+        })
     }
 }
 
@@ -9400,14 +9402,15 @@ async fn run_client_loop(
                                         dismiss_popup(mgr).await?;
                                     }
                                     if let Some(handle) = resize_handle {
-                                        resize_drag = Some(ResizeDrag::press(
+                                        resize_drag = ResizeDrag::press(
                                             &mut chrome,
                                             ResizeTarget::of_handle(handle),
                                             (mouse.column, mouse.row),
                                             (tc, tr),
                                             mgr.foreground().clone(),
-                                        ));
-                                        mouse_grab = Some(MouseGrab::Resize);
+                                        );
+                                        mouse_grab =
+                                            resize_drag.as_ref().map(|_| MouseGrab::Resize);
                                         continue;
                                     }
                                     // The collapse chip and a collapsed strip were
