@@ -18201,8 +18201,6 @@ async fn build_composite(
         .map(|p| p.screen.bracketed_paste)
         .unwrap_or(false);
 
-    // The rect the floated pane answers mouse events at is its box. Its slot
-    // is empty, and a press there is outside the float.
     // What each pane's content is drawn into, for the mouse path. A floated
     // pane answers at its box, so its content is the box's interior.
     hit_regions.content = pane_rects
@@ -18219,6 +18217,8 @@ async fn build_composite(
             (id, content)
         })
         .collect();
+    // The rect the floated pane answers mouse events at is its box. Its slot
+    // is empty, and a press there is outside the float.
     if let Some((id, (rect, _))) = float {
         if let Some(entry) = pane_rects.iter_mut().find(|(pid, _)| *pid == id) {
             entry.1 = rect;
