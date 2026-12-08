@@ -493,6 +493,9 @@ impl SidebarPlugin for FilesPlugin {
         let list_height = rows.saturating_sub(note_rows as u16);
         let list_capacity = layout.visible(list_height);
 
+        if !focus.has_keyboard() {
+            self.nav.unpin();
+        }
         let top = self.nav.top_for(list_height, self.rows.len());
         for i in 0..list_capacity {
             let Some(entry) = self.rows.get(top + i) else {

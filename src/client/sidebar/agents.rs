@@ -159,6 +159,26 @@ impl AgentRow {
     }
 }
 
+/// `↑ N more`, `↓ N more` or both, for the rows outside the window; `None`
+/// when every row is shown. Longer than `width` columns, it drops the word and
+/// the spaces (`↑10 ↓13`), so that clipping at the panel edge never cuts a count.
+fn overflow_cue(above: usize, below: usize, width: usize) -> Option<String> {
+    let full = match (above, below) {
+        (0, 0) => return None,
+        (0, b) => format!("\u{2193} {b} more"),
+        (a, 0) => format!("\u{2191} {a} more"),
+        (a, b) => format!("\u{2191} {a} \u{2193} {b} more"),
+    };
+    if full.chars().count() <= width {
+        return Some(full);
+    }
+    Some(match (above, below) {
+        (0, b) => format!("\u{2193}{b}"),
+        (a, 0) => format!("\u{2191}{a}"),
+        (a, b) => format!("\u{2191}{a} \u{2193}{b}"),
+    })
+}
+
 /// The unread badge, `*N`, or nothing when there is no unread mail. Width 1
 /// per character on every terminal, which a panel 20 columns wide needs.
 fn badge(unread: usize) -> Option<String> {
@@ -537,7 +557,18 @@ impl SidebarPlugin for AgentsPlugin {
         let list_height = rows.saturating_sub(note_rows as u16);
         let list_capacity = layout.visible(list_height);
 
-        let top = self.nav.top_for(list_height, self.rows.len());
+        // Without the keyboard, the selection is only where the panel will
+        // resume. The focused pane's row is what the user looks for, so the
+        // window also scrolls to show it.
+        let keep = if focus.has_keyboard() {
+            None
+        } else {
+            self.nav.unpin();
+            self.current
+                .as_ref()
+                .and_then(|cur| self.rows.iter().position(|r| &r.key() == cur))
+        };
+        let top = self.nav.top_keeping(list_height, self.rows.len(), keep);
         for i in 0..list_capacity {
             let Some(row) = self.rows.get(top + i) else {
                 break;
@@ -569,9 +600,26 @@ impl SidebarPlugin for AgentsPlugin {
             Self::paint_row(&mut grid, y, row, tab_name, &look, theme);
         }
 
+        let painted = self.rows.len().saturating_sub(top).min(list_capacity);
+        // The cue uses the blank row under the header. That row is never a list
+        // row, so the cue costs no item and a click on it hits nothing.
+        let below = self.rows.len().saturating_sub(top + painted);
+        if let (Some(cue), Some(blank)) = (
+            overflow_cue(top, below, usize::from(cols.saturating_sub(layout.pad()))),
+            layout.header_rows.checked_sub(1).filter(|&y| y > 0),
+        ) {
+            draw_text(
+                &mut grid,
+                layout.pad(),
+                blank as u16,
+                &cue,
+                theme.sidebar_dim_fg.clone(),
+                bg.clone(),
+            );
+        }
+
         // Directly under the last row when the list is short, and at the bottom
         // of the panel when it is not -- either way, on screen.
-        let painted = self.rows.len().saturating_sub(top).min(list_capacity);
         for (n, note) in notes.iter().take(note_rows).enumerate() {
             let y = (layout.header_rows + painted * layout.row_height + n) as u16;
             draw_text(
@@ -1724,6 +1772,224 @@ mod tests {
             rows[3].contains("s10"),
             "the selection must be on screen, got {rows:?}"
         );
+    }
+
+    // -- overflow ------------------------------------------------------------
+    //
+    // A 24-row panel holds the two header rows and eleven two-line items, so
+    // thirteen agents overflow it by two.
+
+    fn thirteen_remote_agents() -> AgentsPlugin {
+        let mut p = AgentsPlugin::new();
+        p.on_event(&push(
+            remote("macbook"),
+            (1..=13)
+                .map(|i| agent(i, "claude", &format!("s{i:02}"), AgentState::Idle))
+                .collect(),
+        ));
+        p
+    }
+
+    fn press_j(p: &mut AgentsPlugin, times: usize) {
+        for _ in 0..times {
+            p.on_key(key(KeyCode::Char('j')));
+        }
+    }
+
+    fn painted_as(p: &AgentsPlugin, focus: PanelFocus, rows: u16) -> Vec<String> {
+        painted_wide(p, focus, 24, rows)
+    }
+
+    fn painted_wide(p: &AgentsPlugin, focus: PanelFocus, cols: u16, rows: u16) -> Vec<String> {
+        let theme = CompositorTheme::default();
+        p.render(cols, rows, focus, &theme)
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|c| c.c)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_unfocused_panel_scrolls_the_focused_panes_row_into_view() {
+        let mut p = thirteen_remote_agents();
+        press_j(&mut p, 5);
+        p.on_event(&focus(remote("macbook"), Some(13)));
+        let (_, marked) = current_bar(&p, 24, 23, false);
+        assert_eq!(
+            marked, 1,
+            "the focused pane's row is below the selection's window and must still be shown"
+        );
+        assert_eq!(
+            p.nav.selected(),
+            5,
+            "showing it must not move the selection"
+        );
+        let lines = painted_as(&p, PanelFocus::Remembered, 24);
+        assert!(
+            lines.iter().any(|l| l.contains("s06")),
+            "the selection still fits beside it: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_focused_panel_scrolls_by_its_selection_alone() {
+        let mut p = thirteen_remote_agents();
+        press_j(&mut p, 5);
+        p.on_event(&focus(remote("macbook"), Some(13)));
+        let (_, marked) = current_bar(&p, 24, 23, true);
+        assert_eq!(marked, 0, "j/k must not be dragged to the focused pane");
+        assert_eq!(banded_rows(&p, true, 24), vec![12, 13]);
+    }
+
+    #[test]
+    fn an_overflowing_list_says_how_many_rows_are_below() {
+        let p = thirteen_remote_agents();
+        assert_eq!(
+            painted_as(&p, PanelFocus::Inactive, 24)[1],
+            " \u{2193} 2 more"
+        );
+    }
+
+    #[test]
+    fn a_list_scrolled_to_the_end_says_how_many_rows_are_above() {
+        let mut p = thirteen_remote_agents();
+        p.on_key(key(KeyCode::Char('G')));
+        assert_eq!(
+            painted_as(&p, PanelFocus::Keyboard, 24)[1],
+            " \u{2191} 2 more"
+        );
+    }
+
+    #[test]
+    fn a_list_scrolled_to_the_middle_counts_both_ways() {
+        let mut p = thirteen_remote_agents();
+        press_j(&mut p, 11);
+        assert_eq!(
+            painted_as(&p, PanelFocus::Keyboard, 24)[1],
+            " \u{2191} 1 \u{2193} 1 more"
+        );
+    }
+
+    #[test]
+    fn a_list_that_fits_shows_no_cue() {
+        let p = plugin_with(3);
+        assert_eq!(painted_as(&p, PanelFocus::Inactive, 24)[1], "");
+    }
+
+    #[test]
+    fn a_cue_too_wide_for_the_panel_drops_its_words() {
+        let mut p = AgentsPlugin::new();
+        p.on_event(&push(
+            remote("macbook"),
+            (1..=34)
+                .map(|i| agent(i, "claude", &format!("s{i:02}"), AgentState::Idle))
+                .collect(),
+        ));
+        press_j(&mut p, 20);
+        assert_eq!(
+            painted_as(&p, PanelFocus::Keyboard, 24)[1],
+            " \u{2191} 10 \u{2193} 13 more"
+        );
+        assert_eq!(
+            painted_wide(&p, PanelFocus::Keyboard, 12, 24)[1],
+            " \u{2191}10 \u{2193}13"
+        );
+    }
+
+    /// A click gives the panel the keyboard, and a panel with the keyboard
+    /// scrolls by its selection. The window the user clicked in must not move
+    /// under the pointer, or the second click of a double click lands on
+    /// another row.
+    #[test]
+    fn a_click_in_the_scrolled_window_keeps_the_window_in_place() {
+        let mut p = thirteen_remote_agents();
+        p.on_event(&focus(remote("macbook"), Some(13)));
+        let before = painted_as(&p, PanelFocus::Remembered, 24);
+        let y = before
+            .iter()
+            .position(|l| l.ends_with("s03 \u{b7} 0"))
+            .unwrap_or_else(|| panic!("the window does not start at s03: {before:?}"));
+        assert_eq!(y, 2, "{before:?}");
+        let down = MouseEventKind::Down(MouseButton::Left);
+        assert_eq!(p.on_mouse(0, y as u16, down), PluginAction::Redraw);
+        let after = painted_as(&p, PanelFocus::Keyboard, 24);
+        assert_eq!(after, before, "the window moved under the pointer");
+        match p.on_mouse(0, y as u16, down) {
+            PluginAction::JumpTo(JumpTarget::Pane { pane_id, .. }) => assert_eq!(pane_id, 3),
+            other => panic!("the second click did not jump to s03: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_right_click_in_the_scrolled_window_keeps_the_window_in_place() {
+        let mut p = thirteen_remote_agents();
+        p.on_event(&focus(remote("macbook"), Some(13)));
+        let before = painted_as(&p, PanelFocus::Remembered, 24);
+        assert!(!p.context_menu(0, 2).is_empty());
+        assert_eq!(painted_as(&p, PanelFocus::Keyboard, 24), before);
+    }
+
+    #[test]
+    fn after_a_click_the_keys_scroll_from_the_window_that_was_clicked() {
+        let mut p = thirteen_remote_agents();
+        p.on_event(&focus(remote("macbook"), Some(13)));
+        let _ = painted_as(&p, PanelFocus::Remembered, 24);
+        let down = MouseEventKind::Down(MouseButton::Left);
+        p.on_mouse(0, 2, down);
+        let _ = painted_as(&p, PanelFocus::Keyboard, 24);
+        p.on_key(key(KeyCode::Char('j')));
+        let lines = painted_as(&p, PanelFocus::Keyboard, 24);
+        assert!(
+            lines[2].ends_with("s03 \u{b7} 0"),
+            "one j inside the window must not scroll it: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn leaving_the_panel_drops_the_clicked_window() {
+        let mut p = thirteen_remote_agents();
+        p.on_event(&focus(remote("macbook"), Some(13)));
+        let _ = painted_as(&p, PanelFocus::Remembered, 24);
+        p.on_mouse(0, 2, MouseEventKind::Down(MouseButton::Left));
+        let _ = painted_as(&p, PanelFocus::Keyboard, 24);
+        let _ = painted_as(&p, PanelFocus::Remembered, 24);
+        p.on_key(key(KeyCode::Char('j')));
+        let lines = painted_as(&p, PanelFocus::Keyboard, 24);
+        assert!(
+            lines[2].ends_with("s01 \u{b7} 0"),
+            "a keyboard entry scrolls by the selection alone: {lines:?}"
+        );
+    }
+
+    /// A guard, not evidence for the cue: the row under the header was never a
+    /// list row, so this passes with or without a cue drawn on it. It fails if
+    /// a later change makes the cue's row selectable.
+    #[test]
+    fn the_cue_row_is_not_a_list_row() {
+        let mut p = thirteen_remote_agents();
+        let _ = painted_as(&p, PanelFocus::Keyboard, 24);
+        let down = MouseEventKind::Down(MouseButton::Left);
+        assert_eq!(p.on_mouse(0, 1, down), PluginAction::None);
+        assert_eq!(p.nav.selected(), 0);
+    }
+
+    #[test]
+    fn a_click_lands_on_the_row_the_unfocused_window_shows() {
+        let mut p = thirteen_remote_agents();
+        p.on_event(&focus(remote("macbook"), Some(13)));
+        let lines = painted_as(&p, PanelFocus::Inactive, 24);
+        let y = lines
+            .iter()
+            .position(|l| l.contains("s13"))
+            .unwrap_or_else(|| panic!("the focused row is not painted: {lines:?}"));
+        let down = MouseEventKind::Down(MouseButton::Left);
+        assert_eq!(p.on_mouse(0, y as u16, down), PluginAction::Redraw);
+        assert_eq!(p.rows[p.nav.selected()].entry.pane_id, 13);
     }
 
     fn plugin_with(n: u64) -> AgentsPlugin {

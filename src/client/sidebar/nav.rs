@@ -183,6 +183,20 @@ pub fn scroll_offset_in(layout: ListLayout, selected: usize, rows: u16) -> usize
     }
 }
 
+/// The window start nearest to `top` that shows item `item`, in a window of
+/// `capacity` items.
+fn scroll_to(top: usize, item: usize, capacity: usize) -> usize {
+    if capacity == 0 {
+        top
+    } else if item < top {
+        item
+    } else if item >= top + capacity {
+        item + 1 - capacity
+    } else {
+        top
+    }
+}
+
 /// What a click at a panel-local row means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
@@ -338,6 +352,11 @@ pub struct NavList {
     /// resolve a click on that something else to whatever row index happened to
     /// sit at the same offset.
     last_shown: Cell<usize>,
+    /// The window a click landed in, kept while the panel holds the keyboard
+    /// that the click gave it. Without it, the paint after the click scrolls by
+    /// the selection alone, the rows move under the pointer, and the second
+    /// click of a double click lands on another row.
+    pinned_top: Cell<Option<usize>>,
     layout: ListLayout,
 }
 
@@ -347,6 +366,7 @@ impl Default for NavList {
             selected: 0,
             last_top: Cell::new(0),
             last_shown: Cell::new(0),
+            pinned_top: Cell::new(None),
             layout: ListLayout::PLAIN,
         }
     }
@@ -389,8 +409,24 @@ impl NavList {
     /// The window start for a panel `rows` tall holding `len` rows, recording
     /// what this paint will show for [`NavList::hit`].
     pub fn top_for(&self, rows: u16, len: usize) -> usize {
-        let top = scroll_offset_in(self.layout, self.selected, rows);
+        self.top_keeping(rows, len, None)
+    }
+
+    /// [`NavList::top_for`], scrolled further when needed so that item `keep`
+    /// is also in the window. The window moves only as far as `keep` needs, so
+    /// the selection stays visible whenever both fit.
+    pub fn top_keeping(&self, rows: u16, len: usize, keep: Option<usize>) -> usize {
         let capacity = self.layout.visible(rows);
+        let mut top = match self.pinned_top.get() {
+            Some(pinned) => scroll_to(pinned, self.selected, capacity),
+            None => scroll_offset_in(self.layout, self.selected, rows),
+        };
+        if let Some(keep) = keep.filter(|&k| k < len) {
+            top = scroll_to(top, keep, capacity);
+        }
+        if self.pinned_top.get().is_some() {
+            self.pinned_top.set(Some(top));
+        }
         self.last_top.set(top);
         self.last_shown.set(len.saturating_sub(top).min(capacity));
         top
@@ -425,13 +461,31 @@ impl NavList {
     /// cursor moved onto it. [`NavList::hit`] paired with [`pick_row`].
     pub fn pick(&mut self, y: u16, len: usize) -> Option<usize> {
         let hit = self.hit(y, len);
+        if hit != Hit::Nothing {
+            self.pin_window();
+        }
         pick_row(hit, &mut self.selected)
+    }
+
+    /// Keep the last painted window until [`NavList::unpin`].
+    fn pin_window(&self) {
+        self.pinned_top.set(Some(self.last_top.get()));
+    }
+
+    /// Drop the window a click pinned, so that a later keyboard entry scrolls by
+    /// the selection alone. A panel calls this when it paints without the
+    /// keyboard.
+    pub fn unpin(&self) {
+        self.pinned_top.set(None);
     }
 
     /// Resolve a click at panel-local row `y`, move the cursor, and say what is
     /// left to do. [`NavList::hit`] paired with [`action_for_hit`].
     pub fn click(&mut self, y: u16, len: usize) -> HitOutcome {
         let hit = self.hit(y, len);
+        if hit != Hit::Nothing {
+            self.pin_window();
+        }
         action_for_hit(hit, &mut self.selected)
     }
 

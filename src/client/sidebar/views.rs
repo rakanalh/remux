@@ -184,6 +184,9 @@ impl SidebarPlugin for ViewsPlugin {
             );
             return grid;
         }
+        if !focus.has_keyboard() {
+            self.nav.unpin();
+        }
         let top = self.nav.top_for(rows, self.rows.len());
         for i in 0..layout.visible(rows) {
             let Some(row) = self.rows.get(top + i) else {
