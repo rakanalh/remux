@@ -5377,6 +5377,15 @@ struct PaneData {
     /// exactly the tab an agents panel most needs to be right about, so it
     /// cannot be the source for this.
     last_output: std::time::Instant,
+    /// When output that counts as the agent working last reached this pane:
+    /// [`Self::last_output`] without the output that answers a mouse event
+    /// remux forwarded ([`crate::server::agents::output_is_work`]). The agent
+    /// classifier reads this clock and nothing else does.
+    last_work_output: std::time::Instant,
+    /// When remux last forwarded mouse input to this pane: a mouse report, or
+    /// the arrow keys the wheel sends to an alternate screen. Set only by
+    /// [`write_mouse_to_pane`] and [`write_wheel_keys_to_pane`].
+    last_mouse_input: Option<std::time::Instant>,
     /// The last agent verdict LOGGED for this pane: its state and its
     /// sample-independent reason.
     ///
@@ -8049,14 +8058,14 @@ entries={} error={:?} truncated={}",
                     log::debug!(
                         "server: ScrollPane->app client_id={client_id} pane_id={pane_id} sgr={sgr} up={up} col={col} row={row}"
                     );
-                    return write_to_pane(panes, pane_id, &bytes).await;
+                    return write_mouse_to_pane(panes, pane_id, &bytes).await;
                 }
                 MouseRoute::AltArrows { app_cursor } => {
                     let bytes = alt_scroll_arrows(app_cursor, up, lines.max(1));
                     log::debug!(
                         "server: ScrollPane->alt-arrows client_id={client_id} pane_id={pane_id} app_cursor={app_cursor} up={up}"
                     );
-                    return write_keys_to_pane(panes, pane_id, &bytes).await;
+                    return write_wheel_keys_to_pane(panes, pane_id, &bytes).await;
                 }
                 MouseRoute::Remux { .. } => {}
             }
@@ -12087,7 +12096,7 @@ fn pane_verdict(
     rules.classify(
         command,
         &bottom,
-        now.saturating_duration_since(pd.last_output),
+        now.saturating_duration_since(pd.last_work_output),
     )
 }
 
@@ -12108,7 +12117,7 @@ fn submit_state(
         .classify(
             command,
             &bottom,
-            now.saturating_duration_since(pd.last_output),
+            now.saturating_duration_since(pd.last_work_output),
         )
         .state
 }
@@ -12890,28 +12899,31 @@ fn report_coords(content: Rect, x: u16, y: u16) -> (u16, u16) {
     (col, row)
 }
 
-/// Write bytes to a pane's PTY, if the pane is still alive.
-async fn write_to_pane(
-    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
-    pane_id: PaneId,
-    bytes: &[u8],
-) -> Result<()> {
-    let ps = panes.lock().await;
-    if let Some(pane_data) = ps.get(&pane_id) {
-        pane_data.send_input(bytes);
-    }
-    Ok(())
-}
-
-/// [`write_to_pane`] for bytes that stand in for keys a person pressed: the
-/// wheel's arrow keys edit an agent's input line exactly as typed arrows do,
-/// so they arm the typing guard. A mouse report is not a key and does not.
-async fn write_keys_to_pane(
+/// Write a mouse report to a pane's PTY, if the pane is still alive. Every
+/// mouse report remux forwards goes through here, so that the output the
+/// program prints in reply is not read as an agent working.
+async fn write_mouse_to_pane(
     panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
     pane_id: PaneId,
     bytes: &[u8],
 ) -> Result<()> {
     if let Some(pane_data) = panes.lock().await.get_mut(&pane_id) {
+        pane_data.last_mouse_input = Some(std::time::Instant::now());
+        pane_data.send_input(bytes);
+    }
+    Ok(())
+}
+
+/// [`write_mouse_to_pane`] for the arrow keys the wheel sends to an alternate
+/// screen. They edit an agent's input line exactly as typed arrows do, so they
+/// also arm the typing guard. A mouse report is not a key and does not.
+async fn write_wheel_keys_to_pane(
+    panes: &Arc<Mutex<HashMap<PaneId, PaneData>>>,
+    pane_id: PaneId,
+    bytes: &[u8],
+) -> Result<()> {
+    if let Some(pane_data) = panes.lock().await.get_mut(&pane_id) {
+        pane_data.last_mouse_input = Some(std::time::Instant::now());
         pane_data.send_human_input(bytes);
     }
     Ok(())
@@ -12983,7 +12995,7 @@ async fn forward_button_as(
     log::debug!(
         "server: mouse->app pane_id={pane_id} button={button:?} phase={phase:?} sgr={sgr} col={col} row={row}"
     );
-    write_to_pane(panes, pane_id, &bytes).await
+    write_mouse_to_pane(panes, pane_id, &bytes).await
 }
 
 /// Apply a scroll delta to this client's offset into ONE pane, clamp it to the
@@ -13386,7 +13398,7 @@ async fn handle_mouse_scroll(
             log::debug!(
                 "server: MouseScroll->app client_id={client_id} pane_id={target_pane} sgr={sgr} up={up} col={col} row={row}"
             );
-            write_to_pane(panes, target_pane, &bytes).await
+            write_mouse_to_pane(panes, target_pane, &bytes).await
         }
         MouseRoute::AltArrows { app_cursor } => {
             // Alternate-scroll fallback: three arrow keys per wheel notch.
@@ -13394,7 +13406,7 @@ async fn handle_mouse_scroll(
             log::debug!(
                 "server: MouseScroll->alt-arrows client_id={client_id} pane_id={target_pane} app_cursor={app_cursor} up={up}"
             );
-            write_keys_to_pane(panes, target_pane, &bytes).await
+            write_wheel_keys_to_pane(panes, target_pane, &bytes).await
         }
         MouseRoute::Remux { .. } => {
             // Plain shell: preserve remux's own scrollback scroll (delta ±3).
@@ -16385,6 +16397,8 @@ async fn spawn_pane(
             forwarding_started: false,
             streamed_session_visible: false,
             last_output: std::time::Instant::now(),
+            last_work_output: std::time::Instant::now(),
+            last_mouse_input: None,
             agent_verdict: None,
             last_human_input: None,
             typing: None,
@@ -19414,6 +19428,12 @@ async fn start_forwarding_for_pane(
                                     fg_changed |= note_transition(pane_id, t);
                                 }
                                 pane_data.last_output = now;
+                                if crate::server::agents::output_is_work(
+                                    now,
+                                    pane_data.last_mouse_input,
+                                ) {
+                                    pane_data.last_work_output = now;
+                                }
                                 let retitled = pane_data.settle_title(pane_id, now);
                                 let refresh = pane_data.names_to_refresh(now, fg_changed);
                                 // Output is what makes an agent `Working`, and
@@ -25072,9 +25092,7 @@ mod popup_tests {
     /// Start `cat -v` in `pane`, which prints the escape bytes it is sent, and
     /// mark the pane as an application that asked for SGR mouse reports.
     async fn track_mouse(rig: &Rig, pane: PaneId) {
-        write_to_pane(&rig.panes, pane, b"cat -v\n")
-            .await
-            .expect("write");
+        rig.panes.lock().await[&pane].send_input(b"cat -v\n");
         assert!(
             output_has(rig, pane, &["cat -v"], 5000).await,
             "shell echoed the command"
@@ -26067,9 +26085,7 @@ mod popup_tests {
         let left = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
         let right = rig.split(dir.path()).await;
         for pane in [left, right] {
-            write_to_pane(&rig.panes, pane, b"cat -v\n")
-                .await
-                .expect("write");
+            rig.panes.lock().await[&pane].send_input(b"cat -v\n");
             assert!(output_has(&rig, pane, &["cat -v"], 5000).await);
         }
         rig.command(on_pane(left, RemuxCommand::EnterNormal)).await;

@@ -16,7 +16,8 @@
 //!   would rename every pane border in the product and that needs its own
 //!   decision.
 //! * **Classification** ([`AgentRules::classify`]) is a pure function of the
-//!   visible screen and how long ago output arrived.
+//!   visible screen and how long ago output arrived. Output that answers a
+//!   mouse event remux forwarded does not count ([`output_is_work`]).
 //!
 //! ## The classifier is stateless, and that is the whole design
 //!
@@ -43,7 +44,7 @@
 //! ring it), and with the rule above there is nothing else left for it to do.
 
 use std::os::fd::BorrowedFd;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 
@@ -586,7 +587,8 @@ impl AgentRules {
     /// Classify one agent pane. See the module docs for the precedence.
     ///
     /// `bottom` is the visible bottom of the pane's live screen, oldest first;
-    /// `since_output` is how long ago bytes last reached it.
+    /// `since_output` is how long ago bytes that count as work last reached it
+    /// (see [`output_is_work`]).
     pub fn classify(&self, command: &str, bottom: &[String], since_output: Duration) -> Verdict {
         for p in &self.patterns {
             if let Some(want) = &p.command {
@@ -721,6 +723,23 @@ fn row_text(row: &crate::screen::Row) -> String {
     s
 }
 
+/// How long after remux forwards a mouse event to a pane the pane's output is
+/// taken as the program's reply to that event rather than as work.
+///
+/// An agent that tracks the mouse repaints on every wheel notch, click and
+/// drag, so without this a person scrolling an idle agent reads as `Working`
+/// for as long as they scroll, and the client's notifier then reports a
+/// finished task. A reply is a redraw the program makes as soon as it reads
+/// the event, well inside this window even on a loaded machine. A redraw that
+/// comes later than this counts as work.
+pub const MOUSE_ECHO_WINDOW: Duration = Duration::from_millis(500);
+
+/// Whether output that reached a pane at `now` counts as the agent working,
+/// given when remux last forwarded mouse input to the pane.
+pub fn output_is_work(now: Instant, last_mouse_input: Option<Instant>) -> bool {
+    last_mouse_input.is_none_or(|at| now.saturating_duration_since(at) > MOUSE_ECHO_WINDOW)
+}
+
 /// Drop trailing spaces from a finished logical line.
 fn trim_line_end(mut s: String) -> String {
     while s.ends_with(' ') {
@@ -733,6 +752,31 @@ fn trim_line_end(mut s: String) -> String {
 mod tests {
     use super::*;
     use crate::config::agents::AgentPattern;
+
+    #[test]
+    fn output_with_no_mouse_input_ever_is_work() {
+        assert!(output_is_work(Instant::now(), None));
+    }
+
+    #[test]
+    fn output_inside_the_echo_window_is_not_work() {
+        let mouse = Instant::now();
+        assert!(!output_is_work(mouse, Some(mouse)));
+        assert!(!output_is_work(mouse + MOUSE_ECHO_WINDOW, Some(mouse)));
+    }
+
+    #[test]
+    fn output_after_the_echo_window_is_work() {
+        let mouse = Instant::now();
+        let after = mouse + MOUSE_ECHO_WINDOW + Duration::from_millis(1);
+        assert!(output_is_work(after, Some(mouse)));
+    }
+
+    #[test]
+    fn output_read_before_a_later_mouse_event_is_not_work() {
+        let now = Instant::now();
+        assert!(!output_is_work(now, Some(now + Duration::from_millis(10))));
+    }
 
     fn rules(patterns: Vec<AgentPattern>, working_ms: u64) -> AgentRules {
         AgentRules::from_config(&AgentsConfig {
