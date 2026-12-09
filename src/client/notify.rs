@@ -621,6 +621,10 @@ pub fn deliver(n: &Notification, config: &NotificationsConfig) {
         return;
     };
     let marker = marker_name(&server_identity(&n.conn), n.pane_id, n.kind);
+    let sent = format!(
+        "notify: {:?} for {:?} pane_id={} sent",
+        n.kind, n.conn, n.pane_id
+    );
     let spawned = std::thread::Builder::new()
         .name("remux-notify".to_string())
         .spawn(move || {
@@ -633,6 +637,7 @@ pub fn deliver(n: &Notification, config: &NotificationsConfig) {
                 log::debug!("notify: another client already sent {marker}");
                 return;
             }
+            log::debug!("{sent}");
             let child = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
                 .stdin(std::process::Stdio::null())
