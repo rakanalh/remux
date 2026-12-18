@@ -12,22 +12,27 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, MouseEventKind};
-use unicode_width::UnicodeWidthStr;
 
 use super::agents::overflow_cue;
 use super::nav::{self, NavKey, LIST_HEADER_ROWS};
 use super::{
-    blank_grid, draw_text, draw_text_with, fit, PanelFocus, PluginAction, PluginEvent,
-    PluginRequest, SidebarPlugin,
+    blank_grid, draw_text, draw_text_with, fit, text_columns, PanelFocus, PluginAction,
+    PluginEvent, PluginRequest, SidebarPlugin,
 };
 use crate::client::registry::ConnId;
 use crate::config::theme::CompositorTheme;
-use crate::protocol::{CellColor, ProviderQuota, QuotaState, QuotaWindow, RenderCell};
+use crate::protocol::{
+    clean_quota_text, CellColor, ProviderQuota, QuotaState, QuotaWindow, RenderCell,
+    MAX_QUOTA_WINDOWS,
+};
 
 /// The longest a shown countdown may lag behind the clock.
 const COUNTDOWN_STEP: Duration = Duration::from_secs(60);
 const PAD: u16 = 1;
 const MIN_BAR: usize = 4;
+/// A label is not cut shorter than this to make room for a bar.
+const MIN_LABEL: usize = 8;
+const MAX_PROVIDERS: usize = 8;
 /// `100%`
 const PERCENT_WIDTH: usize = 4;
 const RESET: &str = "reset";
@@ -45,6 +50,33 @@ impl Report {
         self.at
             .checked_add(Duration::from_millis(window.resets_in_ms?))
     }
+}
+
+/// A report as this client shows it. The other end may be a build that does not
+/// clean or bound what it sends.
+fn bounded(providers: &[ProviderQuota]) -> Vec<ProviderQuota> {
+    providers
+        .iter()
+        .filter_map(|p| {
+            Some(ProviderQuota {
+                name: clean_quota_text(&p.name)?,
+                plan: p.plan.as_deref().and_then(clean_quota_text),
+                state: p.state,
+                windows: p
+                    .windows
+                    .iter()
+                    .take(MAX_QUOTA_WINDOWS)
+                    .map(|w| QuotaWindow {
+                        label: clean_quota_text(&w.label).unwrap_or_else(|| "limit".into()),
+                        used_percent: w.used_percent.min(100),
+                        resets_in_ms: w.resets_in_ms,
+                    })
+                    .collect(),
+                age_ms: p.age_ms,
+            })
+        })
+        .take(MAX_PROVIDERS)
+        .collect()
 }
 
 /// One line of the panel below its header.
@@ -79,7 +111,8 @@ struct Columns {
 
 impl Columns {
     /// Fit the lines into `width` columns: the time left is dropped first, then
-    /// the bar. The label and the percent always stay.
+    /// the bar. The label and the percent always stay, but one long label is cut
+    /// rather than take the bar from every line.
     fn fit(width: usize, lines: &[Line]) -> Self {
         let windows = || {
             lines.iter().filter_map(|l| match l {
@@ -87,7 +120,7 @@ impl Columns {
                 _ => None,
             })
         };
-        let widest = |text: fn(&WindowLine) -> &str| windows().map(|w| text(w).width()).max();
+        let widest = |text: fn(&WindowLine) -> &str| windows().map(|w| text_columns(text(w))).max();
         let left = widest(|w| &w.left).unwrap_or(0);
         let expired = windows().any(|w| w.used_percent.is_none());
         // Without a column for the time left, `reset` takes the percent's.
@@ -95,6 +128,8 @@ impl Columns {
         let label = widest(|w| &w.label)
             .unwrap_or(0)
             .min(width.saturating_sub(narrow_percent + 1));
+        let beside_bar = width.saturating_sub(1 + MIN_BAR + 1 + narrow_percent);
+        let label = label.min(beside_bar.max(MIN_LABEL));
         let bar_beside = |right: usize| width.saturating_sub(label + 1 + 1 + right);
         let with_left = PERCENT_WIDTH + 1 + left;
         if left > 0 && bar_beside(with_left) >= MIN_BAR {
@@ -143,7 +178,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for word in text.split(' ') {
         match lines.last_mut() {
-            Some(line) if line.width() + 1 + word.width() <= width => {
+            Some(line) if text_columns(line) + 1 + text_columns(word) <= width => {
                 line.push(' ');
                 line.push_str(word);
             }
@@ -361,8 +396,8 @@ fn paint_line(
         Line::Text(text) => draw_text(grid, PAD, y, text, dim, bg.clone()),
         Line::Provider { name, right } => {
             draw_text_with(grid, PAD, y, name, fg, bg.clone(), true);
-            let right = fit(right, width.saturating_sub(name.width() + 1));
-            let at = x(width - right.width());
+            let right = fit(right, width.saturating_sub(text_columns(name) + 1));
+            let at = x(width - text_columns(&right));
             draw_text(grid, at, y, &right, dim, bg.clone());
         }
         Line::Window(window) => {
@@ -391,10 +426,10 @@ fn paint_line(
                 None if columns.left == 0 => RESET.to_string(),
                 None => String::new(),
             };
-            let percent_at = percent_end - percent.width().min(columns.percent);
+            let percent_at = percent_end - text_columns(&percent).min(columns.percent);
             draw_text(grid, x(percent_at), y, &percent, text_fg, bg.clone());
             if columns.left > 0 {
-                let at = width - window.left.width();
+                let at = width - text_columns(&window.left);
                 draw_text(grid, x(at), y, &window.left, dim, bg.clone());
             }
         }
@@ -457,7 +492,7 @@ impl SidebarPlugin for QuotaPlugin {
                 self.reports.insert(
                     conn.clone(),
                     Report {
-                        providers: providers.clone(),
+                        providers: bounded(providers),
                         at,
                     },
                 );
@@ -656,6 +691,81 @@ mod tests {
         }
         assert_eq!(filled(50, 10), 5);
         assert_eq!(filled(50, 0), 0);
+    }
+
+    #[test]
+    fn a_long_label_is_cut_before_the_bars_go() {
+        let quota = |label: &str| {
+            vec![provider(
+                "Claude",
+                QuotaState::Ready,
+                vec![window("5h", 50, Some(7800)), window(label, 50, Some(7800))],
+            )]
+        };
+        let (p, at) = panel(ConnId::Local, quota("week A very long model n"));
+        for cols in 19..=40 {
+            let rows = painted_at(&p, cols, 5, at);
+            assert!(rows[3].contains('\u{2588}'), "{cols}: {}", rows[3]);
+            assert!(rows[4].starts_with(" week A v"), "{cols}: {}", rows[4]);
+            assert!(rows[4].contains("50%"), "{cols}: {}", rows[4]);
+        }
+        let (p, at) = panel(ConnId::Local, quota("week Opus"));
+        let rows = painted_at(&p, 15, 5, at);
+        assert!(rows[4].starts_with(" week Opu"), "{}", rows[4]);
+    }
+
+    /// Text whose width as a string is not the sum of its characters' widths.
+    fn odd_texts() -> [String; 2] {
+        ["\u{1b}".repeat(60), "\u{260e}\u{fe0f}".repeat(40)]
+    }
+
+    #[test]
+    fn odd_text_from_a_remote_is_cleaned_when_it_arrives() {
+        for text in odd_texts() {
+            let mut quota = provider(&text, QuotaState::Ready, vec![window(&text, 250, None)]);
+            quota.plan = Some(text.clone());
+            let mut named = quota.clone();
+            named.name = "a\u{202e}b".into();
+            let (p, _) = panel(mini(), vec![quota, named]);
+            let kept = &p.reports[&mini()].providers;
+            assert_eq!(kept.last().unwrap().name, "ab");
+            for p in kept {
+                for text in [Some(&p.name), p.plan.as_ref(), Some(&p.windows[0].label)] {
+                    let text = text.map_or("", String::as_str);
+                    assert!(text.chars().count() <= 24, "{text:?}");
+                    assert!(!text.contains(['\u{1b}', '\u{fe0f}']), "{text:?}");
+                }
+                assert_eq!(p.windows[0].used_percent, 100);
+            }
+            painted(&p, 30, 8);
+        }
+    }
+
+    #[test]
+    fn odd_text_is_measured_as_it_is_drawn() {
+        for text in odd_texts() {
+            let (mut p, at) = panel(mini(), vec![]);
+            let mut quota = provider(&text, QuotaState::Ready, vec![window(&text, 5, Some(60))]);
+            quota.plan = Some(text.clone());
+            let mut named = quota.clone();
+            named.name = "Claude".into();
+            p.reports.get_mut(&mini()).unwrap().providers = vec![quota, named];
+            for cols in 14..=60 {
+                painted_at(&p, cols, 8, at);
+            }
+        }
+    }
+
+    #[test]
+    fn a_report_is_cut_to_a_bounded_number_of_lines() {
+        let many = provider(
+            "Claude",
+            QuotaState::Ready,
+            vec![window("5h", 1, None); 500],
+        );
+        let (p, _) = panel(mini(), vec![many; 500]);
+        let kept = &p.reports[&mini()].providers;
+        assert_eq!((kept.len(), kept[0].windows.len()), (8, 16));
     }
 
     #[test]

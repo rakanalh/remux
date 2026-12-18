@@ -1881,6 +1881,23 @@ async fn reconcile_push_subscription(
     subscribed.retain(|id| live.contains(id));
 }
 
+/// What the panels are told of a report from `src`, or `None` when that
+/// connection is gone: a report queued before a disconnect is read after the
+/// panels dropped that machine's numbers, and the account may be another one
+/// after a reconnect.
+fn quota_event(
+    src: &ConnId,
+    providers: Vec<crate::protocol::ProviderQuota>,
+    connected: &[ConnId],
+) -> Option<crate::client::sidebar::PluginEvent> {
+    connected
+        .contains(src)
+        .then(|| crate::client::sidebar::PluginEvent::Quota {
+            conn: src.clone(),
+            providers,
+        })
+}
+
 /// Keep the quota subscription on `wanted` alone, and on nobody for `None`.
 ///
 /// Never on every connection, as the other pushes are: the subscription makes
@@ -11529,11 +11546,10 @@ async fn run_client_loop(
                             src,
                             providers.len()
                         );
-                        chrome.broadcast(&crate::client::sidebar::PluginEvent::Quota {
-                            conn: src.clone(),
-                            providers,
-                        });
-                        repaint_panels!();
+                        if let Some(event) = quota_event(&src, providers, &mgr.connected_ids()) {
+                            chrome.broadcast(&event);
+                            repaint_panels!();
+                        }
                     }
                     Some(ServerMessage::DirectoryListing { path, entries, error, truncated, home }) => {
                         log::debug!(
@@ -12862,6 +12878,13 @@ async fn run_client_loop(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_quota_report_read_after_its_connection_is_gone_is_dropped() {
+        let mini = ConnId::Remote("mini".into());
+        assert!(quota_event(&mini, vec![], &[ConnId::Local, mini.clone()]).is_some());
+        assert!(quota_event(&mini, vec![], &[ConnId::Local]).is_none());
+    }
+
     #[test]
     fn menu_forced_follows_the_configured_modifier_only() {
         use crate::config::MenuModifier;

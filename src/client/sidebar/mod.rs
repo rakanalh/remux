@@ -472,9 +472,17 @@ fn icon_style(cfg: &PanelConfig) -> IconStyle {
     })
 }
 
+/// How many columns [`draw_text`] gives `text`, and what [`fit`] counts. Not the
+/// width of the string as a whole, where a variation selector or a joiner can
+/// change the width of its neighbours.
+pub fn text_columns(text: &str) -> usize {
+    text.chars()
+        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+        .sum()
+}
+
 /// `text` cut to at most `width` display columns.
 pub fn fit(text: &str, width: usize) -> String {
-    use unicode_width::UnicodeWidthChar;
     let mut used = 0;
     text.chars()
         .take_while(|&c| {
