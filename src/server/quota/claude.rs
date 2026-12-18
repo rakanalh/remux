@@ -90,10 +90,12 @@ fn window(label: String, limit: &Value, now: SystemTime) -> Option<Window> {
 
 fn label_of(limit: &Value) -> Option<String> {
     let kind = limit.get("kind")?.as_str()?;
+    let weekly =
+        kind.starts_with("weekly") || limit.get("group").and_then(Value::as_str) == Some("weekly");
     let label = match kind {
         "session" => "5h".to_string(),
         "weekly_all" => "week".to_string(),
-        _ if kind.starts_with("weekly") => match scope_name(limit.get("scope")) {
+        _ if weekly => match scope_name(limit.get("scope")) {
             Some(name) => format!("week {name}"),
             None => "week".to_string(),
         },
@@ -102,15 +104,20 @@ fn label_of(limit: &Value) -> Option<String> {
     clean(&label)
 }
 
-/// The name of what a scoped limit covers: the scope itself when it is text,
-/// else the display name of its model, else its own.
+/// The name of what a scoped limit covers. No reply with a scoped limit has
+/// been recorded, so every place a name may plausibly be is tried.
 fn scope_name(scope: Option<&Value>) -> Option<&str> {
     let scope = scope?;
-    scope
-        .as_str()
-        .or_else(|| scope.get("model")?.get("display_name")?.as_str())
-        .or_else(|| scope.get("display_name")?.as_str())
-        .filter(|name| !name.trim().is_empty())
+    [
+        "",
+        "/display_name",
+        "/name",
+        "/model/display_name",
+        "/model",
+    ]
+    .into_iter()
+    .filter_map(|place| scope.pointer(place)?.as_str())
+    .find(|name| !name.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -119,6 +126,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// The `session` and `weekly_all` entries have the shape of a recorded
+    /// reply. The scoped and unknown ones are hypothetical.
     const LIMITS: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"2","response":{"session":{"total_cost_usd":0},"subscription_type":"max","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":99,"resets_at":null},"limits":[{"kind":"session","percent":31.7,"resets_at":"2027-01-15T10:10:00.123456+00:00","scope":null},{"kind":"weekly_all","percent":92,"resets_at":"2027-01-18T08:00:00Z"},{"kind":"weekly_scoped","percent":5,"resets_at":null,"scope":{"model":{"id":null,"display_name":"Opus"}}},{"kind":"weekly_scoped","percent":6,"scope":null},{"kind":"monthly_thing","percent":1}]}}}}"#;
 
     const PLAIN: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"2","response":{"subscription_type":"pro","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":12.0,"resets_at":"2027-01-15T09:00:00Z"},"seven_day":{"utilization":40,"resets_at":"2027-01-15T11:00:00+02:00"},"seven_day_opus":null}}}}"#;
@@ -218,6 +227,24 @@ mod tests {
             ),
             Some(Err(QuotaError::Unreadable))
         );
+    }
+
+    #[test]
+    fn a_scoped_weekly_limit_is_named_wherever_the_name_is() {
+        for (limit, want) in [
+            (r#""kind":"weekly_x","scope":"Opus""#, "week Opus"),
+            (r#""kind":"weekly_x","scope":{"name":"Opus"}"#, "week Opus"),
+            (r#""kind":"weekly_x","scope":{"model":"Opus"}"#, "week Opus"),
+            (r#""kind":"x","group":"weekly","scope":{"id":1}"#, "week"),
+        ] {
+            let usage = format!(r#"{{"rate_limits":{{"limits":[{{{limit},"percent":1}}]}}}}"#);
+            match reply(&usage) {
+                Some(Ok(Reading::Limits { windows, .. })) => {
+                    assert_eq!(windows[0].label, want, "{limit}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]
