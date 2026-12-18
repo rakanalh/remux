@@ -11,7 +11,9 @@ local        the panel names `local` and shows its plan, percents, bars and
              times.
 tab_switch   the foreground moves to a tab of `mini` and back.
 view_cells   the same by moving the focus between two cells of a View, with the
-             foreground on `local` throughout.
+             foreground on `local` throughout. Then with mini's server stopped:
+             its cached report normally comes so fast that it would hide local
+             numbers shown under mini's name.
 hidden       no CLI runs while the sidebar is hidden, one does when it is shown,
              and hiding it unsubscribes.
 lost         the remote drops while its cell is focused: `not connected` and no
@@ -26,6 +28,7 @@ expired      a window past its reset loses its percent with no input at all.
 Run from the repo root:  python3 tests/pty/sidebar_quota.py [case ...]
 """
 import os
+import signal
 import sys
 import time
 
@@ -245,6 +248,12 @@ def case_view_cells():
         rig.shows("mini", f"turn {turn}: mini's cell shows mini")
         rig.t.send(b"\x1bh", 0.1)
         rig.shows("local", f"turn {turn}: back on the local cell")
+    rig.remote.proc.send_signal(signal.SIGSTOP)
+    try:
+        rig.t.send(b"\x1bl", 0.1)
+        rig.shows("mini", "mini's server is stopped: its numbers come from the panel")
+    finally:
+        rig.remote.proc.send_signal(signal.SIGCONT)
     check(VIEW in rig.t.cell_rows()[-1], "view_cells: the View is still up")
     rig.finish()
 
