@@ -45,11 +45,14 @@ pub fn opencode_config_dir(home: &Path) -> PathBuf {
     opencode_config_dir_with(home, var)
 }
 
-fn claude_config_dir_with(home: &Path, var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+pub(crate) fn claude_config_dir_with(
+    home: &Path,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> PathBuf {
     absolute(var("CLAUDE_CONFIG_DIR")).unwrap_or_else(|| home.join(".claude"))
 }
 
-fn codex_home_with(home: &Path, var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+pub(crate) fn codex_home_with(home: &Path, var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
     absolute(var("CODEX_HOME")).unwrap_or_else(|| home.join(".codex"))
 }
 

@@ -27,27 +27,27 @@ The server on each machine runs that machine's own CLI. Observed on 2026-12-19 w
 | | Claude | Codex |
 |---|---|---|
 | Command | `claude -p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config --setting-sources "" --no-session-persistence` | `codex app-server` |
-| Request | control requests `initialize` (id `1`), `get_usage` (id `2`) | `initialize`, `initialized`, `account/rateLimits/read` (id 2) |
+| Request | control requests `initialize` (id `1`), `get_usage` with `skip_behaviors: true` (id `2`) | `initialize`, `initialized`, `account/rateLimits/read` (id 2) |
 | Limits | `rate_limits.limits[]`, else `five_hour` / `seven_day` | `rateLimits.primary`, `rateLimits.secondary` |
 | Plan | `subscription_type` | `planType` |
 | Signed out | success, with `rate_limits_available: false`, `subscription_type: null` | error, `... authentication required to read rate limits` |
 
-Neither call makes a model request. Claude's flags keep user hooks, plugins and MCP servers from starting and leave no session file. Claude's request is **undocumented**, so every field is optional to the parser, and a reply it cannot read is `Failed`, never a made-up number.
+Neither call makes a model request. Claude's flags keep user hooks, plugins and MCP servers from starting and leave no session file. `skip_behaviors` is the CLI's own option for a usage meter: without it the CLI reads every transcript of the last seven days to build an analysis the panel does not show. Claude's request is **undocumented**, so every field is optional to the parser, and a reply it cannot read is `Failed`, never a made-up number.
 
 Both CLIs create their config directory when it is missing. A provider is therefore run only if its config directory already exists (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`). The check is existence only.
 
 ### Labels
 
 - Claude: `session` is `5h`, `weekly_all` is `week`. Any other weekly limit is `week <scope name>` when a name can be read, else `week`. An unknown kind shows the kind itself.
-- Codex: from `windowDurationMins`, never from the position. `10080` is `week`, whole days are `Nd`, whole hours are `Nh`, else `Nm`. A free plan has one `30d` window.
+- Codex: from `windowDurationMins`, never from the position. `10080` is `week`, whole days are `Nd`, whole hours are `Nh`, else `Nm`; a window with no length is `limit`. A free plan has one `30d` window.
 - Labels and plan names come from outside: control characters are removed and the length is capped at 24 characters.
 
 ## Finding and running the CLI
 
 A daemon started over ssh, or from a macOS GUI, has a thin `PATH`, and an nvm-installed `codex` is a `node` script, so both programs must be found. The rule is **what a new pane's shell would see**:
 
-1. Run `$SHELL -l -i -c` once, printing its environment between two markers. Take only `PATH`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. Never log the output.
-2. It runs with no terminal, stdin on `/dev/null`, a 5 s limit, and placeholder `REMUX_SESSION`/`REMUX_PANE`, so an rc file that starts remux only outside remux does not start it here.
+1. Run `<shell> -l -i -c` once, where the shell is the one a new pane runs (`[general] default_shell`, else `$SHELL`), printing its environment between two markers. Take only `PATH`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. Never log the output.
+2. It runs with no terminal, stdin on `/dev/null`, a 5 s limit, and `REMUX=1` with placeholder `REMUX_SESSION`/`REMUX_PANE`, so an rc file that starts remux only outside remux does not start it here.
 3. If it fails, use the server's own environment. The answer is cached for the server's life. A manual refresh asks again.
 
 Each CLI run:
