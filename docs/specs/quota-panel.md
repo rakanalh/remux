@@ -68,7 +68,7 @@ A daemon started over ssh, or from a macOS GUI, has a thin `PATH`, and an nvm-in
 
 1. Run `<shell> -l -i -c` once, where the shell is the one a new pane runs (`[general] default_shell`, else `$SHELL`), printing its environment between two markers. Take only `PATH`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. Never log the output.
 2. It runs with no terminal, stdin on `/dev/null`, a 5 s limit, and `REMUX=1` with placeholder `REMUX_SESSION`/`REMUX_PANE`, so an rc file that starts remux only outside remux does not start it here.
-3. If it gives no answer in time, use the server's own environment for this round and ask again in the next one. An answer is cached for the server's life. A manual refresh asks again.
+3. If it gives no answer in time, use its last answer, or the server's own environment while there is none, for this round and ask again in the next one. An answer is cached for the server's life. A manual refresh asks again.
 
 Each CLI run:
 

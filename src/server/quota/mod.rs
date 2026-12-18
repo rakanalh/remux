@@ -304,10 +304,13 @@ enum Outcome {
 
 /// The environment the CLIs run in, as last asked of the shell.
 struct ShellEnv {
-    /// `None` when the shell is to be asked.
+    /// The shell's last answer, or the server's own environment while it never
+    /// gave one.
     env: Option<Arc<CliEnv>>,
-    /// Whether the shell answered last time. If not, `env` is the server's own
-    /// environment, which serves one round only.
+    /// Whether the next run asks the shell.
+    ask: bool,
+    /// Whether the shell answered last time. If not, `env` serves one round
+    /// and the next one asks again.
     answered: bool,
 }
 
@@ -329,6 +332,7 @@ impl Quota {
             wake: tokio::sync::Notify::new(),
             env: tokio::sync::Mutex::new(ShellEnv {
                 env: None,
+                ask: true,
                 answered: true,
             }),
         }
@@ -366,7 +370,7 @@ impl Quota {
         // Held only while a run asks the shell, and that run's answer is then
         // as new as a second one would be.
         if let Ok(mut env) = self.env.try_lock() {
-            env.env = None;
+            env.ask = true;
         }
         self.wake.notify_one();
     }
@@ -385,9 +389,7 @@ impl Quota {
             // A login that was slow once must not leave the CLIs unfound. While
             // a run asks the shell the lock is taken, and its answer is new.
             if let Ok(mut env) = self.env.try_lock() {
-                if !env.answered {
-                    env.env = None;
-                }
+                env.ask |= !env.answered;
             }
         }
         due
@@ -404,19 +406,29 @@ impl Quota {
 
     async fn cli_env(&self, shell: &OsStr, limits: run::Limits) -> Arc<CliEnv> {
         let mut cached = self.env.lock().await;
-        if let Some(env) = &cached.env {
+        if let Some(env) = cached.env.as_ref().filter(|_| !cached.ask) {
             return Arc::clone(env);
         }
         let from_shell = CliEnv::of_shell(shell, limits).await;
         let answered = from_shell.is_some();
         if cached.answered && !answered {
             log::warn!(
-                "quota: the login shell did not report its environment; using the server's own"
+                "quota: the login shell did not report its environment; using {}",
+                if cached.env.is_some() {
+                    "its last answer"
+                } else {
+                    "the server's own"
+                }
             );
         }
-        let env = Arc::new(from_shell.unwrap_or_else(CliEnv::of_server));
+        let env = match (from_shell, cached.env.take()) {
+            (Some(new), _) => Arc::new(new),
+            (None, Some(last)) => last,
+            (None, None) => Arc::new(CliEnv::of_server()),
+        };
         *cached = ShellEnv {
             env: Some(Arc::clone(&env)),
+            ask: false,
             answered,
         };
         env
@@ -540,6 +552,18 @@ mod tests {
         assert!(
             Arc::ptr_eq(&answered, &ask("/nonexistent/shell").await),
             "an answer is kept"
+        );
+
+        quota.entries()[0].schedule = Schedule::default();
+        quota.refresh();
+        assert!(
+            Arc::ptr_eq(&answered, &ask("/nonexistent/shell").await),
+            "a refresh without an answer keeps the last one"
+        );
+        next_round();
+        assert!(
+            !Arc::ptr_eq(&answered, &ask("/bin/sh").await),
+            "and the next round asks again"
         );
     }
 

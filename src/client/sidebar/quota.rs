@@ -129,7 +129,11 @@ impl Columns {
             .unwrap_or(0)
             .min(width.saturating_sub(narrow_percent + 1));
         let beside_bar = width.saturating_sub(1 + MIN_BAR + 1 + narrow_percent);
-        let label = label.min(beside_bar.max(MIN_LABEL));
+        let label = if beside_bar >= MIN_LABEL {
+            label.min(beside_bar)
+        } else {
+            label
+        };
         let bar_beside = |right: usize| width.saturating_sub(label + 1 + 1 + right);
         let with_left = PERCENT_WIDTH + 1 + left;
         if left > 0 && bar_beside(with_left) >= MIN_BAR {
@@ -710,8 +714,10 @@ mod tests {
             assert!(rows[4].contains("50%"), "{cols}: {}", rows[4]);
         }
         let (p, at) = panel(ConnId::Local, quota("week Opus"));
-        let rows = painted_at(&p, 15, 5, at);
-        assert!(rows[4].starts_with(" week Opu"), "{}", rows[4]);
+        for cols in 15..=18 {
+            let rows = painted_at(&p, cols, 5, at);
+            assert!(rows[4].starts_with(" week Opus"), "{cols}: {}", rows[4]);
+        }
     }
 
     /// Text whose width as a string is not the sum of its characters' widths.
