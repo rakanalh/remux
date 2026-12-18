@@ -1892,6 +1892,26 @@ pub enum QuotaError {
     Unreadable,
 }
 
+/// The most windows of one provider that are kept.
+pub const MAX_QUOTA_WINDOWS: usize = 16;
+
+/// The longest plan, label or provider name, in characters.
+const MAX_QUOTA_TEXT: usize = 24;
+
+/// A vendor's text, safe to show: bounded, without control characters or
+/// characters that change how the text around them is shown, and `None` when
+/// nothing is left. Used where a reply is read and again where a report
+/// arrives, because the other end may not have cleaned it.
+pub fn clean_quota_text(text: &str) -> Option<String> {
+    let text: String = text
+        .chars()
+        .filter(|&c| !c.is_control() && !is_invisible(c))
+        .take(MAX_QUOTA_TEXT)
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 /// One rate-limit window.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QuotaWindow {

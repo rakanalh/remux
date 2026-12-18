@@ -11,7 +11,7 @@ A sidebar panel that shows how much of each coding agent's plan limits is used (
 3. One machine's numbers are never shown under another machine's name, not even for one frame.
 4. Nothing is spawned on a machine unless a client has the panel on screen and is looking at that machine.
 5. Remux never opens a credential file, never calls a vendor API itself, and never logs or sends an account id.
-6. A hung, missing, signed-out or changed CLI gives a short status in the panel. It never stalls the server and leaves no process behind.
+6. A hung, missing, signed-out or changed CLI gives a short status in the panel. It never stalls the server, and no process of the CLI's own process group outlives the run. A process that starts a session of its own, such as an `ssh-agent` from an rc file, is not tracked.
 
 ## Assumptions (made without asking)
 
@@ -36,11 +36,31 @@ Neither call makes a model request. Claude's flags keep user hooks, plugins and 
 
 Both CLIs create their config directory when it is missing. A provider is therefore run only if its config directory already exists (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`). The check is existence only.
 
+### Reply fields the parsers rely on
+
+Claude, the line with `type: "control_response"` and `response.request_id: "2"`. Under `response.response`:
+
+- `rate_limits_available`, `subscription_type`
+- `rate_limits.limits[]`: `kind`, `group`, `percent` (or `utilization`), `resets_at` (ISO 8601 text), `scope`
+- without a readable entry there: `rate_limits.five_hour` and `rate_limits.seven_day`, with `utilization` and `resets_at`
+
+Codex, the line with `id: 2` and no `method`:
+
+- `result.rateLimits.planType`
+- `result.rateLimits.primary` and `.secondary`: `usedPercent`, `windowDurationMins`, `resetsAt` (Unix seconds)
+- `error.message`
+
+**Unconfirmed**, because no such reply was seen:
+
+- a Claude weekly limit for one model: its `kind`, and where `scope` holds the name (tried: `scope` itself, `display_name`, `name`, `model.display_name`, `model`)
+- a Codex `secondary` that is not null: read as having the shape of `primary`
+- what either CLI answers for an API-key login
+
 ### Labels
 
 - Claude: `session` is `5h`, `weekly_all` is `week`. Any other weekly limit is `week <scope name>` when a name can be read, else `week`. An unknown kind shows the kind itself.
 - Codex: from `windowDurationMins`, never from the position. `10080` is `week`, whole days are `Nd`, whole hours are `Nh`, else `Nm`; a window with no length is `limit`. A free plan has one `30d` window.
-- Labels and plan names come from outside: control characters are removed and the length is capped at 24 characters.
+- Labels and plan names come from outside: control characters and invisible format characters (bidirectional controls, zero-width characters, variation selectors) are removed and the length is capped at 24 characters. A provider keeps at most 16 windows. The client applies the same rules again when a report arrives, and keeps at most 8 providers, because a remote may run a build that does not.
 
 ## Finding and running the CLI
 
@@ -48,7 +68,7 @@ A daemon started over ssh, or from a macOS GUI, has a thin `PATH`, and an nvm-in
 
 1. Run `<shell> -l -i -c` once, where the shell is the one a new pane runs (`[general] default_shell`, else `$SHELL`), printing its environment between two markers. Take only `PATH`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. Never log the output.
 2. It runs with no terminal, stdin on `/dev/null`, a 5 s limit, and `REMUX=1` with placeholder `REMUX_SESSION`/`REMUX_PANE`, so an rc file that starts remux only outside remux does not start it here.
-3. If it fails, use the server's own environment. The answer is cached for the server's life. A manual refresh asks again.
+3. If it gives no answer in time, use the server's own environment for this round and ask again in the next one. An answer is cached for the server's life. A manual refresh asks again.
 
 Each CLI run:
 
@@ -97,7 +117,7 @@ Reset times are sent as **time remaining**, because the two machines' clocks can
 
 - **Target machine**: the focused cell's `ConnId` in a View, else the foreground connection. Computed once per event-loop pass and sent to panels as `PluginEvent::QuotaTarget` when it changes, and again after a config reload.
 - **Subscription**: only the target connection, and only while a quota panel is actually placed. Hiding the sidebar, or a terminal too small for the panel, unsubscribes.
-- **Cache**: the last report per `ConnId`. Switching shows that machine's last report at once, or `loading…`. Losing a connection drops its entry, since the account may differ afterwards.
+- **Cache**: the last report per `ConnId`. Switching shows that machine's last report at once, or `loading…`. Losing a connection drops its entry, since the account may differ afterwards, and a report read after that is ignored.
 - **Expired window**: once a window's reset time passes, its percent is no longer true. Show `reset` and an empty bar until the next report.
 - **Repaint**: the countdown must move on an idle screen, so the panel asks for a tick from a stored anchor, once a minute or at the next expiry, and that tick repaints.
 
@@ -130,7 +150,7 @@ Claude's reply does not tell an API-key user from a signed-out one, so one text 
 
 - The percent is always printed, so colour is never the only signal. A non-zero percent fills at least one cell. Only 100% fills the bar.
 - Below 75% the fill uses `tab_silent_fg`, from 75% `tab_activity_fg`, from 90% `tab_bell_fg`. The agents panel already uses the last two for its states.
-- As the panel narrows, first the reset time goes, then the bar. The label and percent stay. Minimum size is 14 columns by 3 rows.
+- As the panel narrows, first the reset time goes, then the bar. The label and percent stay, but a label longer than 8 characters is cut when that keeps the bar. Minimum size is 14 columns by 3 rows.
 - Too many lines: the window scrolls with `j`/`k`/`g`/`G`, and the blank row under the header shows `↑ N more` / `↓ N more`, as in the agents panel. There is no selected row, because a row has no action.
 - `r` refreshes. A click gives the panel the keyboard and does nothing else. There is no context menu.
 

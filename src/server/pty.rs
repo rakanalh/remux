@@ -17,10 +17,25 @@ use tokio::task::JoinHandle;
 
 /// Held from opening a pane's terminal until its shell is forked, where the
 /// terminal cannot be opened close-on-exec in one call, and across every
-/// other fork the server makes (the `ssh` of a link it dials), so that no
-/// fork can land between the open and the `FD_CLOEXEC` that follows it.
+/// other fork the server makes ([`spawn_child`]), so that no fork can land between the open and the `FD_CLOEXEC` that follows it.
 #[cfg(not(target_os = "linux"))]
 pub(crate) static OPEN_TO_FORK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Spawn a helper program: the `ssh` of a link, a usage CLI, the shell asked
+/// for its environment. Off Linux, under [`OPEN_TO_FORK`]: a fork between a
+/// pane's terminal open and its `FD_CLOEXEC` would hand that terminal to the
+/// child. `spawn` is synchronous, and nothing else is taken under the guard.
+/// It returns once the child has run `exec`, so look the program up first: a
+/// lookup must not make new panes wait.
+pub(crate) fn spawn_child(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    #[cfg(not(target_os = "linux"))]
+    let _open_to_fork = OPEN_TO_FORK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cmd.spawn()
+}
 
 /// Both ends of a new terminal, `(master, slave)`, sized `winsize` and
 /// close-on-exec from the moment they exist.

@@ -34,7 +34,7 @@ pub const CLI_LIMITS: Limits = Limits {
     grace: Duration::from_secs(1),
 };
 
-const SHELL_LIMITS: Limits = Limits {
+pub const SHELL_LIMITS: Limits = Limits {
     time: Duration::from_secs(5),
     output: 2 * 1024 * 1024,
     grace: Duration::ZERO,
@@ -74,9 +74,12 @@ impl CliEnv {
     /// The server's own environment, without what would make a CLI believe it
     /// runs inside a pane or inside another agent.
     pub fn of_server() -> Self {
+        Self::without_markers(base_env())
+    }
+
+    fn without_markers(vars: Vec<(OsString, OsString)>) -> Self {
         Self(
-            base_env()
-                .into_iter()
+            vars.into_iter()
                 .filter(|(k, _)| {
                     let k = k.as_bytes();
                     !(k == b"REMUX"
@@ -101,25 +104,19 @@ impl CliEnv {
         }
     }
 
-    /// What a new pane's shell `shell` would see, or the server's own
-    /// environment when the shell gives no answer in time.
-    pub async fn of_shell(shell: &OsStr) -> Self {
+    /// What a new pane's shell `shell` would see. `None` when the shell gives
+    /// no answer in time.
+    pub async fn of_shell(shell: &OsStr, limits: Limits) -> Option<Self> {
         let mut env = Self::of_server();
-        match ask_shell(shell, &env, SHELL_LIMITS).await {
-            Some(vars) => {
-                for (key, value) in FROM_SHELL.into_iter().zip(vars) {
-                    // A shell without a `PATH` still finds programs, through
-                    // a default it does not export.
-                    if key != "PATH" || value.is_some() {
-                        env.set(key, value);
-                    }
-                }
+        let vars = ask_shell(shell, &env, limits).await?;
+        for (key, value) in FROM_SHELL.into_iter().zip(vars) {
+            // A shell without a `PATH` still finds programs, through a default
+            // it does not export.
+            if key != "PATH" || value.is_some() {
+                env.set(key, value);
             }
-            None => log::warn!(
-                "quota: the login shell did not report its environment; using the server's own"
-            ),
         }
-        env
+        Some(env)
     }
 }
 
@@ -155,21 +152,53 @@ async fn ask_shell(
         .env("REMUX_SESSION", "remux-quota")
         .env("REMUX_PANE", "0")
         .stdin(Stdio::null());
-    let mut seen = Vec::new();
-    run(cmd, &[], limits, |chunk| {
-        seen.extend_from_slice(chunk);
-        shell_vars(&seen).map(Ok)
-    })
-    .await
-    .ok()
+    let mut output = ShellOutput::default();
+    run(cmd, &[], limits, |chunk| output.push(chunk).map(Ok))
+        .await
+        .ok()
 }
 
-fn shell_vars(out: &[u8]) -> Option<[Option<OsString>; FROM_SHELL.len()]> {
-    let start = find(out, ENV_BEGIN)? + ENV_BEGIN.len();
-    let block = &out[start..];
-    let block = &block[..find(block, ENV_END)?];
+/// Collects the shell's output until the environment block is complete.
+#[derive(Default)]
+struct ShellOutput {
+    seen: Vec<u8>,
+    /// Where the block starts, once its marker was seen.
+    begin: Option<usize>,
+    /// Where the search for the next marker goes on. Everything before it was
+    /// searched, so a noisy shell is not read again for each chunk.
+    searched: usize,
+}
+
+impl ShellOutput {
+    fn push(&mut self, chunk: &[u8]) -> Option<[Option<OsString>; FROM_SHELL.len()]> {
+        self.seen.extend_from_slice(chunk);
+        let begin = match self.begin {
+            Some(begin) => begin,
+            None => {
+                let begin = self.next(ENV_BEGIN)? + ENV_BEGIN.len();
+                self.searched = begin;
+                *self.begin.insert(begin)
+            }
+        };
+        let end = self.next(ENV_END)?;
+        Some(shell_vars(&self.seen[begin..end]))
+    }
+
+    /// Where `marker` starts. When it is not there yet, the next search starts
+    /// where a marker cut off by the end of the output would.
+    fn next(&mut self, marker: &[u8]) -> Option<usize> {
+        let found = find(&self.seen[self.searched..], marker).map(|at| self.searched + at);
+        if found.is_none() {
+            let tail = self.seen.len().saturating_sub(marker.len() - 1);
+            self.searched = self.searched.max(tail);
+        }
+        found
+    }
+}
+
+fn shell_vars(block: &[u8]) -> [Option<OsString>; FROM_SHELL.len()] {
     let separator = if block.contains(&0) { 0 } else { b'\n' };
-    Some(FROM_SHELL.map(|key| {
+    FROM_SHELL.map(|key| {
         block
             .split(|&b| b == separator)
             .find_map(|entry| {
@@ -179,7 +208,7 @@ fn shell_vars(out: &[u8]) -> Option<[Option<OsString>; FROM_SHELL.len()]> {
                     .filter(|value| !value.is_empty())
             })
             .map(|value| OsString::from_vec(value.to_vec()))
-    }))
+    })
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -305,7 +334,7 @@ struct Group {
 
 impl Group {
     fn spawn(mut cmd: Command) -> std::io::Result<Self> {
-        let child = cmd.spawn()?;
+        let child = crate::server::pty::spawn_child(&mut cmd)?;
         let pgid = child
             .id()
             .and_then(|id| i32::try_from(id).ok())
@@ -335,7 +364,9 @@ impl Drop for Group {
 }
 
 /// Spawn `cmd`, write `input`, and hand its output to `accept` until that
-/// returns an answer. On return no process of the run is left.
+/// returns an answer. On return no process of the run's group is left. One that
+/// made a session of its own, such as an `ssh-agent` an rc file started, is out
+/// of reach and stays.
 async fn run<T>(
     cmd: Command,
     input: &[u8],
@@ -668,19 +699,51 @@ mod tests {
             let out = format!(
                 "junk remux-env-begin:MANPATH=/m{sep}PATH=/a:/b{sep}CLAUDE_CONFIG_DIR={sep}CODEX_HOME=/c d{sep}remux-env-end:"
             );
-            assert_eq!(shell_vars(out.as_bytes()).unwrap(), want);
+            assert_eq!(ShellOutput::default().push(out.as_bytes()).unwrap(), want);
+            // A marker may be cut at any byte.
+            let mut output = ShellOutput::default();
+            let (last, rest) = out.as_bytes().split_last().unwrap();
+            for byte in rest {
+                assert_eq!(output.push(&[*byte]), None);
+            }
+            assert_eq!(output.push(&[*last]).unwrap(), want);
         }
-        assert_eq!(shell_vars(b"remux-env-begin:PATH=/a\0"), None);
+        assert_eq!(
+            ShellOutput::default().push(b"remux-env-begin:PATH=/a\0"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_noisy_shell_is_searched_once() {
+        // Before and inside the block, where a different marker is looked for.
+        for start in [&b""[..], ENV_BEGIN] {
+            let started = std::time::Instant::now();
+            let mut output = ShellOutput::default();
+            assert_eq!(output.push(start), None);
+            for _ in 0..SHELL_LIMITS.output / 64 {
+                assert_eq!(output.push(&[b'x'; 64]), None);
+                assert!(started.elapsed() < Duration::from_secs(5), "read again");
+            }
+        }
     }
 
     #[test]
     fn the_cli_environment_hides_the_pane_and_the_agent() {
-        let env = CliEnv::of_server();
-        for (key, _) in &env.0 {
-            let key = key.to_string_lossy();
-            assert!(!key.starts_with("REMUX"), "{key}");
-            assert!(!AGENT_MARKERS.contains(&&*key), "{key}");
-        }
+        let kept = ["HOME", "REMUXED", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PATH"];
+        let hidden = ["REMUX", "REMUX_SESSION", "REMUX_PANE"];
+        let vars = hidden
+            .iter()
+            .chain(AGENT_MARKERS)
+            .chain(&kept)
+            .map(|k| (OsString::from(k), OsString::from("1")))
+            .collect();
+        let left: Vec<OsString> = CliEnv::without_markers(vars)
+            .0
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(left, kept);
     }
 
     #[tokio::test]

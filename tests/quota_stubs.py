@@ -78,7 +78,7 @@ CODEX_SIGNED_OUT = json.dumps(
 class Stubs:
     """Stubs for one server, whose HOME is `home`. Everything is in `root`."""
 
-    def __init__(self, root, home, on_path=True, config_dirs=("claude", "codex")):
+    def __init__(self, root, home, on_path=True, slow_once=False, config_dirs=("claude", "codex")):
         self.root, self.home = root, home
         self.bin = f"{root}/bin"
         os.makedirs(self.bin)
@@ -95,6 +95,8 @@ class Stubs:
         for profile in (".profile", ".zprofile"):
             with open(f"{home}/{profile}", "w") as f:
                 f.write(f"echo shell >> {root}/calls\necho profile noise\n")
+                if slow_once:
+                    f.write(f"[ -e {root}/slept ] || {{ : > {root}/slept; sleep 60; }}\n")
                 if on_path:
                     f.write(f"PATH={self.bin}:$PATH\nexport PATH\n")
 

@@ -22,6 +22,9 @@ garbage        unreadable answers are `Failed(Unreadable)`, a CLI that ends
                without one is `Failed(Exited)`.
 stale          a failure after a good answer keeps the old numbers and their age.
 path_from_rc   the CLIs are on the PATH only in `.profile`, and are found.
+slow_shell     the same, and the first login hangs past the limit: the CLIs are
+               not found, and the next SCHEDULED fetch finds them. It waits the
+               5 minutes for it, with the other cases running meanwhile.
 env            the CLIs see no `REMUX*` and no agent marker, and run in `/`.
 stop           `remux stop` in the middle of a run: no stub process is left.
 redaction      the account id and the reply's text are not in the server's log,
@@ -284,6 +287,25 @@ def case_path_from_rc():
     rig.finish()
 
 
+def start_slow_shell():
+    rig = Rig("slow_shell", on_server_path=False, slow_once=True)
+    rig.first = rig.subscriber()
+    rig.started = time.time()
+    return rig
+
+
+def finish_slow_shell(rig):
+    first = reports(rig.first, settled, timeout=30)
+    check(bool(first) and set(states(first[-1]).values()) == {"NotInstalled"},
+          f"slow_shell: fixture: the first round finds nothing ({first and states(first[-1])})")
+    got = reports(rig.first, lambda r: set(states(r).values()) == {"Ready"},
+                  timeout=rig.started + 330 - time.time())
+    check(bool(got) and numbers(got[-1]) == NUMBERS,
+          f"slow_shell: the next scheduled fetch asks the shell again ({got and states(got[-1])})")
+    check(rig.server.log().count("the login shell did not report") == 1, "slow_shell: logged once")
+    rig.finish()
+
+
 def case_env():
     rig = Rig("env")
     ready(rig.subscriber())
@@ -327,14 +349,19 @@ CASES = [(k[5:], v) for k, v in list(globals().items()) if k.startswith("case_")
 
 
 def main():
-    wanted = sys.argv[1:] or [name for name, _ in CASES]
-    unknown = set(wanted) - {name for name, _ in CASES}
+    known = [name for name, _ in CASES] + ["slow_shell"]
+    wanted = sys.argv[1:] or known
+    unknown = set(wanted) - set(known)
     if unknown:
         raise SystemExit(f"unknown cases: {sorted(unknown)}")
+    slow = start_slow_shell() if "slow_shell" in wanted else None
     for name, run in CASES:
         if name in wanted:
             print(f"== {name}")
             run()
+    if slow:
+        print("== slow_shell")
+        finish_slow_shell(slow)
     print(f"\n{len(fails)} FAILED" if fails else "\nALL PASS")
     for f in fails:
         print("  " + f)

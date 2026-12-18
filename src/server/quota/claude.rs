@@ -7,8 +7,8 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use super::{clean, plan_of, reset_of, used_percent, Reading, Window};
-use crate::protocol::QuotaError;
+use super::{plan_of, reset_of, used_percent, Reading, Window};
+use crate::protocol::{clean_quota_text, QuotaError, MAX_QUOTA_WINDOWS};
 
 /// The flags keep the user's hooks, plugins and MCP servers from starting, and
 /// leave no session file.
@@ -60,6 +60,7 @@ fn read_usage(usage: Option<&Value>, now: SystemTime) -> Result<Reading, QuotaEr
         .into_iter()
         .flatten()
         .filter_map(|limit| window(label_of(limit)?, limit, now))
+        .take(MAX_QUOTA_WINDOWS)
         .collect();
     if windows.is_empty() {
         windows = [("five_hour", "5h"), ("seven_day", "week")]
@@ -101,7 +102,7 @@ fn label_of(limit: &Value) -> Option<String> {
         },
         _ => kind.to_string(),
     };
-    clean(&label)
+    clean_quota_text(&label)
 }
 
 /// The name of what a scoped limit covers. No reply with a scoped limit has
@@ -254,6 +255,15 @@ mod tests {
             Some(Ok(Reading::Limits { windows, .. })) => {
                 assert_eq!(windows[0].label, "week a[31mb and a very l");
             }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reply_with_endless_limits_is_cut_off() {
+        let limits = vec![r#"{"kind":"session","percent":1}"#; 500].join(",");
+        match reply(&format!(r#"{{"rate_limits":{{"limits":[{limits}]}}}}"#)) {
+            Some(Ok(Reading::Limits { windows, .. })) => assert_eq!(windows.len(), 16),
             other => panic!("{other:?}"),
         }
     }

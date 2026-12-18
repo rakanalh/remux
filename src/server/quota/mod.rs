@@ -11,7 +11,7 @@ mod claude;
 mod codex;
 mod run;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -22,15 +22,13 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::integrate::env::{claude_config_dir_with, codex_home_with};
-use crate::protocol::{ProviderQuota, QuotaError, QuotaState, QuotaWindow};
+use crate::protocol::{clean_quota_text, ProviderQuota, QuotaError, QuotaState, QuotaWindow};
 use run::CliEnv;
 
 const REFRESH: Duration = Duration::from_secs(5 * 60);
 const MAX_RETRY: Duration = Duration::from_secs(30 * 60);
 /// A manual refresh does nothing for a provider tried more recently than this.
 const MANUAL_GAP: Duration = Duration::from_secs(10);
-
-const MAX_TEXT: usize = 24;
 
 /// The value of a variable in the environment the CLI will run in.
 type VarLookup<'a> = &'a dyn Fn(&str) -> Option<OsString>;
@@ -84,20 +82,8 @@ struct Window {
     resets_in: Option<Duration>,
 }
 
-/// Text from a reply, safe to show: no control characters, bounded, and `None`
-/// when nothing is left.
-fn clean(text: &str) -> Option<String> {
-    let text: String = text
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_TEXT)
-        .collect();
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
-}
-
 fn plan_of(value: Option<&Value>) -> Option<String> {
-    clean(value?.as_str()?)
+    clean_quota_text(value?.as_str()?)
 }
 
 /// Rounded down, so that 100 means the limit is reached.
@@ -316,14 +302,24 @@ enum Outcome {
     Failed(QuotaError),
 }
 
+/// The environment the CLIs run in, as last asked of the shell.
+struct ShellEnv {
+    /// `None` when the shell is to be asked.
+    env: Option<Arc<CliEnv>>,
+    /// Whether the shell answered last time. If not, `env` is the server's own
+    /// environment, which serves one round only.
+    answered: bool,
+}
+
 /// The cache every client shares, and the signal that wakes [`run`].
 pub struct Quota {
     entries: Mutex<[Entry; PROVIDERS.len()]>,
     /// Its own `Notify`: `notify_one` has one waiter, so a shared one would
     /// lose wakeups to the other task.
     wake: tokio::sync::Notify,
-    /// The environment the CLIs run in, asked of the shell once.
-    env: tokio::sync::Mutex<Option<Arc<CliEnv>>>,
+    /// Held while the shell is asked, so that the providers of one round ask it
+    /// once.
+    env: tokio::sync::Mutex<ShellEnv>,
 }
 
 impl Quota {
@@ -331,7 +327,10 @@ impl Quota {
         Self {
             entries: Mutex::new(std::array::from_fn(|_| Entry::new())),
             wake: tokio::sync::Notify::new(),
-            env: tokio::sync::Mutex::new(None),
+            env: tokio::sync::Mutex::new(ShellEnv {
+                env: None,
+                answered: true,
+            }),
         }
     }
 
@@ -367,7 +366,7 @@ impl Quota {
         // Held only while a run asks the shell, and that run's answer is then
         // as new as a second one would be.
         if let Ok(mut env) = self.env.try_lock() {
-            *env = None;
+            env.env = None;
         }
         self.wake.notify_one();
     }
@@ -381,6 +380,16 @@ impl Quota {
         for &i in &due {
             entries[i].schedule.start(now);
         }
+        drop(entries);
+        if !due.is_empty() {
+            // A login that was slow once must not leave the CLIs unfound. While
+            // a run asks the shell the lock is taken, and its answer is new.
+            if let Ok(mut env) = self.env.try_lock() {
+                if !env.answered {
+                    env.env = None;
+                }
+            }
+        }
         due
     }
 
@@ -393,21 +402,31 @@ impl Quota {
             .min()
     }
 
+    async fn cli_env(&self, shell: &OsStr, limits: run::Limits) -> Arc<CliEnv> {
+        let mut cached = self.env.lock().await;
+        if let Some(env) = &cached.env {
+            return Arc::clone(env);
+        }
+        let from_shell = CliEnv::of_shell(shell, limits).await;
+        let answered = from_shell.is_some();
+        if cached.answered && !answered {
+            log::warn!(
+                "quota: the login shell did not report its environment; using the server's own"
+            );
+        }
+        let env = Arc::new(from_shell.unwrap_or_else(CliEnv::of_server));
+        *cached = ShellEnv {
+            env: Some(Arc::clone(&env)),
+            answered,
+        };
+        env
+    }
+
     /// Run provider `index` once, as `shell`'s user would.
     pub async fn fetch(&self, index: usize, shell: &str) -> Fetched {
         let provider = &PROVIDERS[index];
         let started = Instant::now();
-        let env = {
-            let mut cached = self.env.lock().await;
-            match &*cached {
-                Some(env) => Arc::clone(env),
-                None => {
-                    let env = Arc::new(CliEnv::of_shell(shell.as_ref()).await);
-                    *cached = Some(Arc::clone(&env));
-                    env
-                }
-            }
-        };
+        let env = self.cli_env(shell.as_ref(), run::SHELL_LIMITS).await;
         let mut program = None;
         let outcome = match run::locate(provider, &env).await {
             Err(error) => Outcome::Failed(error),
@@ -497,6 +516,33 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_shell_that_gave_no_answer_is_asked_again_in_the_next_round() {
+        let quota = Quota::new();
+        let limits = run::Limits {
+            time: Duration::from_secs(30),
+            ..run::SHELL_LIMITS
+        };
+        let ask = |shell: &'static str| quota.cli_env(shell.as_ref(), limits);
+        let next_round = || {
+            quota.entries()[0].schedule = Schedule::default();
+            assert!(!quota.start_due(Instant::now()).is_empty());
+        };
+        let failed = ask("/nonexistent/shell").await;
+        assert!(
+            Arc::ptr_eq(&failed, &ask("/bin/sh").await),
+            "the other provider of the round does not wait for the shell again"
+        );
+        next_round();
+        let answered = ask("/bin/sh").await;
+        assert!(!Arc::ptr_eq(&failed, &answered), "asked again");
+        next_round();
+        assert!(
+            Arc::ptr_eq(&answered, &ask("/nonexistent/shell").await),
+            "an answer is kept"
+        );
+    }
+
     #[test]
     fn iso_8601_times_are_read_with_every_zone_form() {
         for (text, want) in [
@@ -543,10 +589,23 @@ mod tests {
     }
 
     #[test]
-    fn text_from_a_reply_is_bounded_and_has_no_control_characters() {
-        assert_eq!(clean(" a\u{1b}\u{9b}\n b "), Some("a b".into()));
-        assert_eq!(clean("\u{7}\n "), None);
-        assert_eq!(clean(&"\u{e9}".repeat(99)).unwrap().chars().count(), 24);
+    fn text_from_a_reply_is_bounded_and_has_nothing_invisible() {
+        for c in "\u{202a}\u{202e}\u{2066}\u{2069}\u{200e}\u{200f}\u{61c}\u{200d}\u{fe0f}".chars() {
+            assert_eq!(
+                clean_quota_text(&format!("a{c}b")),
+                Some("ab".into()),
+                "{c:?}"
+            );
+        }
+        assert_eq!(clean_quota_text(" a\u{1b}\u{9b}\n b "), Some("a b".into()));
+        assert_eq!(clean_quota_text("\u{7}\n "), None);
+        assert_eq!(
+            clean_quota_text(&"\u{e9}".repeat(99))
+                .unwrap()
+                .chars()
+                .count(),
+            24
+        );
     }
 
     #[test]
