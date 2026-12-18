@@ -1,6 +1,6 @@
 ---
 title: Sidebars
-description: Dock sessions, agents, views and files panels to the left, right or bottom edge.
+description: Dock sessions, agents, quota, views and files panels to the left, right or bottom edge.
 ---
 
 A sidebar is a strip of panels docked to one edge of your terminal. It is drawn by the client, not the server: it is not a pane, it belongs to no session, and the panes simply get whatever space is left once every visible sidebar has taken its slice.
@@ -107,6 +107,42 @@ The first line is the agent's name: `session · tab`, using the tab's name once 
 
 ![The agents panel docked beside the panes](../../assets/screenshots/sidebar-agents.png)
 
+### quota
+
+How much of your Claude and Codex plan limits is used, on the machine you are looking at:
+
+```
+quota · local
+
+Claude                     max
+5h   █████░░░░░░░░░░  31% 2h10m
+week ██████████████░  92%    3d
+
+Codex                     free
+30d  ░░░░░░░░░░░░░░░   0%   21d
+```
+
+Each provider shows its plan and one line per limit: the limit's period, a bar, the percent **used**, and the time until it resets. The bar turns to the activity colour from 75% and to the alert colour from 90%. A narrow sidebar drops the reset time first, then the bar. 32 columns show everything.
+
+The header names the machine. The panel follows you: switch to a tab on a remote, or focus a remote's cell in a [View](/remux/views/), and it shows that remote's limits. A remote that drops reads `not connected`.
+
+| Key | Action |
+|---|---|
+| `j` / `k`, `g` / `G` | Scroll, when not everything fits |
+| `r` | Fetch new numbers now (at most once every 10 seconds) |
+
+There is nothing to configure. The server asks the `claude` and `codex` programs installed on its own machine, using the logins they already have: Remux never reads your credentials, and asking costs no tokens. It asks every five minutes, and only while a quota panel is on screen somewhere. The programs are looked up on the `PATH` of your login shell.
+
+| The panel says | Meaning |
+|---|---|
+| `no agent CLI found` | Neither program is installed and set up on that machine. A provider that is missing is left out when the other one is there. |
+| `no plan login` | The program has no subscription login, for example because it uses an API key. |
+| `unavailable` | The program did not answer, or its answer could not be read. It is asked again later. |
+| `12m old` and dim numbers | The last refresh failed; these are the previous numbers and their age. |
+| `reset` | The limit has reset since the last refresh. |
+
+The remote must run the same Remux version, as for everything else.
+
 ### views
 
 Every [View](/remux/views/) on the local server, in the order they were created. Each view takes two lines:
@@ -177,7 +213,7 @@ Focusing a collapsed sidebar (`Alt-h`/`Alt-l`, or `Ctrl-a b b`) expands it.
 
 With the mouse, click a row to select it, click the collapse button to collapse a sidebar, and click a collapsed strip to expand it (see [Collapse to a strip](#collapse-to-a-strip)).
 
-A right click on a row of the `sessions`, `agents` or `files` panel selects it and opens a [context menu](/remux/keybindings/#context-menu) for that row: switch, rename or kill a session, switch, rename or close a tab, jump to, zoom or close an agent's pane, open a file in a split or copy a path. The `views` and `placeholder` panels and rows that have no action, such as a server or a pane row of the sessions panel, open no menu.
+A right click on a row of the `sessions`, `agents` or `files` panel selects it and opens a [context menu](/remux/keybindings/#context-menu) for that row: switch, rename or kill a session, switch, rename or close a tab, jump to, zoom or close an agent's pane, open a file in a split or copy a path. The `quota`, `views` and `placeholder` panels and rows that have no action, such as a server or a pane row of the sessions panel, open no menu.
 
 :::tip
 There are no default keys that jump straight into a sidebar, but the actions exist. Bind them under `[keybindings.command.b]` if you want them:

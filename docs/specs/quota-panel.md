@@ -61,7 +61,8 @@ Each CLI run:
 
 - One task owns fetching, on its own `Notify`. It is idle with no subscribers.
 - The result is cached per server and shared by all clients. Each provider is fetched independently, at most one run at a time, and pushed as soon as it is ready.
-- Refresh every 5 min while somebody is subscribed. After a failure the delay doubles, up to 30 min. Signed-out is an answer, not a failure.
+- Refresh every 5 min while somebody is subscribed. After a failure the delay doubles, up to 30 min. Signed-out is an answer, not a failure, and so is a program that is not installed: both are checked again every 5 min.
+- The schedule and the countdowns use a monotonic clock. It stops while the machine sleeps, so after a resume they lag until the next report.
 - Subscribing sends the cached report at once and fetches only what is due, so moving between machines does not fetch each time.
 - `RefreshQuota` fetches now, unless a provider was tried in the last 10 s.
 - A failed refresh keeps the last good windows and marks the provider failed. A signed-out answer clears them.
