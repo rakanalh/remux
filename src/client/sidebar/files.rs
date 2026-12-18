@@ -692,7 +692,9 @@ impl SidebarPlugin for FilesPlugin {
             | PluginEvent::Agents { .. }
             | PluginEvent::FocusedPane { .. }
             | PluginEvent::PaneTitle { .. }
-            | PluginEvent::Views { .. } => {}
+            | PluginEvent::Views { .. }
+            | PluginEvent::Quota { .. }
+            | PluginEvent::QuotaTarget { .. } => {}
         }
     }
 

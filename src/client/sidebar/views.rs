@@ -249,7 +249,9 @@ impl SidebarPlugin for ViewsPlugin {
             | PluginEvent::ConnectionLost { .. }
             | PluginEvent::FocusedCwd { .. }
             | PluginEvent::FocusedPane { .. }
-            | PluginEvent::DirectoryListing { .. } => {}
+            | PluginEvent::DirectoryListing { .. }
+            | PluginEvent::Quota { .. }
+            | PluginEvent::QuotaTarget { .. } => {}
         }
     }
 }

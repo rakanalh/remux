@@ -162,7 +162,7 @@ impl AgentRow {
 /// `↑ N more`, `↓ N more` or both, for the rows outside the window; `None`
 /// when every row is shown. Longer than `width` columns, it drops the word and
 /// the spaces (`↑10 ↓13`), so that clipping at the panel edge never cuts a count.
-fn overflow_cue(above: usize, below: usize, width: usize) -> Option<String> {
+pub(super) fn overflow_cue(above: usize, below: usize, width: usize) -> Option<String> {
     let full = match (above, below) {
         (0, 0) => return None,
         (0, b) => format!("\u{2193} {b} more"),
@@ -745,7 +745,9 @@ impl SidebarPlugin for AgentsPlugin {
             }
             PluginEvent::FocusedCwd { .. }
             | PluginEvent::DirectoryListing { .. }
-            | PluginEvent::Views { .. } => {}
+            | PluginEvent::Views { .. }
+            | PluginEvent::Quota { .. }
+            | PluginEvent::QuotaTarget { .. } => {}
             PluginEvent::PaneTitle { template } => {
                 self.roster.set_pane_title(template.clone());
                 self.rebuild();

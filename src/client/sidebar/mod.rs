@@ -22,6 +22,7 @@ pub mod agents;
 pub mod files;
 pub mod nav;
 pub mod placeholder;
+pub mod quota;
 pub mod sessions;
 pub mod views;
 
@@ -180,6 +181,14 @@ pub enum PluginEvent {
         views: Vec<ViewRowInfo>,
         active: Option<crate::protocol::ViewId>,
     },
+    /// `conn`'s plan limits, as it just reported them. A full list.
+    Quota {
+        conn: ConnId,
+        providers: Vec<crate::protocol::ProviderQuota>,
+    },
+    /// The machine the user is looking at: the focused cell's in a View, else
+    /// the foreground one. Sent when it changes and after a config reload.
+    QuotaTarget { conn: ConnId, connected: bool },
 }
 
 /// Something a plugin needs the client to do on its behalf.
@@ -196,13 +205,9 @@ pub enum PluginEvent {
 /// For `OpenInSplit` that means an editor opening at a path that does not exist
 /// there, silently creating an empty file with a plausible name.
 ///
-/// So both [`ListDirectory`](PluginRequest::ListDirectory) and
-/// [`OpenInSplit`](PluginRequest::OpenInSplit) carry the conn the PANEL is
-/// looking at, and the client routes where it is told. Those are both of them;
-/// the class is closed, so a third reader of `foreground()` appearing here
-/// should be read as a bug rather than as a decision. (It was three until the
-/// two file panels merged: the deleted `Spawn` carried a conn for the identical
-/// reason.)
+/// So every request carries the conn the PANEL is looking at, and the client
+/// routes where it is told. A reader of `foreground()` appearing here should be
+/// read as a bug rather than as a decision.
 ///
 /// This was reasoned away once, in a comment claiming the two were equal "by
 /// construction". They are equal in the steady state; the construction has a
@@ -234,6 +239,9 @@ pub enum PluginRequest {
         command: Option<String>,
         vertical: bool,
     },
+    /// Ask `conn` to fetch its plan limits now. The machine the panel names in
+    /// its header, for the same reason as above.
+    RefreshQuota { conn: ConnId },
 }
 
 /// What a panel shows of the chrome's focus when it is drawn.
@@ -335,6 +343,13 @@ pub trait SidebarPlugin: Send {
     /// check its own deadline rather than assume it is due.
     fn tick(&mut self) {}
 
+    /// Whether the panel must be painted again although no event of its own
+    /// causes it: a [`SidebarPlugin::tick`] moved a countdown. Cleared by the
+    /// call. The client asks on every pass and repaints in that pass.
+    fn take_redraw(&mut self) -> bool {
+        false
+    }
+
     /// Hand over anything the plugin needs the client to do. Drained once per
     /// pass; a plugin that wants nothing returns an empty vec (the default).
     fn take_requests(&mut self) -> Vec<PluginRequest> {
@@ -367,6 +382,15 @@ pub trait SidebarPlugin: Send {
     /// reconcile per connection. It decides whether a `ViewList` that changed
     /// nothing else on screen must still repaint the chrome.
     fn wants_views(&self) -> bool {
+        false
+    }
+
+    /// Whether this panel shows [`PluginEvent::Quota`].
+    ///
+    /// Whether the client SUBSCRIBES also depends on the panel being placed
+    /// ([`crate::client::chrome::Chrome::quota_placed`]), because a
+    /// subscription makes the server run programs.
+    fn wants_quota(&self) -> bool {
         false
     }
 }
@@ -420,6 +444,7 @@ the server's $EDITOR.",
         "sessions" => Some(Box::new(sessions::SessionsPlugin::new(icon_style(cfg)))),
         "agents" => Some(Box::new(agents::AgentsPlugin::new())),
         "views" => Some(Box::new(views::ViewsPlugin::new())),
+        "quota" => Some(Box::new(quota::QuotaPlugin::new())),
         "files" => Some(Box::new(files::FilesPlugin::new(cfg.editor.clone()))),
         "browser" => {
             log::warn!(

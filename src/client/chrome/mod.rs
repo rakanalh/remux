@@ -718,6 +718,15 @@ impl Chrome {
         out
     }
 
+    /// Whether some panel must be painted again. See
+    /// [`crate::client::sidebar::SidebarPlugin::take_redraw`].
+    pub fn take_redraw(&mut self) -> bool {
+        self.sidebars
+            .iter_mut()
+            .flat_map(|s| s.panels.iter_mut())
+            .fold(false, |any, p| p.plugin.take_redraw() | any)
+    }
+
     /// Broadcast a pushed event to every plugin. Consumed by the session-tree
     /// tasks (Tasks 10 and 12).
     pub fn broadcast(&mut self, ev: &PluginEvent) {
@@ -772,6 +781,22 @@ impl Chrome {
         self.sidebars
             .iter()
             .any(|s| s.panels.iter().any(|p| p.plugin.wants_views()))
+    }
+
+    /// Whether any configured panel shows the plan limits.
+    pub fn wants_quota(&self) -> bool {
+        self.sidebars
+            .iter()
+            .any(|s| s.panels.iter().any(|p| p.plugin.wants_quota()))
+    }
+
+    /// Whether a panel that shows the plan limits is on screen at this size.
+    /// Unlike the `wants_*` questions, visibility counts: a subscription makes
+    /// the server run the agents' CLIs, and nobody sees a hidden panel.
+    pub fn quota_placed(&self, term_cols: u16, term_rows: u16) -> bool {
+        self.panel_rects(term_cols, term_rows)
+            .into_iter()
+            .any(|(si, pi, _)| self.sidebars[si].panels[pi].plugin.wants_quota())
     }
 
     /// Index of the first visible sidebar on `edge`, if any. Consumed by the
