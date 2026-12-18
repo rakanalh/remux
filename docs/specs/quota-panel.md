@@ -58,7 +58,7 @@ Codex, the line with `id: 2` and no `method`:
 
 ### Labels
 
-- Claude: `session` is `5h`, `weekly_all` is `week`. Any other weekly limit is `week <scope name>` when a name can be read, else `week`. An unknown kind shows the kind itself.
+- Claude: `session` is `5h`, `weekly_all` is `week`. Any other weekly limit is `week <scope name>` when a name can be read, else `week (other)`, so that it never looks like the overall weekly limit. An unknown kind shows the kind itself.
 - Codex: from `windowDurationMins`, never from the position. `10080` is `week`, whole days are `Nd`, whole hours are `Nh`, else `Nm`; a window with no length is `limit`. A free plan has one `30d` window.
 - Labels and plan names come from outside: control characters and invisible format characters (bidirectional controls, zero-width characters, variation selectors) are removed and the length is capped at 24 characters. A provider keeps at most 16 windows. The client applies the same rules again when a report arrives, and keeps at most 8 providers, because a remote may run a build that does not.
 

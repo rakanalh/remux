@@ -98,7 +98,7 @@ fn label_of(limit: &Value) -> Option<String> {
         "weekly_all" => "week".to_string(),
         _ if weekly => match scope_name(limit.get("scope")) {
             Some(name) => format!("week {name}"),
-            None => "week".to_string(),
+            None => "week (other)".to_string(),
         },
         _ => kind.to_string(),
     };
@@ -169,7 +169,7 @@ mod tests {
                 ("5h", 31),
                 ("week", 92),
                 ("week Opus", 5),
-                ("week", 6),
+                ("week (other)", 6),
                 ("monthly_thing", 1)
             ]
         );
@@ -236,7 +236,10 @@ mod tests {
             (r#""kind":"weekly_x","scope":"Opus""#, "week Opus"),
             (r#""kind":"weekly_x","scope":{"name":"Opus"}"#, "week Opus"),
             (r#""kind":"weekly_x","scope":{"model":"Opus"}"#, "week Opus"),
-            (r#""kind":"x","group":"weekly","scope":{"id":1}"#, "week"),
+            (
+                r#""kind":"x","group":"weekly","scope":{"id":1}"#,
+                "week (other)",
+            ),
         ] {
             let usage = format!(r#"{{"rate_limits":{{"limits":[{{{limit},"percent":1}}]}}}}"#);
             match reply(&usage) {
