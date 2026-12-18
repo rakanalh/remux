@@ -167,7 +167,7 @@ A server that cannot detect agents shows `<server>: no detection` in the list (f
 ## Related
 
 - [Resuming agents after a restart](/remux/session-restore/): reopen each agent's conversation after `remux restart`.
-- [Sidebars](/remux/sidebars/): dock the agents panel.
+- [Sidebars](/remux/sidebars/): dock the agents panel, or the [quota panel](/remux/sidebars/#quota) that shows how much of your Claude and Codex plans is used.
 - [Remotes](/remux/remotes/): see agents on other machines.
 - [Configuration reference](/remux/config-reference/#notifications): `[notifications]`.
 - [Theme](/remux/theme/): state colours and `pane_title`.

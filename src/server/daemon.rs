@@ -5870,6 +5870,10 @@ struct ClientConnection {
     /// the two payloads are dirtied by different things -- structure versus
     /// pane output -- and a client wanting one must not pay for the other.
     agents_subscribed: bool,
+    /// Set by [`ClientMessage::SubscribeQuota`]: this client receives a
+    /// [`ServerMessage::QuotaReport`] after every fetch, and the server fetches
+    /// for as long as some client has it set.
+    quota_subscribed: bool,
     /// How this client wants panes named, from [`ClientMessage::PaneTitle`].
     /// `None` until it says, and for ever for an older client or the CLI.
     naming: Option<Naming>,
@@ -6160,6 +6164,20 @@ impl RemuxServer {
             });
         }
 
+        {
+            let host = QuotaHost {
+                clients: Arc::clone(&server.clients),
+                shell: server
+                    .config
+                    .general
+                    .default_shell
+                    .clone()
+                    .or_else(|| std::env::var("SHELL").ok())
+                    .unwrap_or_else(|| "/bin/sh".to_string()),
+            };
+            tokio::spawn(async move { crate::server::quota::run(&QUOTA, &host).await });
+        }
+
         // Links from other servers that stopped pinging are forgotten, so
         // their names are free and no reply is routed to them.
         let sweep_clients = Arc::clone(&server.clients);
@@ -6413,6 +6431,7 @@ impl RemuxServer {
                     pane_autoscroll_repeat: None,
                     session_tree_subscribed: false,
                     agents_subscribed: false,
+                    quota_subscribed: false,
                     naming: None,
                     tab_style: None,
                     popup_want: None,
@@ -7418,6 +7437,33 @@ async fn handle_client_message(
             let mut cls = clients.lock().await;
             if let Some(conn) = cls.get_mut(&client_id) {
                 conn.agents_subscribed = false;
+            }
+            Ok(())
+        }
+        ClientMessage::SubscribeQuota => {
+            if let Some(conn) = clients.lock().await.get_mut(&client_id) {
+                conn.quota_subscribed = true;
+                let _ = conn.tx.send(ServerMessage::QuotaReport {
+                    providers: QUOTA.report(),
+                });
+            }
+            QUOTA.wake();
+            Ok(())
+        }
+        ClientMessage::UnsubscribeQuota => {
+            if let Some(conn) = clients.lock().await.get_mut(&client_id) {
+                conn.quota_subscribed = false;
+            }
+            Ok(())
+        }
+        ClientMessage::RefreshQuota => {
+            let subscribed = clients
+                .lock()
+                .await
+                .get(&client_id)
+                .is_some_and(|conn| conn.quota_subscribed);
+            if subscribed {
+                QUOTA.refresh();
             }
             Ok(())
         }
@@ -12408,6 +12454,42 @@ async fn broadcast_agents(
             .collect()
     };
     send_agents_to(&targets, state, panes, clients, config).await
+}
+
+/// Every client's plan limits come from this one cache, because the limits
+/// belong to the accounts signed in on this machine.
+static QUOTA: std::sync::LazyLock<crate::server::quota::Quota> =
+    std::sync::LazyLock::new(crate::server::quota::Quota::new);
+
+/// The quota task's view of this server. It takes `clients` only to read the
+/// subscribers and to send, never while a CLI runs.
+struct QuotaHost {
+    clients: Arc<Mutex<HashMap<u64, ClientConnection>>>,
+    /// The shell a new pane would run.
+    shell: String,
+}
+
+impl crate::server::quota::Host for QuotaHost {
+    async fn anyone_subscribed(&self) -> bool {
+        self.clients
+            .lock()
+            .await
+            .values()
+            .any(|c| c.quota_subscribed)
+    }
+
+    async fn push(&self, providers: Vec<crate::protocol::ProviderQuota>) {
+        let clients = self.clients.lock().await;
+        for client in clients.values().filter(|c| c.quota_subscribed) {
+            let _ = client.tx.send(ServerMessage::QuotaReport {
+                providers: providers.clone(),
+            });
+        }
+    }
+
+    async fn fetch(&self, index: usize) -> crate::server::quota::Fetched {
+        QUOTA.fetch(index, &self.shell).await
+    }
 }
 
 async fn handle_list_session_tree(
@@ -22443,6 +22525,7 @@ mod popup_tests {
             pane_autoscroll_repeat: None,
             session_tree_subscribed: false,
             agents_subscribed: false,
+            quota_subscribed: false,
             naming: None,
             tab_style: None,
             closer: None,

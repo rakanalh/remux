@@ -426,18 +426,6 @@ pub fn ssh_failure_line(stderr: &[u8]) -> String {
     crate::client::cli_common::escape_bounded(line, STDERR_LINE_MAX)
 }
 
-/// Spawn ssh. Off Linux, under [`crate::server::pty::OPEN_TO_FORK`]: a fork
-/// between a pane's terminal open and its `FD_CLOEXEC` would hand that
-/// terminal to ssh. `spawn` is synchronous, and nothing else is taken under
-/// the guard.
-fn spawn_ssh(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
-    #[cfg(not(target_os = "linux"))]
-    let _open_to_fork = crate::server::pty::OPEN_TO_FORK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cmd.spawn()
-}
-
 /// Answer every forward still queued with `reason`, and close the queue so
 /// the next forward dials again.
 fn fail_queued(rx: &mut mpsc::UnboundedReceiver<Forward>, reason: &str) {
@@ -644,7 +632,8 @@ async fn dial(spec: &LinkSpec) -> Result<Up, String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let mut child = spawn_ssh(&mut cmd).map_err(|e| format!("{key}: cannot run ssh: {e}"))?;
+    let mut child = crate::server::pty::spawn_child(&mut cmd)
+        .map_err(|e| format!("{key}: cannot run ssh: {e}"))?;
     let (Some(mut reader), Some(mut writer), Some(mut stderr)) =
         (child.stdout.take(), child.stdin.take(), child.stderr.take())
     else {

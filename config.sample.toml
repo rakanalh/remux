@@ -1029,6 +1029,16 @@
 #                   [[sidebar.panel]]
 #                   plugin = "views"
 #
+#   quota       — how much of the Claude and Codex plan limits is used, on the
+#                 machine you are looking at: a bar, the percent used and the
+#                 time to the reset per limit. The server asks the `claude` and
+#                 `codex` installed on its machine, every five minutes and only
+#                 while the panel is on screen. `r` asks now, `j`/`k`/`g`/`G`
+#                 scroll. 32 columns show everything.
+#
+#                   [[sidebar.panel]]
+#                   plugin = "quota"
+#
 #   placeholder — a fixed test fixture that paints its own name and size. Useful
 #                 for checking geometry; there is no reason to configure it.
 #

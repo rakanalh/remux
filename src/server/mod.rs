@@ -11,6 +11,7 @@ pub mod persistence;
 #[cfg(target_os = "linux")]
 pub mod procfs;
 pub mod pty;
+pub mod quota;
 pub mod session;
 pub mod submit;
 pub mod title;

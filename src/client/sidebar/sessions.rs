@@ -723,7 +723,9 @@ impl SidebarPlugin for SessionsPlugin {
             | PluginEvent::FocusedPane { .. }
             | PluginEvent::DirectoryListing { .. }
             | PluginEvent::PaneTitle { .. }
-            | PluginEvent::Views { .. } => {}
+            | PluginEvent::Views { .. }
+            | PluginEvent::Quota { .. }
+            | PluginEvent::QuotaTarget { .. } => {}
         }
     }
 }

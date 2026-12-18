@@ -1629,7 +1629,7 @@ async fn dispatch_plugin_request(
     use crate::client::sidebar::PluginRequest;
     let key = (si, pi);
     match req {
-        // Both of these are routed by the PANEL, not by `foreground()`.
+        // Every request is routed by the PANEL, not by `foreground()`.
         //
         // They used to use `mgr.foreground()`, under a comment arguing the two
         // were equal by construction because `PluginEvent::FocusedCwd` is
@@ -1714,6 +1714,11 @@ live session to return to on {conn:?}, so the view stays"
                 .await
             {
                 log::warn!("sidebar: OpenInSplit for panel {key:?} failed: {e:#}");
+            }
+        }
+        PluginRequest::RefreshQuota { conn } => {
+            if let Err(e) = mgr.send(&conn, ClientMessage::RefreshQuota).await {
+                log::warn!("sidebar: RefreshQuota for panel {key:?} failed: {e:#}");
             }
         }
     }
@@ -1874,6 +1879,54 @@ async fn reconcile_push_subscription(
     // re-subscribe (the server forgets the subscription along with the client
     // that held it).
     subscribed.retain(|id| live.contains(id));
+}
+
+/// What the panels are told of a report from `src`, or `None` when that
+/// connection is gone: a report queued before a disconnect is read after the
+/// panels dropped that machine's numbers, and the account may be another one
+/// after a reconnect.
+fn quota_event(
+    src: &ConnId,
+    providers: Vec<crate::protocol::ProviderQuota>,
+    connected: &[ConnId],
+) -> Option<crate::client::sidebar::PluginEvent> {
+    connected
+        .contains(src)
+        .then(|| crate::client::sidebar::PluginEvent::Quota {
+            conn: src.clone(),
+            providers,
+        })
+}
+
+/// Keep the quota subscription on `wanted` alone, and on nobody for `None`.
+///
+/// Never on every connection, as the other pushes are: the subscription makes
+/// that machine run its agents' CLIs.
+async fn reconcile_quota_subscription(
+    wanted: Option<ConnId>,
+    subscribed: &mut Option<ConnId>,
+    mgr: &mut ConnectionManager,
+) {
+    if *subscribed == wanted {
+        return;
+    }
+    if let Some(old) = subscribed.take() {
+        // A dropped connection took its subscription with it. Forgetting it
+        // here is what subscribes again after a reconnect.
+        if mgr.connected_ids().contains(&old) {
+            log::debug!("sidebar: unsubscribing from the quota on {old:?}");
+            if let Err(e) = mgr.send(&old, ClientMessage::UnsubscribeQuota).await {
+                log::warn!("sidebar: UnsubscribeQuota to {old:?} failed: {e:#}");
+            }
+        }
+    }
+    if let Some(new) = wanted {
+        log::debug!("sidebar: subscribing to the quota on {new:?}");
+        match mgr.send(&new, ClientMessage::SubscribeQuota).await {
+            Ok(()) => *subscribed = Some(new),
+            Err(e) => log::warn!("sidebar: SubscribeQuota to {new:?} failed: {e:#}"),
+        }
+    }
 }
 
 /// What a sidebar change needs to repaint, borrowed from the client loop.
@@ -4776,7 +4829,7 @@ async fn handle_connection_drop(
     }
     // Panels scope their state by connection: tell them
     // before anything else here can `continue` or return.
-    if wants_session_tree || wants_agents {
+    if wants_session_tree || wants_agents || chrome.wants_quota() {
         chrome
             .broadcast(&crate::client::sidebar::PluginEvent::ConnectionLost { conn: src.clone() });
         // Repaint so the dropped server's rows go away.
@@ -6235,6 +6288,10 @@ async fn run_client_loop(
     let mut wants_agents = chrome.wants_agents();
     let mut wants_views = chrome.wants_views();
     let mut agents_subscribed: std::collections::HashSet<ConnId> = std::collections::HashSet::new();
+    // The one connection subscribed to the quota push, and the target the
+    // panels were last told.
+    let mut quota_subscribed: Option<ConnId> = None;
+    let mut quota_target: Option<(ConnId, bool)> = None;
     // Every subscribed connection's latest agent list, so the switcher opens
     // with the list already on screen when a panel keeps it subscribed.
     let mut agent_roster = crate::client::sidebar::agents::AgentRoster::new();
@@ -6282,6 +6339,47 @@ async fn run_client_loop(
                 }
             }
         };
+    }
+    // Repaint the sidebars, with what lies over them, after a pushed event
+    // changed a panel. Over a live view `paint_view` ends with `chrome.paint`,
+    // so it is the one that has to run.
+    macro_rules! repaint_panels {
+        () => {{
+            if let Some(av) = active_view {
+                paint_view(
+                    &mut renderer,
+                    &chrome,
+                    &views[av],
+                    &input,
+                    &whichkey,
+                    &theme,
+                    &compositor_theme,
+                    &view_border_style,
+                    &which_key_position,
+                    viewport_top,
+                    focused_pane_rect.as_ref(),
+                )?;
+            } else {
+                let (tc, tr) = renderer.size();
+                chrome.paint(
+                    &mut renderer,
+                    tc,
+                    tr,
+                    &compositor_theme,
+                    focused_pane_rect.as_ref(),
+                )?;
+                relay_overlays(
+                    &mut renderer,
+                    &input,
+                    &whichkey,
+                    &theme,
+                    &which_key_position,
+                    viewport_top,
+                    focused_pane_rect.as_ref(),
+                )?;
+            }
+            renderer.flush()?;
+        }};
     }
     // The loop's side of a mode change the input handler made: tell the
     // server, scope Visual mode to the focused pane, and repaint. A macro for
@@ -6798,6 +6896,27 @@ async fn run_client_loop(
                 .map(|c| (c.conn.clone(), c.pane_id)),
             None => tree_focus.clone(),
         });
+        if chrome.wants_quota() {
+            let conn = active_view
+                .and_then(|av| views.get(av))
+                .and_then(|v| v.cells.get(v.focused))
+                .map_or_else(|| mgr.foreground().clone(), |c| c.conn.clone());
+            let connected = mgr.connected_ids().contains(&conn);
+            let (tc, tr) = renderer.size();
+            let wanted = (connected && chrome.quota_placed(tc, tr)).then(|| conn.clone());
+            reconcile_quota_subscription(wanted, &mut quota_subscribed, mgr).await;
+            let target = Some((conn.clone(), connected));
+            if quota_target != target {
+                quota_target = target;
+                chrome.broadcast(&crate::client::sidebar::PluginEvent::QuotaTarget {
+                    conn,
+                    connected,
+                });
+            }
+        }
+        if chrome.take_redraw() {
+            repaint_panels!();
+        }
         if mirror_scope
             .as_ref()
             .is_some_and(|scope| !mirror_scope_valid(scope, active_view_id, mgr.foreground()))
@@ -11421,6 +11540,17 @@ async fn run_client_loop(
                             renderer.flush()?;
                         }
                     }
+                    Some(ServerMessage::QuotaReport { providers }) => {
+                        log::debug!(
+                            "srv: QuotaReport src={:?} providers={}",
+                            src,
+                            providers.len()
+                        );
+                        if let Some(event) = quota_event(&src, providers, &mgr.connected_ids()) {
+                            chrome.broadcast(&event);
+                            repaint_panels!();
+                        }
+                    }
                     Some(ServerMessage::DirectoryListing { path, entries, error, truncated, home }) => {
                         log::debug!(
                             "srv: DirectoryListing src={:?} path={:?} entries={} error={:?} truncated={}",
@@ -12674,6 +12804,12 @@ async fn run_client_loop(
                         }
                     }
                     agents_subscribed.clear();
+
+                    // The panels are new ones: the loop's next pass tells them
+                    // the target and subscribes again, which is answered with
+                    // the report that fills them.
+                    quota_target = None;
+                    reconcile_quota_subscription(None, &mut quota_subscribed, mgr).await;
                     // Origin and `Resize` travel together (see
                     // `sync_content_rect`): `Renderer::resize` resets the
                     // content size but keeps the origin.
@@ -12742,6 +12878,13 @@ async fn run_client_loop(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_quota_report_read_after_its_connection_is_gone_is_dropped() {
+        let mini = ConnId::Remote("mini".into());
+        assert!(quota_event(&mini, vec![], &[ConnId::Local, mini.clone()]).is_some());
+        assert!(quota_event(&mini, vec![], &[ConnId::Local]).is_none());
+    }
+
     #[test]
     fn menu_forced_follows_the_configured_modifier_only() {
         use crate::config::MenuModifier;
