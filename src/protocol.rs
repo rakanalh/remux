@@ -282,7 +282,12 @@ pub enum ConnDescriptor {
 /// `zoom_mode` now names the configured `[zoom] mode` while nothing is zoomed,
 /// so the menu can order its zoom rows; a 31 client reads it only while zoomed.
 /// The bump makes the new client refuse that server at the handshake.
-pub const PROTOCOL_VERSION: u32 = 32;
+///
+/// 32 -> 33: the `quota` panel. Adds [`ClientMessage::SubscribeQuota`],
+/// [`ClientMessage::UnsubscribeQuota`], [`ClientMessage::RefreshQuota`] and
+/// [`ServerMessage::QuotaReport`]. A 32 server cannot decode the subscription
+/// and drops the connection.
+pub const PROTOCOL_VERSION: u32 = 33;
 
 /// `text` as a paste to a pane whose bracketed-paste (2004) flag is `wrap`.
 ///
@@ -613,6 +618,22 @@ pub enum ClientMessage {
     /// Stop receiving [`ServerMessage::AgentList`] pushes. A no-op for a client
     /// that never subscribed.
     UnsubscribeAgents,
+    /// Subscribe to [`ServerMessage::QuotaReport`] pushes: how much of each
+    /// coding agent's plan limits the account signed in on this server's
+    /// machine has used.
+    ///
+    /// The server runs the agents' CLIs only while somebody is subscribed. The
+    /// cached report is sent at once in answer, and only what is due is
+    /// fetched, so a client that moves between machines does not start a run
+    /// each time.
+    SubscribeQuota,
+    /// Stop receiving [`ServerMessage::QuotaReport`] pushes. A no-op for a
+    /// client that never subscribed.
+    UnsubscribeQuota,
+    /// Fetch the quota now instead of at the next scheduled refresh. Ignored
+    /// for a provider that was tried a few seconds ago, and for a client that
+    /// is not subscribed.
+    RefreshQuota,
     /// Ask for the layouts the requester's active tab can switch to. Answered
     /// with one [`ServerMessage::LayoutList`].
     ///
@@ -1562,6 +1583,9 @@ pub enum ServerMessage {
         #[serde(default)]
         popup_open: bool,
     },
+    /// The plan limits of each agent provider, pushed to every client
+    /// subscribed with [`ClientMessage::SubscribeQuota`]. A full list each time.
+    QuotaReport { providers: Vec<ProviderQuota> },
     /// The panes running an AI coding agent, pushed to every client subscribed
     /// with [`ClientMessage::SubscribeAgents`].
     ///
@@ -1831,6 +1855,52 @@ pub struct AgentEntry {
     /// client then falls back to its own knowledge of where the user is.
     #[serde(default)]
     pub focused: bool,
+}
+
+/// One provider's plan limits, as its own CLI reported them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderQuota {
+    /// The provider's display name, e.g. `Claude`.
+    pub name: String,
+    pub plan: Option<String>,
+    pub state: QuotaState,
+    /// Kept from the last good answer when `state` is `Failed`.
+    pub windows: Vec<QuotaWindow>,
+    /// How old `windows` is.
+    pub age_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum QuotaState {
+    /// No run has finished yet.
+    Loading,
+    Ready,
+    /// The program, or the provider's config directory, does not exist.
+    NotInstalled,
+    /// The CLI answered that there is no plan login. Claude gives the same
+    /// answer for an API key.
+    SignedOut,
+    Failed(QuotaError),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum QuotaError {
+    Timeout,
+    /// The CLI ended, or could not be started, before it answered.
+    Exited,
+    /// The CLI answered something this build cannot read.
+    Unreadable,
+}
+
+/// One rate-limit window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuotaWindow {
+    pub label: String,
+    /// 0 to 100. 100 only when the limit is reached: 99.6 is sent as 99.
+    pub used_percent: u8,
+    /// Time REMAINING, not a timestamp, because the two machines' clocks can
+    /// differ.
+    pub resets_in_ms: Option<u64>,
 }
 
 /// A message's id: minted by one server, monotonic, never reused.
@@ -2193,6 +2263,7 @@ impl ServerMessage {
             ServerMessage::MsgInbound { .. } => "MsgInbound",
             ServerMessage::DirectoryListing { .. } => "DirectoryListing",
             ServerMessage::AgentList { .. } => "AgentList",
+            ServerMessage::QuotaReport { .. } => "QuotaReport",
             ServerMessage::SessionTree { .. } => "SessionTree",
             ServerMessage::PaneContent { .. } => "PaneContent",
             ServerMessage::ViewCreated { .. } => "ViewCreated",
@@ -2223,6 +2294,7 @@ impl ServerMessage {
             | ServerMessage::CopyToClipboard { .. }
             | ServerMessage::SessionBorderStyle { .. }
             | ServerMessage::AgentList { .. }
+            | ServerMessage::QuotaReport { .. }
             | ServerMessage::PaneContent { .. }
             | ServerMessage::ViewList { .. }
             | ServerMessage::MirrorState { .. }
@@ -5103,10 +5175,55 @@ mod tests {
     /// `SessionSwitchPane`'s `hide_popup`, and a peer on 29 cannot decode
     /// `PaneMenu` and drops a `RightClick`'s `force_menu`, and a peer on 30 or
     /// below cannot decode `ViewSetSplitRatio`, and a peer on 31 drops a
-    /// `RightClick`'s `pane_id`. The handshake has to refuse each pairing.
+    /// `RightClick`'s `pane_id`, and a peer on 32 cannot decode
+    /// `SubscribeQuota`. The handshake has to refuse each pairing.
     #[test]
-    fn protocol_version_is_32_for_the_view_menu() {
-        assert_eq!(PROTOCOL_VERSION, 32);
+    fn protocol_version_is_33_for_the_quota_panel() {
+        assert_eq!(PROTOCOL_VERSION, 33);
+    }
+
+    #[test]
+    fn the_quota_messages_round_trip() {
+        for msg in [
+            ClientMessage::SubscribeQuota,
+            ClientMessage::UnsubscribeQuota,
+            ClientMessage::RefreshQuota,
+        ] {
+            let json = serde_json::to_string(&msg).unwrap();
+            let back: ClientMessage = serde_json::from_str(&json).unwrap();
+            assert_eq!(format!("{back:?}"), format!("{msg:?}"));
+        }
+        let provider = |state| ProviderQuota {
+            name: "Claude".into(),
+            plan: Some("max".into()),
+            state,
+            windows: vec![QuotaWindow {
+                label: "5h".into(),
+                used_percent: 31,
+                resets_in_ms: Some(1000),
+            }],
+            age_ms: None,
+        };
+        let sent: Vec<ProviderQuota> = [
+            QuotaState::Loading,
+            QuotaState::Ready,
+            QuotaState::NotInstalled,
+            QuotaState::SignedOut,
+            QuotaState::Failed(QuotaError::Timeout),
+            QuotaState::Failed(QuotaError::Exited),
+            QuotaState::Failed(QuotaError::Unreadable),
+        ]
+        .into_iter()
+        .map(provider)
+        .collect();
+        let msg = ServerMessage::QuotaReport {
+            providers: sent.clone(),
+        };
+        assert!(msg.is_push());
+        match serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap() {
+            ServerMessage::QuotaReport { providers } => assert_eq!(providers, sent),
+            other => panic!("decoded {}", other.variant_name()),
+        }
     }
 
     #[test]

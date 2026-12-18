@@ -7421,6 +7421,9 @@ async fn handle_client_message(
             }
             Ok(())
         }
+        ClientMessage::SubscribeQuota
+        | ClientMessage::UnsubscribeQuota
+        | ClientMessage::RefreshQuota => Ok(()),
         ClientMessage::PaneTitle { template, host } => {
             let naming = Naming::new(template, host);
             let (session, tree_subscribed) = {

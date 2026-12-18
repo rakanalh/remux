@@ -11421,6 +11421,7 @@ async fn run_client_loop(
                             renderer.flush()?;
                         }
                     }
+                    Some(ServerMessage::QuotaReport { .. }) => {}
                     Some(ServerMessage::DirectoryListing { path, entries, error, truncated, home }) => {
                         log::debug!(
                             "srv: DirectoryListing src={:?} path={:?} entries={} error={:?} truncated={}",
