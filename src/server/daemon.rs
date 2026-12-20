@@ -8371,6 +8371,42 @@ entries={} error={:?} truncated={}",
             }
             Ok(())
         }
+        ClientMessage::ViewStackCell {
+            id,
+            cell_id,
+            target,
+        } => {
+            let outcome = {
+                let mut st = state.lock().await;
+                st.view_stack_cell(id, cell_id, target)
+            };
+            match outcome {
+                Ok(()) => view_registry_changed(state, panes, clients, config, dormant).await,
+                Err(why) => {
+                    log::info!(
+                        "server: ViewStackCell id={id} cell={cell_id} target={target} \
+                         refused: {why}"
+                    );
+                }
+            }
+            Ok(())
+        }
+        ClientMessage::ViewUnstackCell { id, cell_id, dir } => {
+            let outcome = {
+                let mut st = state.lock().await;
+                st.view_unstack_cell(id, cell_id, dir.clone())
+            };
+            match outcome {
+                Ok(()) => view_registry_changed(state, panes, clients, config, dormant).await,
+                Err(why) => {
+                    log::info!(
+                        "server: ViewUnstackCell id={id} cell={cell_id} dir={dir:?} \
+                         refused: {why}"
+                    );
+                }
+            }
+            Ok(())
+        }
         ClientMessage::ViewMoveCell { id, cell_id, dir } => {
             let area = view_reference_area(clients).await;
             let changed = {

@@ -287,7 +287,11 @@ pub enum ConnDescriptor {
 /// [`ClientMessage::UnsubscribeQuota`], [`ClientMessage::RefreshQuota`] and
 /// [`ServerMessage::QuotaReport`]. A 32 server cannot decode the subscription
 /// and drops the connection.
-pub const PROTOCOL_VERSION: u32 = 33;
+///
+/// 33 -> 34: stacks inside a View. Adds [`ClientMessage::ViewStackCell`] and
+/// [`ClientMessage::ViewUnstackCell`]. A 33 server cannot decode them and drops
+/// the connection.
+pub const PROTOCOL_VERSION: u32 = 34;
 
 /// `text` as a paste to a pane whose bracketed-paste (2004) flag is `wrap`.
 ///
@@ -966,8 +970,24 @@ pub enum ClientMessage {
         second_cells: Vec<CellId>,
         ratio: f32,
     },
-    /// Move the cell `cell_id` in view `id` toward `dir` (swap with the spatial
-    /// neighbor, else relocate to that edge).
+    /// Move the cell `cell_id` of view `id` into the stack of cell `target`, as
+    /// its shown member, and focus it. The client picks `target`, because which
+    /// cell is beside another depends on that terminal's geometry.
+    ViewStackCell {
+        id: ViewId,
+        cell_id: CellId,
+        target: CellId,
+    },
+    /// Take the cell `cell_id` of view `id` out of the stack it shares, into a
+    /// slot of its own on the `dir` side, and focus it.
+    ViewUnstackCell {
+        id: ViewId,
+        cell_id: CellId,
+        dir: FocusDirection,
+    },
+    /// Move the cell `cell_id` in view `id` toward `dir`: along the stack it
+    /// shares, then out of it, or else swap with the spatial neighbor, or
+    /// relocate to that edge.
     ViewMoveCell {
         id: ViewId,
         cell_id: CellId,
@@ -4959,6 +4979,16 @@ mod tests {
                 cell_id: 2,
                 dir: FocusDirection::Down,
             },
+            ClientMessage::ViewStackCell {
+                id: 7,
+                cell_id: 2,
+                target: 4,
+            },
+            ClientMessage::ViewUnstackCell {
+                id: 7,
+                cell_id: 2,
+                dir: FocusDirection::Left,
+            },
         ];
         for msg in cases {
             let encoded = encode_message(&msg).unwrap();
@@ -5196,10 +5226,11 @@ mod tests {
     /// `PaneMenu` and drops a `RightClick`'s `force_menu`, and a peer on 30 or
     /// below cannot decode `ViewSetSplitRatio`, and a peer on 31 drops a
     /// `RightClick`'s `pane_id`, and a peer on 32 cannot decode
-    /// `SubscribeQuota`. The handshake has to refuse each pairing.
+    /// `SubscribeQuota`, and a peer on 33 cannot decode `ViewStackCell`. The
+    /// handshake has to refuse each pairing.
     #[test]
-    fn protocol_version_is_33_for_the_quota_panel() {
-        assert_eq!(PROTOCOL_VERSION, 33);
+    fn protocol_version_is_34_for_view_stacks() {
+        assert_eq!(PROTOCOL_VERSION, 34);
     }
 
     #[test]

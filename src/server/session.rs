@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::layout::{
     self, find_neighbor, relocate_pane_to_edge, swap_panes, CustomLayout, Direction,
     EnabledLayouts, FocusDirection, GridLayout, LayoutMode, LayoutNode, MasterLayout, PaneId, Rect,
+    StackShift,
 };
 use crate::config::{BorderStyle, ZoomMode};
 use crate::protocol::{
@@ -193,6 +194,34 @@ impl ServerView {
         if let Some(tree) = self.custom_tree.as_mut() {
             tree.activate(id);
         }
+    }
+
+    /// Apply `change` to the arrangement, then focus `cell_id` and release any
+    /// zoom. `change` reports whether it did anything. When it did not, the view
+    /// is left as it was, still automatic if it was, and `Err(refusal)` is
+    /// returned.
+    fn rearrange(
+        &mut self,
+        cell_id: CellId,
+        refusal: &'static str,
+        change: impl FnOnce(&mut LayoutNode) -> bool,
+    ) -> Result<(), &'static str> {
+        let focused = self.index_of_id(cell_id).ok_or("no such cell")?;
+        let mut tree = self.custom_tree.clone().unwrap_or_else(|| self.auto_tree());
+        if !change(&mut tree) {
+            return Err(refusal);
+        }
+        self.custom_tree = Some(tree);
+        self.focused = focused;
+        self.zoom = None;
+        self.show_focused();
+        Ok(())
+    }
+
+    fn unstack_cell(&mut self, cell_id: CellId, dir: FocusDirection) -> Result<(), &'static str> {
+        self.rearrange(cell_id, "not in a stack", |tree| {
+            layout::unstack_pane(tree, cell_id, dir)
+        })
     }
 
     /// Remove cell `cell_id`, pruning it from any custom tree. Focus stays on
@@ -1407,8 +1436,45 @@ impl ServerState {
         changed
     }
 
-    /// Move cell `cell_id` in view `id` toward `dir`: swap with the spatial
-    /// neighbor in `dir` if one exists, else relocate to that edge. Mirrors the
+    /// Move cell `cell_id` of view `id` into the stack of cell `target`, as its
+    /// shown member, and focus it. A hand arrangement, so the view becomes
+    /// Custom and any zoom is released, as in a tab. `Err` names why nothing
+    /// changed.
+    pub fn view_stack_cell(
+        &mut self,
+        id: ViewId,
+        cell_id: CellId,
+        target: CellId,
+    ) -> Result<(), &'static str> {
+        let v = self.find_view_mut(id).ok_or("no such view")?;
+        if cell_id == target {
+            return Err("a cell cannot stack onto itself");
+        }
+        if v.index_of_id(cell_id).is_none() || v.index_of_id(target).is_none() {
+            return Err("no such cell");
+        }
+        v.rearrange(cell_id, "already in one stack", |tree| {
+            layout::move_pane_into_stack(tree, cell_id, target)
+        })
+    }
+
+    /// Take cell `cell_id` of view `id` out of the stack it shares, into a slot
+    /// of its own on the `dir` side, and focus it. In automatic Monocle the one
+    /// stack holds every cell, so this leaves that stack beside the cell.
+    pub fn view_unstack_cell(
+        &mut self,
+        id: ViewId,
+        cell_id: CellId,
+        dir: FocusDirection,
+    ) -> Result<(), &'static str> {
+        let v = self.find_view_mut(id).ok_or("no such view")?;
+        v.unstack_cell(cell_id, dir)
+    }
+
+    /// Move cell `cell_id` in view `id` toward `dir`. In a stack of several it
+    /// moves along the stack and, at the end, leaves it as
+    /// [`Self::view_unstack_cell`] does. Otherwise it swaps with the spatial
+    /// neighbor in `dir` if one exists, else relocates to that edge. Mirrors the
     /// tab's `PaneMove` semantics: under an automatic layout a swap reorders
     /// `cells` and keeps the layout, while a relocate ejects to Custom. `area`
     /// is the reference geometry the neighbor search runs in.
@@ -1434,6 +1500,32 @@ impl ServerState {
         }
         let had_tree = v.custom_tree.is_some();
         let mut tree = v.custom_tree.take().unwrap_or_else(|| v.auto_tree());
+        let shift = layout::shift_in_stack(&mut tree, cell_id, dir.clone());
+        match shift {
+            StackShift::Moved(_) if had_tree => {
+                v.custom_tree = Some(tree);
+                v.show_focused();
+                return true;
+            }
+            // Monocle is the only automatic layout that stacks, and it copies
+            // `cells` into its stack in order, so the same swap there keeps the
+            // view automatic.
+            StackShift::Moved(other) => {
+                let focused = v.focused_id();
+                if let (Some(a), Some(b)) = (v.index_of_id(cell_id), v.index_of_id(other)) {
+                    v.cells.swap(a, b);
+                }
+                v.focused = v.index_of_id(focused).unwrap_or(v.focused);
+                return true;
+            }
+            StackShift::AtEdge => {
+                if had_tree {
+                    v.custom_tree = Some(tree);
+                }
+                return v.unstack_cell(cell_id, dir).is_ok();
+            }
+            StackShift::NotStacked => {}
+        }
         let moved = match find_neighbor(&tree, area, cell_id, dir.clone(), 0) {
             Some(neighbor) => {
                 if !had_tree {
@@ -3332,6 +3424,148 @@ mod tests {
         assert_eq!(shown(&st), vec![ids[0], ids[1], ids[3]]);
         st.prune_restored_views(&set(&[1, 2, 3, 4]), &set(&[]));
         assert_eq!(shown(&st), vec![ids[0], ids[2], ids[3]]);
+    }
+
+    fn monocle_view(n: usize, focused: usize) -> (ServerState, ViewId, Vec<CellId>) {
+        let (mut st, id) = columns_view(n);
+        st.views[0].layout = LayoutMode::Monocle(layout::MonocleLayout);
+        st.views[0].focused = focused;
+        let ids = st.views[0].cells.iter().map(|c| c.id).collect();
+        (st, id, ids)
+    }
+
+    fn order(st: &ServerState) -> Vec<CellId> {
+        st.views[0].cells.iter().map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn stacking_a_column_onto_the_next_leaves_three_slots_and_shows_the_mover() {
+        for zoom in [None, Some(ZoomMode::Float), Some(ZoomMode::Fullscreen)] {
+            let (mut st, id) = columns_view(4);
+            let ids = order(&st);
+            st.views[0].focused = 1;
+            st.views[0].zoom = zoom;
+            assert_eq!(st.view_stack_cell(id, ids[1], ids[2]), Ok(()));
+            assert_eq!(shown(&st), vec![ids[0], ids[1], ids[3]]);
+            assert_eq!(stack_holding(&st, ids[1]), vec![ids[2], ids[1]]);
+            assert_eq!(st.views[0].focused_id(), ids[1]);
+            assert_eq!(st.views[0].zoom, None, "{zoom:?} is released");
+            assert_eq!(st.views[0].layout_name(), "custom");
+            assert_eq!(order(&st), ids, "the cells are not reordered");
+        }
+    }
+
+    #[test]
+    fn stacking_an_unfocused_cell_leaves_the_focused_cell_shown() {
+        let (mut st, id) = columns_view(4);
+        let ids = order(&st);
+        st.views[0].focused = 1;
+        assert_eq!(st.view_stack_cell(id, ids[3], ids[1]), Ok(()));
+        assert_eq!(st.views[0].focused_id(), ids[3], "the mover takes focus");
+        assert!(shown(&st).contains(&st.views[0].focused_id()));
+    }
+
+    #[test]
+    fn a_refused_stack_or_unstack_leaves_the_view_as_it_was() {
+        let (mut st, id) = columns_view(3);
+        let ids = order(&st);
+        st.views[0].zoom = Some(ZoomMode::Fullscreen);
+        let before = serde_json::to_string(&st).unwrap();
+        assert!(st.view_stack_cell(id + 9, ids[0], ids[1]).is_err());
+        assert!(st.view_stack_cell(id, 99, ids[1]).is_err());
+        assert!(st.view_stack_cell(id, ids[0], 99).is_err());
+        assert!(st.view_stack_cell(id, ids[0], ids[0]).is_err());
+        assert!(st
+            .view_unstack_cell(id + 9, ids[0], FocusDirection::Left)
+            .is_err());
+        assert!(st.view_unstack_cell(id, 99, FocusDirection::Left).is_err());
+        assert!(st
+            .view_unstack_cell(id, ids[0], FocusDirection::Left)
+            .is_err());
+        assert!(st.views[0].custom_tree.is_none());
+        assert_eq!(serde_json::to_string(&st).unwrap(), before);
+
+        let (mut st, id, ids) = stacked_view();
+        let before = serde_json::to_string(&st).unwrap();
+        assert!(st.view_stack_cell(id, ids[2], ids[1]).is_err());
+        assert_eq!(serde_json::to_string(&st).unwrap(), before);
+    }
+
+    #[test]
+    fn unstacking_gives_the_cell_a_slot_on_the_side_asked_for() {
+        for (dir, direction, cell_first) in [
+            (FocusDirection::Left, Direction::Vertical, true),
+            (FocusDirection::Right, Direction::Vertical, false),
+            (FocusDirection::Up, Direction::Horizontal, true),
+            (FocusDirection::Down, Direction::Horizontal, false),
+        ] {
+            let (mut st, id, ids) = stacked_view();
+            st.views[0].zoom = Some(ZoomMode::Fullscreen);
+            assert_eq!(st.view_unstack_cell(id, ids[1], dir.clone()), Ok(()));
+            let tree = st.views[0].custom_tree.as_ref().unwrap();
+            let Some(LayoutNode::Split { direction: d, .. }) =
+                layout::node_at(tree, &[false, true])
+            else {
+                panic!("{dir:?}: the slot is not split: {tree:?}");
+            };
+            assert_eq!(*d, direction, "{dir:?}");
+            let (first, second) = sides_now(&st, id, &[false, true]);
+            let want = if cell_first {
+                (vec![ids[1]], vec![ids[2]])
+            } else {
+                (vec![ids[2]], vec![ids[1]])
+            };
+            assert_eq!((first, second), want, "{dir:?}");
+            assert_eq!(st.views[0].focused_id(), ids[1]);
+            assert_eq!(st.views[0].zoom, None);
+        }
+    }
+
+    #[test]
+    fn unstacking_from_monocle_leaves_the_stack_and_one_slot() {
+        let (mut st, id, ids) = monocle_view(4, 1);
+        assert_eq!(
+            st.view_unstack_cell(id, ids[1], FocusDirection::Right),
+            Ok(())
+        );
+        assert_eq!(stack_holding(&st, ids[0]), vec![ids[0], ids[2], ids[3]]);
+        assert_eq!(stack_holding(&st, ids[1]), vec![ids[1]]);
+        assert_eq!(st.views[0].focused_id(), ids[1]);
+        assert_eq!(st.views[0].layout_name(), "custom");
+    }
+
+    #[test]
+    fn a_move_goes_along_the_stack_and_then_out_of_it() {
+        let (mut st, id, ids) = stacked_view();
+        st.views[0].zoom = Some(ZoomMode::Fullscreen);
+        assert!(st.view_move_cell(id, ids[1], FocusDirection::Right, VIEW_AREA));
+        assert_eq!(stack_holding(&st, ids[1]), vec![ids[2], ids[1]]);
+        assert_eq!(shown(&st), vec![ids[0], ids[1], ids[3]]);
+        assert_eq!(st.views[0].zoom, Some(ZoomMode::Fullscreen));
+        assert!(st.view_move_cell(id, ids[1], FocusDirection::Right, VIEW_AREA));
+        assert_eq!(shown(&st), vec![ids[0], ids[2], ids[1], ids[3]]);
+        assert_eq!(st.views[0].zoom, None);
+    }
+
+    #[test]
+    fn moving_a_hidden_member_leaves_the_focused_one_shown() {
+        let (mut st, id, ids) = stacked_view();
+        assert!(st.view_move_cell(id, ids[2], FocusDirection::Left, VIEW_AREA));
+        assert_eq!(stack_holding(&st, ids[1]), vec![ids[2], ids[1]]);
+        assert_eq!(st.views[0].focused_id(), ids[1]);
+        assert_eq!(shown(&st), vec![ids[0], ids[1], ids[3]]);
+    }
+
+    #[test]
+    fn a_move_in_monocle_reorders_the_cells_and_stays_automatic_until_the_end() {
+        let (mut st, id, ids) = monocle_view(3, 1);
+        assert!(st.view_move_cell(id, ids[1], FocusDirection::Right, VIEW_AREA));
+        assert_eq!(order(&st), vec![ids[0], ids[2], ids[1]]);
+        assert_eq!(st.views[0].focused_id(), ids[1]);
+        assert_eq!(st.views[0].layout_name(), "monocle");
+        assert!(st.view_move_cell(id, ids[1], FocusDirection::Right, VIEW_AREA));
+        assert_eq!(st.views[0].layout_name(), "custom");
+        assert_eq!(stack_holding(&st, ids[1]), vec![ids[1]]);
     }
 
     #[test]
