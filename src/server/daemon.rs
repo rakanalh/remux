@@ -24,9 +24,9 @@ use crate::screen::Screen;
 use crate::server::agent_session::AgentSessionRecord;
 use crate::server::browse;
 use crate::server::compositor::{
-    composite, draw_popup, fits_zellij_border, float_zoom_box, hit_test, is_multi_stack,
-    pane_content_rect, render_popup_layer, ClickTarget, HitRegions, MouseSelection, PopupLayer,
-    StatusInfo, NO_FOCUSED_PANE,
+    composite, draw_popup, fits_zellij_border, float_zoom_box, hit_test, pane_content_rect,
+    pane_geom, render_popup_layer, ClickTarget, HitRegions, MouseSelection, PopupLayer, StatusInfo,
+    NO_FOCUSED_PANE,
 };
 use crate::server::identity;
 use crate::server::layout::{
@@ -16762,11 +16762,7 @@ async fn active_tab_content_sizes(
 
     let mut content_rects = Vec::new();
     for &(pane_id, rect) in &pane_rects {
-        let content = pane_content_rect(
-            &sess.border_style,
-            rect,
-            is_multi_stack(&effective_layout, pane_id),
-        );
+        let content = pane_geom(&sess.border_style, &effective_layout, pane_id, rect).content;
         content_rects.push((pane_id, content.width, content.height));
     }
     // A floated pane has the interior of its box, not of its slot. Every other
@@ -18283,11 +18279,7 @@ async fn build_composite(
         .map(|id| (id, float_zoom_box(area, config.zoom.float_pct())));
     let placeholder = float.and_then(|(id, _)| {
         let (_, slot) = pane_rects.iter().find(|(pid, _)| *pid == id)?;
-        let content = pane_content_rect(
-            &sess.border_style,
-            *slot,
-            is_multi_stack(&effective_layout, id),
-        );
+        let content = pane_geom(&sess.border_style, &effective_layout, id, *slot).content;
         Some((
             id,
             Screen::new(content.width.max(1), content.height.max(1), 0),
@@ -18416,43 +18408,22 @@ async fn build_composite(
         pane_rects
             .iter()
             .find(|(id, _)| id == rename_pane_id)
-            .map(|(_, rect)| {
+            .map(|&(id, slot)| {
+                let frame = pane_geom(&sess.border_style, &effective_layout, id, slot).frame;
                 let name_len = layout::get_pane_name(&tab.layout, *rename_pane_id)
                     .unwrap_or_default()
                     .len() as u16;
                 // Cursor goes after "╭ " + name text = x + 1 (corner) + 1 (space) + name_len
-                let cx = rect.x + 2 + name_len;
-                let cy = rect.y;
+                let cx = frame.x + 2 + name_len;
+                let cy = frame.y;
                 (cx, cy, true)
             })
     });
 
-    // Compute border offsets for the focused pane (shared by rect and cursor).
-    let focused_rect_and_offsets = pane_rects
+    let focused_content = pane_rects
         .iter()
         .find(|(id, _)| *id == tab.focused_pane)
-        .map(|(_, rect)| {
-            let (x_off, y_off, x_off_end, y_off_end) = match &sess.border_style {
-                BorderStyle::ZellijStyle => {
-                    if fits_zellij_border(rect.width, rect.height) {
-                        (1u16, 1u16, 1u16, 1u16) // 1-cell border on each side
-                    } else {
-                        (0, 0, 0, 0)
-                    }
-                }
-                BorderStyle::TmuxStyle => {
-                    let has_tab_bar = layout::find_stack_for_pane(&tab.layout, tab.focused_pane)
-                        .map(|panes| panes.len() > 1)
-                        .unwrap_or(false);
-                    if has_tab_bar {
-                        (0, 1, 0, 0) // tab bar takes 1 row at top
-                    } else {
-                        (0, 0, 0, 0)
-                    }
-                }
-            };
-            (rect, x_off, y_off, x_off_end, y_off_end)
-        });
+        .map(|&(id, slot)| pane_geom(&sess.border_style, &effective_layout, id, slot).content);
 
     // The focused pane's rect for the client (content area, excluding borders),
     // as if no popup were up. `place_popup` replaces it while a popup is.
@@ -18485,11 +18456,11 @@ async fn build_composite(
             up: has(layout::FocusDirection::Up),
             down: has(layout::FocusDirection::Down),
         };
-        focused_rect_and_offsets.map(|(rect, x_off, y_off, x_off_end, y_off_end)| PaneRect {
-            x: rect.x + x_off,
-            y: rect.y + y_off,
-            width: rect.width.saturating_sub(x_off + x_off_end),
-            height: rect.height.saturating_sub(y_off + y_off_end),
+        focused_content.map(|content| PaneRect {
+            x: content.x,
+            y: content.y,
+            width: content.width,
+            height: content.height,
             neighbors,
         })
     };
@@ -18516,16 +18487,12 @@ async fn build_composite(
             None => (0, 0, false, 0),
         }
     } else if let Some(pane_data) = ps.get(&tab.focused_pane) {
-        if let Some((rect, x_off, y_off, x_off_end, y_off_end)) = focused_rect_and_offsets {
-            let content_w = rect.width.saturating_sub(x_off + x_off_end);
-            let content_h = rect.height.saturating_sub(y_off + y_off_end);
+        if let Some(content) = focused_content {
             (
-                rect.x
-                    + x_off
-                    + std::cmp::min(pane_data.screen.cursor_x, content_w.saturating_sub(1)),
-                rect.y
-                    + y_off
-                    + std::cmp::min(pane_data.screen.cursor_y, content_h.saturating_sub(1)),
+                content.x
+                    + std::cmp::min(pane_data.screen.cursor_x, content.width.saturating_sub(1)),
+                content.y
+                    + std::cmp::min(pane_data.screen.cursor_y, content.height.saturating_sub(1)),
                 pane_data.screen.cursor_visible,
                 pane_data.screen.cursor_style,
             )
@@ -18555,11 +18522,7 @@ async fn build_composite(
         .map(|&(id, rect)| {
             let content = match float {
                 Some((fid, (_, interior))) if fid == id => interior,
-                _ => pane_content_rect(
-                    &sess.border_style,
-                    rect,
-                    is_multi_stack(&effective_layout, id),
-                ),
+                _ => pane_geom(&sess.border_style, &effective_layout, id, rect).content,
             };
             (id, content)
         })
@@ -25803,6 +25766,24 @@ mod popup_tests {
             ),
             "{found:?} rect={rect:?}"
         );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_zoomed_tmux_stack_members_rect_has_no_tab_bar() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        three_panes(&rig, dir.path()).await;
+        styles(&mut rig, BorderStyle::TmuxStyle, BorderStyle::TmuxStyle).await;
+        rig.command(RemuxCommand::PaneStackIntoLeft).await;
+        let rect = |fpr: Option<PaneRect>| fpr.map(|r| (r.y, r.height));
+        let (_, _, stacked, _) = composite_of(&rig).await;
+        assert_eq!(rect(stacked), Some((1, 28)), "the bar takes the top row");
+
+        rig.command(RemuxCommand::PaneToggleZoomFullscreen).await;
+
+        let (_, _, zoomed, _) = composite_of(&rig).await;
+        assert_eq!(rect(zoomed), Some((0, 29)), "the zoomed pane has no bar");
         rig.finish().await;
     }
 

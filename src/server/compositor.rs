@@ -265,8 +265,9 @@ pub fn composite(
 
     // Apply selection highlighting (invert fg/bg for selected cells).
     if let Some(sel) = selection {
-        if let Some((_, pane_rect)) = pane_rects.iter().find(|(id, _)| *id == sel.pane_id) {
-            apply_selection_highlight(&mut buffer, sel, pane_rect, border_style);
+        if let Some(&(id, slot)) = pane_rects.iter().find(|(id, _)| *id == sel.pane_id) {
+            let content = pane_geom(border_style, layout, id, slot).content;
+            apply_selection_highlight(&mut buffer, sel, content);
         }
     }
 
@@ -285,27 +286,9 @@ pub fn composite(
 
 /// Apply fg/bg inversion for cells within the mouse selection range.
 ///
-/// Selection coordinates are in pane-local space; they are mapped to screen
-/// coordinates using the pane's rect and the border offsets.
-fn apply_selection_highlight(
-    buffer: &mut [Vec<RenderCell>],
-    sel: &MouseSelection,
-    pane_rect: &Rect,
-    border_style: &BorderStyle,
-) {
-    // Compute the content offset inside the pane rect (skip borders), using the
-    // SAME threshold the renderer used to decide whether to draw one.
-    let (x_off, y_off) = match border_style {
-        BorderStyle::ZellijStyle => {
-            if fits_zellij_border(pane_rect.width, pane_rect.height) {
-                (1u16, 1u16)
-            } else {
-                (0, 0)
-            }
-        }
-        BorderStyle::TmuxStyle => (0, 0),
-    };
-
+/// Selection coordinates are relative to `content`, the rect the pane's screen
+/// is drawn into.
+fn apply_selection_highlight(buffer: &mut [Vec<RenderCell>], sel: &MouseSelection, content: Rect) {
     // Normalize selection so start <= end in reading order.
     let (start, end) = normalize_selection(sel.start, sel.end);
 
@@ -313,7 +296,7 @@ fn apply_selection_highlight(
     let (end_col, end_row) = end;
 
     for row in start_row..=end_row {
-        let screen_row = (pane_rect.y + y_off + row) as usize;
+        let screen_row = (content.y + row) as usize;
         if screen_row >= buffer.len() {
             continue;
         }
@@ -322,11 +305,11 @@ fn apply_selection_highlight(
         let row_end_col = if row == end_row {
             end_col
         } else {
-            pane_rect.width.saturating_sub(x_off * 2).saturating_sub(1)
+            content.width.saturating_sub(1)
         };
 
         for col in row_start_col..=row_end_col {
-            let screen_col = (pane_rect.x + x_off + col) as usize;
+            let screen_col = (content.x + col) as usize;
             if screen_col >= buffer[screen_row].len() {
                 continue;
             }
@@ -368,27 +351,46 @@ pub fn fits_zellij_border(width: u16, height: u16) -> bool {
     width >= 3 && height >= 3
 }
 
-/// Whether `pane_id` renders as a *multi-pane stack* in `layout` -- i.e. it gets
-/// a tab strip (zellij: labels in the top border; tmux: a 1-row tab bar) rather
-/// than a plain pane.
-///
-/// Always ask this about the layout actually being drawn: under zoom that is the
-/// tab's *effective* layout (a synthetic single-pane stack), not the real tree.
-pub fn is_multi_stack(layout: &LayoutNode, pane_id: PaneId) -> bool {
-    layout::find_stack_names(layout, pane_id)
-        .map(|(_, panes, _)| panes.len() > 1)
-        .unwrap_or(false)
+/// Where a stack's shown pane is drawn inside the stack's slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackGeom {
+    /// The rect the pane's border is drawn around.
+    pub frame: Rect,
+    /// The rect the pane's screen is drawn into.
+    pub content: Rect,
 }
 
-/// **The one definition of a pane's content (blit) rect.** `rect` is the pane's
-/// full allotment; the result is what is left once the border style has taken
-/// its share -- the zellij box (one cell all round) or the tmux stack tab bar
-/// (the top row).
+/// **The one definition of how a tab divides a stack's slot.** Drawing, PTY
+/// sizing, the cursor, the selection and the mouse all take their rects from
+/// here, so a pane's screen is always as large as the area painted for it.
 ///
-/// Both the compositor and the PTY-sizing path (`active_tab_content_sizes`) go
-/// through here, so a pane's screen is always exactly as large as the area
-/// painted for it. They used to compute it separately and could disagree by one
-/// row, leaving a dead strip at the bottom of a zoomed stacked pane.
+/// `len` is the number of panes in the stack.
+pub fn stack_geom(border: &BorderStyle, slot: Rect, len: usize) -> StackGeom {
+    StackGeom {
+        frame: slot,
+        content: pane_content_rect(border, slot, len > 1),
+    }
+}
+
+/// [`stack_geom`] for the stack that holds `pane_id` in `layout`.
+///
+/// `layout` must be the layout being drawn. Under a fullscreen zoom that is the
+/// tab's effective layout, a stack of one pane, and not the real tree.
+pub fn pane_geom(
+    border: &BorderStyle,
+    layout: &LayoutNode,
+    pane_id: PaneId,
+    slot: Rect,
+) -> StackGeom {
+    let len = layout::find_stack_names(layout, pane_id).map_or(1, |(_, panes, _)| panes.len());
+    stack_geom(border, slot, len)
+}
+
+/// What is left of `rect` once the border style has taken its share: the zellij
+/// box (one cell all round) or the tmux stack tab bar (the top row).
+///
+/// A pane of a tab goes through [`stack_geom`] instead. Popups, floats and the
+/// client's sidebars have no stack and call this directly.
 pub fn pane_content_rect(style: &BorderStyle, rect: Rect, multi_stack: bool) -> Rect {
     match style {
         BorderStyle::ZellijStyle => {
@@ -860,7 +862,7 @@ fn draw_zellij_panes(
 
         // Blit screen content to the inner area (inside the border); when the
         // rect is too small to carry a border that IS the whole rect.
-        let inner = pane_content_rect(&BorderStyle::ZellijStyle, rect, false);
+        let inner = pane_geom(&BorderStyle::ZellijStyle, layout, pane_id, rect).content;
         if !fits_zellij_border(rect.width, rect.height) {
             blit_screen(buffer, screen, inner, offset);
             continue;
@@ -1305,11 +1307,7 @@ fn draw_tmux_panes(
         let offset = scroll_offsets.get(&pane_id).copied().unwrap_or(0);
 
         let stack_info = layout::find_stack_names(layout, pane_id);
-        let content_rect = pane_content_rect(
-            &BorderStyle::TmuxStyle,
-            rect,
-            is_multi_stack(layout, pane_id),
-        );
+        let content_rect = pane_geom(&BorderStyle::TmuxStyle, layout, pane_id, rect).content;
 
         // A reserved top row (and only that) means a tab bar goes there; a
         // single-pane stack or a rect too small to spare the row blits full.
@@ -1620,7 +1618,7 @@ pub fn render_popup_layer(
     blit_screen(&mut cells, screen, rect, scroll_offset);
     if let Some(sel) = selection {
         if sel.pane_id == pane_id {
-            apply_selection_highlight(&mut cells, sel, &rect, &BorderStyle::TmuxStyle);
+            apply_selection_highlight(&mut cells, sel, rect);
         }
     }
     PopupLayer {
@@ -1798,9 +1796,7 @@ pub(crate) fn render_pane_snapshot_at(screen: &Screen, scroll_offset: usize) -> 
 /// over the blitted grid.
 ///
 /// The selection's coordinates are content-relative to the pane's own grid, so
-/// the highlight is applied against a zero-origin rect in `TmuxStyle` — the
-/// combination that makes [`apply_selection_highlight`] subtract no border
-/// offset. (A View cell's border is drawn by the *client*, around this grid, so
+/// the highlight is applied against a zero-origin rect. (A View cell's border is drawn by the *client*, around this grid, so
 /// the grid itself is borderless here.) Rows/columns are clamped to the
 /// snapshot's current size first, so a selection made before the pane shrank
 /// highlights what is still there instead of nothing.
@@ -1822,13 +1818,12 @@ pub(crate) fn render_pane_snapshot_selected(
             apply_selection_highlight(
                 &mut snap.cells,
                 &clamped,
-                &Rect {
+                Rect {
                     x: 0,
                     y: 0,
                     width: snap.cols,
                     height: snap.rows,
                 },
-                &BorderStyle::TmuxStyle,
             );
         }
     }
@@ -3464,6 +3459,54 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_tmux_stacks_selection_highlight_starts_under_its_tab_bar() {
+        let mut layout = LayoutNode::new_stack(1);
+        assert!(layout.add_to_stack(1, 2));
+        let screen = Screen::new(20, 9, 0);
+        let screens = HashMap::from([(2 as PaneId, &screen)]);
+        let status = StatusInfo {
+            mode: "NORMAL".to_string(),
+            session_name: "test".to_string(),
+            tabs: vec![("Tab 1".to_string(), true, TabActivity::None)],
+            layout_mode: "custom".to_string(),
+            search_info: None,
+        };
+        let frame = |selection: Option<&MouseSelection>| {
+            composite(
+                &layout,
+                &screens,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 20,
+                    height: 10,
+                },
+                &BorderStyle::TmuxStyle,
+                &status,
+                20,
+                11,
+                0,
+                2,
+                selection,
+                &HashMap::new(),
+                &CompositorTheme::default(),
+            )
+            .0
+        };
+        let sel = MouseSelection {
+            pane_id: 2,
+            start: (0, 0),
+            end: (3, 0),
+        };
+        let (plain, selected) = (frame(None), frame(Some(&sel)));
+        let changed: Vec<(usize, usize)> = (0..11)
+            .flat_map(|y| (0..20).map(move |x| (x, y)))
+            .filter(|&(x, y)| plain[y][x] != selected[y][x])
+            .collect();
+        assert_eq!(changed, vec![(0, 1), (1, 1), (2, 1), (3, 1)]);
+    }
+
     /// Asserts every hit region is one whole chip: a left cap at its first
     /// column and a right cap at its last, each colored with the chip's
     /// background over `row_bg`, and a blank gap before every chip but the first.
@@ -4472,7 +4515,7 @@ mod divider_band_tests {
                 let rects = layout::compute_layout(tree, area, 0);
                 let content: Vec<(PaneId, Rect)> = rects
                     .iter()
-                    .map(|&(id, r)| (id, pane_content_rect(&style, r, is_multi_stack(tree, id))))
+                    .map(|&(id, r)| (id, pane_geom(&style, tree, id, r).content))
                     .collect();
                 let screens: Vec<(PaneId, Screen)> =
                     content.iter().map(|&(id, r)| (id, filled(r))).collect();
