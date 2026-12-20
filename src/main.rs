@@ -5490,6 +5490,11 @@ async fn run_view_cell_op(
 ///   re-subscribe the view's cells to the content rect that moved
 ///   (`handle_chrome_resize` cannot: it repaints with `chrome.paint`).
 /// - `PaneMove{Left,Right,Up,Down}` -> `ViewMoveCell { dir }`.
+/// - `PaneStackInto*` -> `ViewStackCell` with the cell beside the focused one,
+///   picked here on this terminal's geometry; `PaneUnstack*` ->
+///   `ViewUnstackCell`; `PaneStackNext` and `PaneStackPrev` -> `ViewSetFocus`
+///   on the next or previous member of the stack. With nothing to do, and for
+///   `PaneStackAdd`, a notice on the view's bar says why, and nothing is sent.
 /// - `PaneToggleZoom`, `PaneToggleZoomFullscreen` and `PaneToggleZoomFloat` ->
 ///   `ViewToggleZoom`. `PaneToggleZoom` carries no mode: the server resolves it
 ///   from `[zoom]`, which a client never reads.
@@ -5564,6 +5569,33 @@ async fn handle_view_command(
 
     let view_id = views[av].id;
 
+    // A neighbour is resolved against the rect the view is PAINTED into, not the
+    // raw terminal: with a sidebar open the two differ, and a neighbour computed
+    // from the wrong width is the wrong cell.
+    let (cols, rows) = renderer.size();
+    let content = chrome.content_rect(cols, rows);
+    let area = crate::server::layout::Rect {
+        x: 0,
+        y: 0,
+        width: content.width,
+        height: content.height,
+    };
+    let add_key = input.binding_hint("ViewAddPane");
+    if let Some(step) =
+        crate::client::view::stack_command(&views[av], area, cmd, add_key.as_deref())
+    {
+        hide_whichkey!();
+        match step {
+            Ok(msg) => mgr.send(&ConnId::Local, msg).await?,
+            Err(why) => {
+                log::info!("view {view_id}: {why}");
+                show_view_notice(input, Some(&views[av]), why);
+            }
+        }
+        repaint!();
+        return Ok(true);
+    }
+
     let dir = match cmd {
         RemuxCommand::PaneFocusLeft => Some(FocusDirection::Left),
         RemuxCommand::PaneFocusRight => Some(FocusDirection::Right),
@@ -5573,17 +5605,6 @@ async fn handle_view_command(
     };
     if let Some(dir) = dir {
         hide_whichkey!();
-        // Resolved against the rect the view is PAINTED into, not the raw
-        // terminal: with a sidebar open the two differ, and a neighbour
-        // computed from the wrong width is the wrong cell.
-        let (cols, rows) = renderer.size();
-        let content = chrome.content_rect(cols, rows);
-        let area = crate::server::layout::Rect {
-            x: 0,
-            y: 0,
-            width: content.width,
-            height: content.height,
-        };
         // A panel already holds the keyboard: this is the way OUT, and the view
         // must not see the key at all. Running `move_focus` first would move a
         // CELL and leave the user stuck in the sidebar.
