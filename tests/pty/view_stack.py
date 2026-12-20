@@ -31,6 +31,7 @@ after the keys and awaited in its file, never by a sleep.
   monocle_out  unstacking from Monocle, then focus by position
   mirror       a hidden member receives mirrored input once
   menu_label   the menu of a hidden member's label acts on that cell
+  wheel_label  the wheel over a label scrolls the focused cell
 
 Run from the repo root:  python3 tests/pty/view_stack.py [case ...]
 Run dirs: rmx-vstkp/<case>, rmx-vstkp-r (fake remote).
@@ -551,8 +552,9 @@ def case_exited_hidden():
     r.keys(b"p", b"S", b"l")
     r.shown([0, 1, 3], "exited_hidden: stacked")
     r.panes[2].input(b"\x03")
-    gone = lambda: r.panes[2].pid not in wire_do(r.rundir, lambda w: w.panes())
-    check(wait_for(gone, r.t), "exited_hidden: the hidden pane is gone")
+    # Not the session tree: the server keeps the last pane of a session in it.
+    gone = lambda: f"pane_id={r.panes[2].pid} PTY exited" in r.t.log("server")
+    check(wait_for(gone, r.t, 8.0), "exited_hidden: the hidden pane's program is gone")
     check("P3" in r.top_labels(), "exited_hidden: its label stays")
     r.keys(b"p", b"]")
     check(wait_for(lambda: r.t.has("pane closed"), r.t), "exited_hidden: it shows `pane closed`")
@@ -624,6 +626,24 @@ def case_menu_label():
     r.finish()
 
 
+def case_wheel_label():
+    r = Rig("wheel_label", focus=1)
+    r.keys(b"p", b"S", b"l")
+    r.shown([0, 1, 3], "wheel_label: stacked")
+    r.focus(0)
+    check(wait_for(lambda: r.focused() == 0, r.t), "wheel_label: cell 1 is focused")
+    r.t.pump(0.3)
+    for name, at in (("a label", r.label_at("P3")), ("the content", r.at(1))):
+        start = len(r.t.log("server"))
+        r.t.send(f"\x1b[<64;{at[0] + 1};{at[1] + 1}M".encode(), 0.2)
+        want = r.panes[0 if name == "a label" else 1].pid
+        sent = lambda: re.findall(r"msg=ScrollPane \{ pane_id: (\d+)", r.t.log("server")[start:])
+        wait_for(sent, r.t)
+        check(sent() == [str(want)], f"wheel_label: over {name} it scrolls pane {sent()}")
+    check(r.focused() == 0, "wheel_label: no focus moved")
+    r.finish()
+
+
 CASES = {
     "repro": case_repro,
     "styles": case_styles,
@@ -641,6 +661,7 @@ CASES = {
     "monocle_out": case_monocle_out,
     "mirror": case_mirror,
     "menu_label": case_menu_label,
+    "wheel_label": case_wheel_label,
 }
 
 

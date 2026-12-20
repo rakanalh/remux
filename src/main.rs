@@ -6274,12 +6274,13 @@ async fn run_client_loop(
     // gestures; see [`MouseGrab`].
     let mut mouse_grab: Option<MouseGrab> = None;
     let mut resize_drag: Option<ResizeDrag> = None;
-    // An in-progress drag-selection inside a VIEW cell: the cell's connection,
-    // its source pane, and the press point in that pane's own content
-    // coordinates. Kept separate from `drag_start` because a client displaying
+    // An in-progress drag-selection inside a VIEW cell: the cell's id and
+    // connection, its source pane, and the press point in that pane's own
+    // content coordinates. The cell is found again by id, because two cells can
+    // show one pane. Kept separate from `drag_start` because a client displaying
     // a view is detached: the gesture is routed by pane identity, and it stays
     // bound to the cell it started in even as the pointer leaves that cell.
-    let mut view_drag: Option<(ConnId, protocol::PaneId, u16, u16)> = None;
+    let mut view_drag: Option<(protocol::CellId, ConnId, protocol::PaneId, u16, u16)> = None;
     let mut last_drag_send: Instant = Instant::now();
     /// Minimum interval between drag event sends (~16ms = ~60fps).
     const DRAG_THROTTLE: Duration = Duration::from_millis(16);
@@ -9897,10 +9898,22 @@ async fn run_client_loop(
                                     )?;
                                     renderer.flush()?;
                                 }
+                                // A stack's title can lie on the divider's band,
+                                // and a click on one shows its cell.
+                                let on_label = crate::client::view::stack_label_at(
+                                    &views[av],
+                                    area,
+                                    mx,
+                                    my,
+                                    &view_border_style,
+                                    &compositor_theme,
+                                )
+                                .is_some();
                                 // The zoom this press ended is already cleared,
                                 // so without `ended_float` the press would find
                                 // a divider under the float it just ended.
                                 let border = (!ended_float
+                                    && !on_label
                                     && input.mode == Mode::Normal
                                     && !input.has_overlay()
                                     && !menu_was_open)
@@ -9969,7 +9982,7 @@ async fn run_client_loop(
                                 {
                                     if let Some(cell) = views[av].cells.get(idx) {
                                         view_drag =
-                                            Some((cell.conn.clone(), cell.pane_id, cx, cy));
+                                            Some((cell.id, cell.conn.clone(), cell.pane_id, cx, cy));
                                         mgr.send(
                                             &cell.conn,
                                             ClientMessage::MouseClick {
@@ -10088,11 +10101,8 @@ async fn run_client_loop(
                                 // over the absolute selection range and honors
                                 // `mouse_auto_yank`, replying with
                                 // `CopyToClipboard` just as it does for a pane.
-                                if let Some((conn, pane_id, sx, sy)) = view_drag.take() {
-                                    let idx = views[av]
-                                        .cells
-                                        .iter()
-                                        .position(|cell| cell.pane_id == pane_id);
+                                if let Some((cell_id, conn, pane_id, sx, sy)) = view_drag.take() {
+                                    let idx = views[av].index_of_id(cell_id);
                                     if let Some((ex, ey)) = idx.and_then(|i| {
                                         crate::client::view::cell_content_pos(
                                             &views[av],
@@ -10157,8 +10167,19 @@ async fn run_client_loop(
                                 // view: it takes the same focused-cell fallback a
                                 // pointer that is off every cell already takes,
                                 // rather than resolving to whichever cell happens
-                                // to touch the seam.
-                                let target = if inside {
+                                // to touch the seam. So does one over a stack's
+                                // title, whose cell may not be shown.
+                                let on_label = inside
+                                    && crate::client::view::stack_label_at(
+                                        &views[av],
+                                        area,
+                                        mx,
+                                        my,
+                                        &view_border_style,
+                                        &compositor_theme,
+                                    )
+                                    .is_some();
+                                let target = if inside && !on_label {
                                     crate::client::view::cell_at(
                                         &views[av],
                                         area,
@@ -10219,13 +10240,10 @@ async fn run_client_loop(
                                 // turns into an edge auto-scroll step (which also
                                 // extends the selection, since the anchor is held
                                 // in eviction-stable absolute coordinates).
-                                if let Some((conn, pane_id, sx, sy)) = view_drag.clone() {
+                                if let Some((cell_id, conn, pane_id, sx, sy)) = view_drag.clone() {
                                     let now = Instant::now();
                                     if now.duration_since(last_drag_send) >= DRAG_THROTTLE {
-                                        let idx = views[av]
-                                            .cells
-                                            .iter()
-                                            .position(|cell| cell.pane_id == pane_id);
+                                        let idx = views[av].index_of_id(cell_id);
                                         if let Some((ex, ey)) = idx.and_then(|i| {
                                             crate::client::view::cell_content_pos(
                                                 &views[av],
