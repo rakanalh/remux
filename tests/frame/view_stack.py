@@ -335,8 +335,10 @@ def main():
                 passed.append((name, case(r)))
                 print(f"  ok {name}: {passed[-1][1]}", flush=True)
     finally:
+        # Raised from here, so that a panic is named even when it made a case fail
+        # some other way first.
         log = r.close()
-    assert "panicked at" not in log, f"server log contains a panic:\n{log[-2000:]}"
+        assert "panicked at" not in log, f"server log contains a panic:\n{log[-2000:]}"
     print("  ok no panic in server.log")
     print(f"PASS view_stack ({len(passed)} cases)")
 

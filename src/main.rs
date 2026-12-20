@@ -4315,6 +4315,8 @@ fn paint_view(
 /// reflowing shell hid but a full-screen app (neovim in a quarter-height pane)
 /// exposed as a tiny render inside a big cell.
 ///
+/// A hidden cell whose pane a visible cell shows is not subscribed at all
+/// ([`ClientView::is_hidden_alias`](crate::client::view::ClientView::is_hidden_alias)).
 /// Two cells impose NO demand:
 /// - a cell HIDDEN by the current layout (Monocle's unfocused cells, and the
 ///   other cells under a fullscreen zoom): it is still subscribed -- at
@@ -4360,8 +4362,14 @@ async fn subscribe_view_cells(
     };
     let inner = crate::client::view::cells_area(area);
     let rects = crate::client::view::cell_rects(view, area);
-    let styles: Vec<_> = (0..view.cells.len())
-        .map(|i| crate::client::view::cell_style(view, i, border_style))
+    let contents: Vec<_> = (0..view.cells.len())
+        .map(|i| {
+            let rect = rects[i].unwrap_or(inner);
+            crate::client::view::cell_content_rect(view, i, rect, border_style)
+        })
+        .collect();
+    let hidden_aliases: Vec<bool> = (0..view.cells.len())
+        .map(|i| view.is_hidden_alias(&rects, i))
         .collect();
     for (i, cell) in view.cells.iter_mut().enumerate() {
         // The source pane is gone (the server reported `PaneExited`). Nothing can
@@ -4379,6 +4387,9 @@ async fn subscribe_view_cells(
             cell.unavailable = pending_reason(mgr, cell);
             continue;
         }
+        if hidden_aliases[i] {
+            continue;
+        }
         // Visible cells subscribe at their rect's interior. Cells hidden by the
         // current layout (e.g. Monocle's unfocused cells) still get a
         // subscription -- at the full cell area with NO size demand -- so a
@@ -4388,13 +4399,12 @@ async fn subscribe_view_cells(
             // `None` here IS "hidden by the current layout": `cell_rects` places
             // only the cells the layout draws.
             let placed = rects.get(i).copied().flatten();
-            let rect = placed.unwrap_or(inner);
             // The demanded size is the cell's CONTENT region, which depends on
             // the border style (zellij loses a row/column to each border edge,
-            // tmux is edge-to-edge). Sharing `cell_content_size` with the
+            // tmux only a stack's bar). Sharing `cell_content_rect` with the
             // compositor keeps the reflowed pane exactly the size that is drawn,
             // instead of leaving two blank columns in tmux style.
-            let (cols, rows) = crate::client::view::cell_content_size(rect, styles[i]);
+            let (cols, rows) = (contents[i].width, contents[i].height);
             if cols > 0 && rows > 0 {
                 // No transport for this cell's server: start/observe a lazy dial
                 // and label the cell honestly instead of subscribing into the
@@ -5628,18 +5638,17 @@ async fn handle_view_command(
                 .copied()
                 .flatten()
                 .map(|r| {
-                    let (ix, iy, iw, ih) = crate::client::view::cell_interior(
-                        r.x as usize,
-                        r.y as usize,
-                        r.width as usize,
-                        r.height as usize,
+                    let inner = crate::client::view::cell_content_rect(
+                        &views[av],
+                        views[av].focused,
+                        r,
                         border_style,
                     );
                     crate::protocol::PaneRect {
-                        x: ix as u16,
-                        y: iy as u16,
-                        width: iw as u16,
-                        height: ih as u16,
+                        x: inner.x,
+                        y: inner.y,
+                        width: inner.width,
+                        height: inner.height,
                         // Reaching here means `move_focus` found no cell that way.
                         neighbors: crate::protocol::FocusNeighbors::default(),
                     }

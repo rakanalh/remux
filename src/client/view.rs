@@ -24,21 +24,24 @@
 //! layout SHOWS demands its interior from its source pane, which reflows to fit
 //! (via the server's min-across-viewers sizing), so a pane added to a view fits
 //! the cell it is given. Cells the layout hides (Monocle's unfocused ones, the
-//! others under a fullscreen zoom) watch read-only and impose no size demand, so
-//! a cell nobody sees never reflows the shared pane. A float zoom hides nothing:
-//! the floated cell demands its box and the others keep demanding their tiles.
+//! other members of a stack, the others under a fullscreen zoom) watch
+//! read-only and impose no size demand, so a cell nobody sees never reflows the
+//! shared pane. One whose pane a visible cell shows does not subscribe at all,
+//! see [`ClientView::is_hidden_alias`]. A float zoom hides nothing: the floated
+//! cell demands its box and the others keep demanding their tiles.
 
 use crate::client::context_menu::ViewCellFacts;
 use crate::client::registry::ConnId;
 use crate::config::theme::CompositorTheme;
 use crate::config::{BorderStyle, ZoomMode};
 use crate::protocol::{
-    CellColor, CellId, CellPending, ConnDescriptor, PaneId, RenderCell, ViewId, ViewInfo,
+    CellColor, CellId, CellPending, ClientMessage, ConnDescriptor, PaneId, RemuxCommand,
+    RenderCell, ViewId, ViewInfo,
 };
 use crate::server::compositor::{
     build_top_border_content, draw_right_segments, draw_tmux_dividers, draw_tmux_tab_bar,
-    draw_zellij_border, fits_zellij_border, float_zoom_box, status_right_segments,
-    tab_strip_layout, HitRegions,
+    draw_zellij_border, fits_zellij_border, float_zoom_box, pane_content_rect,
+    status_right_segments, tab_strip_layout, HitRegions,
 };
 use crate::server::layout::{
     self, compute_layout, focus_in_direction, Direction, FocusDirection, LayoutMode, LayoutNode,
@@ -291,6 +294,63 @@ impl ClientView {
         }
     }
 
+    /// Whether the cells are paged one at a time. A hand arrangement keeps
+    /// `layout` as Monocle under a `custom_tree`, which tiles the cells.
+    fn is_monocle(&self) -> bool {
+        matches!(self.layout, LayoutMode::Monocle(_)) && self.custom_tree.is_none()
+    }
+
+    /// The cells of the slot cell `idx` shares with others in a hand
+    /// arrangement, in the stack's order, and the position of the shown one.
+    /// `None` when it has a slot of its own.
+    fn slot_mates(&self, idx: usize) -> Option<(Vec<usize>, usize)> {
+        let id = self.cells.get(idx)?.id;
+        let (_, ids, active) = layout::find_stack_names(self.custom_tree.as_ref()?, id)?;
+        let shown = *ids.get(active)?;
+        let members: Vec<usize> = ids.iter().filter_map(|&id| self.index_of_id(id)).collect();
+        let active = members.iter().position(|&i| self.cells[i].id == shown)?;
+        (members.len() > 1).then_some((members, active))
+    }
+
+    /// Whether the focused cell shares a stack, automatic Monocle's included.
+    fn in_stack(&self) -> bool {
+        layout::stack_of(&view_tree(self), self.focused_id()).is_some_and(|(len, _)| len > 1)
+    }
+
+    /// The cell beside the focused one, in the arrangement a zoom covers.
+    fn stack_neighbor(&self, dir: FocusDirection, area: Rect) -> Option<CellId> {
+        let (tree, inner) = layout_frame(self, area);
+        layout::find_neighbor(&tree, inner, self.focused_id(), dir, VIEW_GAP)
+    }
+
+    /// The next or previous member of the focused cell's stack, wrapping.
+    fn stack_step(&self, next: bool) -> Option<CellId> {
+        if !self.in_stack() {
+            return None;
+        }
+        let mut tree = view_tree(self).into_owned();
+        let focused = self.focused_id();
+        if next {
+            tree.stack_next(focused)
+        } else {
+            tree.stack_prev(focused)
+        }
+    }
+
+    /// Whether hidden cell `idx` shows the pane of a cell that `rects` places.
+    /// The server keeps one size demand per pane and client, so subscribing
+    /// the hidden one too would erase the visible one's.
+    pub fn is_hidden_alias(&self, rects: &[Option<Rect>], idx: usize) -> bool {
+        let placed = |i: usize| rects.get(i).is_some_and(Option::is_some);
+        let Some(cell) = self.cells.get(idx).filter(|_| !placed(idx)) else {
+            return false;
+        };
+        self.cells
+            .iter()
+            .enumerate()
+            .any(|(i, c)| placed(i) && c.pane_id == cell.pane_id && c.conn == cell.conn)
+    }
+
     /// The index of the cell shown as a float zoom, if there is one.
     pub fn floated(&self) -> Option<usize> {
         (self.zoom == Some(ZoomMode::Float) && self.focused < self.cells.len())
@@ -364,10 +424,10 @@ impl ClientView {
     /// SAME rect the cell rects are laid out in, so the neighbor search runs on
     /// the geometry the user sees.
     ///
-    /// Monocle keeps a paging model: only the focused cell is visible, so
-    /// left/up = previous cell, right/down = next cell through the underlying
-    /// list. Every other layout (grid/bsp/master/custom) is geometry-driven via
-    /// the server's [`focus_in_direction`] over the view's current cell tree
+    /// Automatic Monocle keeps a paging model: only the focused cell is visible,
+    /// so left/up = previous cell, right/down = next cell through the underlying
+    /// list. Every other layout, a hand arrangement made from Monocle included,
+    /// is geometry-driven via the server's [`focus_in_direction`] over the view's current cell tree
     /// (its `custom_tree` when set, else a fresh automatic tree over the cell
     /// pseudo-ids), so focus stays correct after a move/resize restructures the
     /// tree. The tree is cloned for the query so focus movement never mutates a
@@ -377,7 +437,7 @@ impl ClientView {
         if n == 0 {
             return false;
         }
-        if matches!(self.layout, LayoutMode::Monocle(_)) {
+        if self.is_monocle() {
             let new = match dir {
                 FocusDirection::Left | FocusDirection::Up => self.focused.saturating_sub(1),
                 FocusDirection::Right | FocusDirection::Down => (self.focused + 1).min(n - 1),
@@ -459,10 +519,10 @@ pub fn monocle_strip_rect(view: &ClientView, area: Rect) -> Option<Rect> {
     // float leaves the arrangement as it is, so the strip stays. Keeping the
     // guard here means `cell_rects`, `composite` and `cell_at` can never disagree
     // about whether the strip row exists.
-    if view.zoom == Some(ZoomMode::Fullscreen) || view.custom_tree.is_some() {
+    if view.zoom == Some(ZoomMode::Fullscreen) {
         return None;
     }
-    if !matches!(view.layout, LayoutMode::Monocle(_)) {
+    if !view.is_monocle() {
         return None;
     }
     let inner = cells_area(area);
@@ -579,8 +639,7 @@ fn view_tree(view: &ClientView) -> std::borrow::Cow<'_, LayoutNode> {
 /// Every split a border drag can move: none under a zoom, in an automatic
 /// Monocle, or with fewer than two cells.
 fn view_splits(view: &ClientView, area: Rect) -> Vec<SplitGeom> {
-    let monocle = view.custom_tree.is_none() && matches!(view.layout, LayoutMode::Monocle(_));
-    if view.zoom.is_some() || monocle || view.cells.len() < 2 {
+    if view.zoom.is_some() || view.is_monocle() || view.cells.len() < 2 {
         return Vec::new();
     }
     let (tree, inner) = layout_frame(view, area);
@@ -602,26 +661,8 @@ pub fn view_split_at(
     }
     let content: Vec<(PaneId, Rect)> = layout_rects(view, area)
         .into_iter()
-        .zip(&view.cells)
-        .filter_map(|(rect, cell)| {
-            let r = rect?;
-            let (ix, iy, iw, ih) = cell_interior(
-                r.x as usize,
-                r.y as usize,
-                r.width as usize,
-                r.height as usize,
-                style,
-            );
-            Some((
-                cell.id,
-                Rect {
-                    x: ix as u16,
-                    y: iy as u16,
-                    width: iw as u16,
-                    height: ih as u16,
-                },
-            ))
-        })
+        .enumerate()
+        .filter_map(|(i, rect)| Some((view.cells[i].id, cell_content_rect(view, i, rect?, style))))
         .collect();
     crate::server::compositor::divider_at(&splits, style, &content, x, y).cloned()
 }
@@ -691,41 +732,170 @@ fn cell_border_fg(theme: &CompositorTheme, focused: bool) -> CellColor {
     crate::server::compositor::border_fg(theme, focused)
 }
 
-/// The interior (content) region of a cell whose outer rect is `rw` x `rh` at
-/// buffer-local `(rx, ry)`, for the given border style. Returns
-/// `(ix, iy, iw, ih)`.
-///
-/// Mirrors the server exactly: `ZellijStyle` insets by one on every side when
-/// the rect satisfies [`fits_zellij_border`] (below that the content fills the
-/// rect, as `draw_zellij_panes` does); `TmuxStyle` is always edge-to-edge.
-/// [`draw_cell`], [`focused_cursor`] and [`cell_content_size`] all go through
-/// this, so cursor placement and subscription sizing can never disagree with
-/// what was painted.
-pub(crate) fn cell_interior(
-    rx: usize,
-    ry: usize,
-    rw: usize,
-    rh: usize,
+/// The content region of cell `idx` in the outer rect `rect`: what is left once
+/// the border style has taken its share, a tmux stack's bar included. By
+/// [`pane_content_rect`], the one rule a tab's panes are sized and drawn by, so
+/// that painting, cursor placement, mouse mapping and the size a cell demands
+/// can never disagree. A float's box has a frame whatever the style, and a
+/// fullscreen zoom covers the bar.
+pub(crate) fn cell_content_rect(
+    view: &ClientView,
+    idx: usize,
+    rect: Rect,
     style: &BorderStyle,
-) -> (usize, usize, usize, usize) {
-    // `rw`/`rh` always originate from a `Rect`'s u16 fields, so the narrowing
-    // back to u16 for the shared threshold check is lossless.
-    let bordered =
-        matches!(style, BorderStyle::ZellijStyle) && fits_zellij_border(rw as u16, rh as u16);
-    if bordered {
-        (rx + 1, ry + 1, rw - 2, rh - 2)
-    } else {
-        (rx, ry, rw, rh)
-    }
+) -> Rect {
+    let under_bar = view.zoom != Some(ZoomMode::Fullscreen) && view.slot_mates(idx).is_some();
+    pane_content_rect(cell_style(view, idx, style), rect, under_bar)
 }
 
-/// The content size (cols, rows) a cell of outer size `rect` can show in the
-/// given border style — the size its `SubscribePane` must request so the source
-/// pane reflows to exactly the region that gets painted. Zellij style loses one
-/// row/column to each border edge; tmux style loses nothing.
-pub fn cell_content_size(rect: Rect, style: &BorderStyle) -> (u16, u16) {
-    let (_, _, iw, ih) = cell_interior(0, 0, rect.width as usize, rect.height as usize, style);
-    (iw as u16, ih as u16)
+/// The title bar of a slot that holds several cells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackBar {
+    /// The columns the titles are laid out over, one row high: between the
+    /// corners of a zellij frame, or the whole top row of a tmux slot.
+    pub strip: Rect,
+    /// The slot's cells as indices into [`ClientView::cells`], in title order.
+    pub members: Vec<usize>,
+    /// The position in `members` of the cell that is shown.
+    pub active: usize,
+}
+
+/// The bar of every slot that holds several cells in a hand arrangement.
+/// Drawing and hit-testing both start here. Automatic Monocle has its own strip
+/// ([`monocle_strip_rect`]), a fullscreen zoom covers the bars, and a slot too
+/// small for a bar by the tab's rules has none.
+pub fn stack_bars(view: &ClientView, area: Rect, style: &BorderStyle) -> Vec<StackBar> {
+    if view.zoom == Some(ZoomMode::Fullscreen) {
+        return Vec::new();
+    }
+    layout_rects(view, area)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, rect)| {
+            let rect = rect?;
+            let (members, active) = view.slot_mates(idx)?;
+            let strip = match style {
+                BorderStyle::ZellijStyle if fits_zellij_border(rect.width, rect.height) => Rect {
+                    x: rect.x + 1,
+                    width: rect.width - 2,
+                    height: 1,
+                    ..rect
+                },
+                BorderStyle::TmuxStyle if rect.height >= 2 => Rect { height: 1, ..rect },
+                _ => return None,
+            };
+            Some(StackBar {
+                strip,
+                members,
+                active,
+            })
+        })
+        .collect()
+}
+
+/// The cell whose title is drawn at `(x, y)` of `strip`, which lists `members`.
+fn title_at(
+    view: &ClientView,
+    strip: Rect,
+    members: &[usize],
+    (x, y): (u16, u16),
+    style: &BorderStyle,
+    theme: &CompositorTheme,
+) -> Option<usize> {
+    if !rect_holds(strip, x, y) {
+        return None;
+    }
+    let titles: Vec<String> = members
+        .iter()
+        .map(|&i| cell_title(&view.cells[i]))
+        .collect();
+    let rel = (x - strip.x) as usize;
+    tab_strip_layout(&titles, strip.width as usize, style, theme)
+        .into_iter()
+        .find(|e| rel >= e.start && rel < e.end)
+        .map(|e| members[e.index])
+}
+
+/// The cell whose title in a [`StackBar`] is at `(x, y)`. A float's box covers
+/// the bars.
+pub fn stack_label_at(
+    view: &ClientView,
+    area: Rect,
+    x: u16,
+    y: u16,
+    style: &BorderStyle,
+    theme: &CompositorTheme,
+) -> Option<usize> {
+    if float_box(view, area).is_some_and(|r| rect_holds(r, x, y)) {
+        return None;
+    }
+    stack_bars(view, area, style)
+        .iter()
+        .find_map(|bar| title_at(view, bar.strip, &bar.members, (x, y), style, theme))
+}
+
+/// What a stack command does in `view`: the message for the local server, or
+/// the words that say why there is nothing to do. `None` for any other command.
+/// The neighbour is picked here, on this terminal's geometry, and sent by id.
+/// `add_key` is the binding that adds an existing pane to a view.
+pub fn stack_command(
+    view: &ClientView,
+    area: Rect,
+    cmd: &RemuxCommand,
+    add_key: Option<&str>,
+) -> Option<Result<ClientMessage, String>> {
+    enum Ask {
+        Into(FocusDirection),
+        Out(FocusDirection),
+        Step(bool),
+        Add,
+    }
+    let ask = match cmd {
+        RemuxCommand::PaneStackIntoLeft => Ask::Into(FocusDirection::Left),
+        RemuxCommand::PaneStackIntoRight => Ask::Into(FocusDirection::Right),
+        RemuxCommand::PaneStackIntoUp => Ask::Into(FocusDirection::Up),
+        RemuxCommand::PaneStackIntoDown => Ask::Into(FocusDirection::Down),
+        RemuxCommand::PaneUnstackLeft => Ask::Out(FocusDirection::Left),
+        RemuxCommand::PaneUnstackRight => Ask::Out(FocusDirection::Right),
+        RemuxCommand::PaneUnstackUp => Ask::Out(FocusDirection::Up),
+        RemuxCommand::PaneUnstackDown => Ask::Out(FocusDirection::Down),
+        RemuxCommand::PaneStackNext => Ask::Step(true),
+        RemuxCommand::PaneStackPrev => Ask::Step(false),
+        RemuxCommand::PaneStackAdd => Ask::Add,
+        _ => return None,
+    };
+    if view.cells.is_empty() {
+        return Some(Err("stack: this view has no cells".into()));
+    }
+    let (id, cell_id) = (view.id, view.focused_id());
+    Some(match ask {
+        Ask::Into(dir) => match view.stack_neighbor(dir.clone(), area) {
+            Some(target) => Ok(ClientMessage::ViewStackCell {
+                id,
+                cell_id,
+                target,
+            }),
+            None => {
+                let side = match dir {
+                    FocusDirection::Left => "to the left",
+                    FocusDirection::Right => "to the right",
+                    FocusDirection::Up => "above",
+                    FocusDirection::Down => "below",
+                };
+                Err(format!("stack: no cell {side}"))
+            }
+        },
+        Ask::Out(dir) if view.in_stack() => Ok(ClientMessage::ViewUnstackCell { id, cell_id, dir }),
+        Ask::Out(_) => Err("unstack: this cell is not in a stack".into()),
+        Ask::Step(next) => view
+            .stack_step(next)
+            .map(|cell_id| ClientMessage::ViewSetFocus { id, cell_id })
+            .ok_or_else(|| "stack: this cell is not in a stack".into()),
+        Ask::Add => {
+            let how = add_key.map_or(String::new(), |key| format!(", add one with {key}"));
+            Err(format!("stack add: a view shows existing panes{how}"))
+        }
+    })
 }
 
 /// Composite a view into an `area.height` x `area.width` buffer of
@@ -784,22 +954,17 @@ pub fn composite(
         Some(_) => layout_rects(view, area),
         None => cell_rects(view, area),
     };
+    let bars = stack_bars(view, area, style);
     for (i, cell) in view.cells.iter().enumerate() {
-        if let Some(Some(rect)) = rects.get(i) {
-            if floated == Some(i) {
-                draw_cell_frame(&mut buf, area, *rect, cell, false, theme, mode, style);
-                continue;
-            }
-            draw_cell(
-                &mut buf,
-                area,
-                *rect,
-                cell,
-                i == view.focused,
-                theme,
-                mode,
-                style,
-            );
+        let Some(Some(rect)) = rects.get(i) else {
+            continue;
+        };
+        let bar = bars.iter().find(|b| b.members[b.active] == i);
+        let local = buffer_local(*rect, area);
+        let focused = i == view.focused && floated != Some(i);
+        draw_cell_frame(&mut buf, local, view, i, bar, focused, theme, mode, style);
+        if floated != Some(i) {
+            draw_cell_content(&mut buf, cell, cell_content_rect(view, i, local, style));
         }
     }
     // Tmux style draws no per-cell border, so adjacent cells are separated by the
@@ -811,16 +976,8 @@ pub fn composite(
             .iter()
             .enumerate()
             .filter_map(|(i, c)| {
-                rects.get(i).copied().flatten().map(|r| {
-                    (
-                        c.id,
-                        Rect {
-                            x: r.x.saturating_sub(area.x),
-                            y: r.y.saturating_sub(area.y),
-                            ..r
-                        },
-                    )
-                })
+                let rect = rects.get(i).copied().flatten()?;
+                Some((c.id, buffer_local(rect, area)))
             })
             .collect();
         if local.len() > 1 {
@@ -847,18 +1004,22 @@ pub fn composite(
                 );
             }
         }
-        draw_cell(
-            &mut buf,
-            area,
-            rect,
-            &view.cells[i],
-            true,
-            theme,
-            mode,
-            &BorderStyle::ZellijStyle,
-        );
+        let local = buffer_local(rect, area);
+        let framed = &BorderStyle::ZellijStyle;
+        draw_cell_frame(&mut buf, local, view, i, None, true, theme, mode, framed);
+        let content = cell_content_rect(view, i, local, framed);
+        draw_cell_content(&mut buf, &view.cells[i], content);
     }
     buf
+}
+
+/// `rect` in the coordinates of a buffer whose origin is `area`'s.
+fn buffer_local(rect: Rect, area: Rect) -> Rect {
+    Rect {
+        x: rect.x.saturating_sub(area.x),
+        y: rect.y.saturating_sub(area.y),
+        ..rect
+    }
 }
 
 /// Index of the cell whose rect contains the point `(x, y)`, for mouse-click
@@ -866,7 +1027,8 @@ pub fn composite(
 /// (including a click on the reserved status row). In `Monocle` only the
 /// focused cell has a rect below the strip, but a click landing on a title in
 /// the top strip resolves to THAT cell, so clicking a strip entry pages to it;
-/// any other in-bounds click resolves to the focused cell.
+/// any other in-bounds click resolves to the focused cell. A title in a
+/// [`StackBar`] likewise resolves to the cell it names, shown or not.
 pub fn cell_at(
     view: &ClientView,
     area: Rect,
@@ -889,30 +1051,24 @@ pub fn cell_at(
     // (row `strip.y`) and the focused cell rect (below it) never overlap, so
     // checking it first is unambiguous.
     if let Some(strip) = monocle_strip_rect(view, area) {
-        if y == strip.y && x >= strip.x && x < strip.x + strip.width {
-            let titles: Vec<String> = view.cells.iter().map(cell_title).collect();
-            let rel = (x - strip.x) as usize;
-            if let Some(entry) = tab_strip_layout(&titles, strip.width as usize, style, theme)
-                .into_iter()
-                .find(|e| rel >= e.start && rel < e.end)
-            {
-                return Some(entry.index);
-            }
+        let all: Vec<usize> = (0..view.cells.len()).collect();
+        if let Some(idx) = title_at(view, strip, &all, (x, y), style, theme) {
+            return Some(idx);
         }
     }
-    cell_on_top(view, &rects, x, y)
+    stack_label_at(view, area, x, y, style, theme).or_else(|| cell_on_top(view, &rects, x, y))
 }
 
 /// The region of the screen a cell's content actually occupies, and where the
 /// source pane's grid starts within it.
 ///
 /// Every mouse/visual mapping into a cell goes through this so it can never
-/// disagree with what [`draw_cell`] painted. `origin` is the top-left of the
+/// disagree with what [`draw_cell_content`] painted. `origin` is the top-left of the
 /// painted content; `cols`/`rows` is its extent; `src_row0` is the source
 /// pane grid row shown on the first painted row.
 ///
 /// `src_row0` is where the two anchoring regimes differ, and getting it
-/// backwards shifts every selection by the difference: `draw_cell` shows
+/// backwards shifts every selection by the difference: `draw_cell_content` shows
 /// snapshot rows `start..` with `start = sr.saturating_sub(ih)`, so a snapshot
 /// TALLER than the interior is bottom-anchored (`src_row0 = sr - ih`, the top of
 /// the pane is cut off) while a SHORTER one is top-aligned at row 0 with blank
@@ -953,27 +1109,21 @@ pub fn cell_content_geometry(
     if rect.width == 0 || rect.height == 0 {
         return None;
     }
-    let (ix, iy, iw, ih) = cell_interior(
-        rect.x as usize,
-        rect.y as usize,
-        rect.width as usize,
-        rect.height as usize,
-        cell_style(view, idx, style),
-    );
-    if iw == 0 || ih == 0 {
+    let inner = cell_content_rect(view, idx, rect, style);
+    if inner.width == 0 || inner.height == 0 {
         return None;
     }
     let sr = snap.cells.len();
     if sr == 0 {
         return None;
     }
-    // Exactly `draw_cell`'s `start`: bottom-anchored when the snapshot overflows
+    // Exactly `blit_snapshot`'s `start`: bottom-anchored when the snapshot overflows
     // the interior, top-aligned (with blank rows below) when it underfills it.
-    let src_row0 = sr.saturating_sub(ih);
+    let src_row0 = sr.saturating_sub(inner.height as usize);
     Some(CellContentGeometry {
-        origin: (ix as u16, iy as u16),
-        cols: iw.min(snap.cols as usize) as u16,
-        rows: ih.min(sr) as u16,
+        origin: (inner.x, inner.y),
+        cols: inner.width.min(snap.cols),
+        rows: (inner.height as usize).min(sr) as u16,
         src_row0: src_row0 as u16,
     })
 }
@@ -1026,7 +1176,7 @@ pub fn cell_content_at(
 /// snapshot's cursor is visible and falls within the (clipped, bottom-anchored)
 /// interior. Returns `None` (cursor hidden) otherwise -- unfocused cells,
 /// disconnected cells, no snapshot, a hidden source cursor, or a cursor
-/// scrolled/clipped out of view. Mirrors [`draw_cell`]'s geometry exactly so
+/// scrolled/clipped out of view. Mirrors [`draw_cell_content`]'s geometry exactly so
 /// the cursor lands on the character it addresses.
 pub fn focused_cursor(view: &ClientView, area: Rect, style: &BorderStyle) -> Option<(u16, u16)> {
     let n = view.cells.len();
@@ -1048,19 +1198,12 @@ pub fn focused_cursor(view: &ClientView, area: Rect, style: &BorderStyle) -> Opt
     }
     let rects = cell_rects(view, area);
     let rect = rects.get(view.focused).copied().flatten()?;
-    // Rect and interior, in buffer-local coordinates (area origin subtracted),
-    // matching draw_cell.
-    let rx = (rect.x as usize).saturating_sub(area.x as usize);
-    let ry = (rect.y as usize).saturating_sub(area.y as usize);
-    let rw = rect.width as usize;
-    let rh = rect.height as usize;
-    if rw == 0 || rh == 0 {
+    let inner = cell_content_rect(view, view.focused, buffer_local(rect, area), style);
+    if inner.width == 0 || inner.height == 0 {
         return None;
     }
-    let (ix, iy, iw, ih) = cell_interior(rx, ry, rw, rh, cell_style(view, view.focused, style));
-    if iw == 0 || ih == 0 {
-        return None;
-    }
+    let (ix, iy) = (inner.x as usize, inner.y as usize);
+    let (iw, ih) = (inner.width as usize, inner.height as usize);
     // Bottom-anchoring: the shown window is rows `start..sr` of the snapshot.
     let sr = snap.cells.len();
     let start = sr.saturating_sub(ih);
@@ -1084,7 +1227,7 @@ pub fn focused_cursor(view: &ClientView, area: Rect, style: &BorderStyle) -> Opt
 /// view is detached, so that rect is a stale leftover describing a pane of some
 /// other session's layout -- scoping to it put the cursor in the wrong cell at a
 /// meaningless offset. This is the view's own answer, derived from the same
-/// [`cell_rects`]/[`cell_interior`] geometry that painted the cells.
+/// [`cell_rects`]/[`cell_content_rect`] geometry that painted the cells.
 ///
 /// The rect is the FOCUSED cell's painted content. When that cell has nothing to
 /// select (no snapshot yet, disconnected, or showing the "Active in session"
@@ -1103,14 +1246,8 @@ pub fn focused_cell_visual_scope(
     if rect.width == 0 || rect.height == 0 {
         return None;
     }
-    let (ix, iy, iw, ih) = cell_interior(
-        rect.x as usize,
-        rect.y as usize,
-        rect.width as usize,
-        rect.height as usize,
-        cell_style(view, idx, style),
-    );
-    if iw == 0 || ih == 0 {
+    let inner = cell_content_rect(view, idx, rect, style);
+    if inner.width == 0 || inner.height == 0 {
         return None;
     }
     match cell_content_geometry(view, area, idx, style) {
@@ -1127,14 +1264,14 @@ pub fn focused_cell_visual_scope(
             };
             Some((g.origin.0, g.origin.1, g.cols, g.rows, cc, cr))
         }
-        None => Some((ix as u16, iy as u16, iw as u16, ih as u16, 0, 0)),
+        None => Some((inner.x, inner.y, inner.width, inner.height, 0, 0)),
     }
 }
 
 /// Paint a pane snapshot into the `iw` x `ih` rectangle at `(ix, iy)` of `buf`.
 ///
 /// This is THE way a streamed [`PaneSnapshot`] becomes cells. A View cell is one
-/// caller ([`draw_cell`]); the `files` sidebar panel is the other, because a
+/// caller ([`draw_cell_content`]); the `files` sidebar panel is the other, because a
 /// file-manager panel is a pane snapshot painted into a rect and nothing else --
 /// the same problem, and so deliberately not a second blitter.
 ///
@@ -1175,102 +1312,66 @@ fn put(buf: &mut [Vec<RenderCell>], y: usize, x: usize, cell: RenderCell) {
     }
 }
 
-/// Draw one cell (border + snapshot) into `buf`. `rect` is in `area`-absolute
-/// coordinates; it is translated to buffer-local space using `area`'s origin.
+/// Draw the frame of cell `idx` into `buf`, if `style` gives it one, and the
+/// `bar` of the slot it is shown in. `rect` is in buffer coordinates.
 ///
-/// The frame is drawn by the SERVER's own border code so a view cell is
+/// Everything here is the SERVER's own border code, so a view cell is
 /// indistinguishable from a normal tab's pane:
 /// - `ZellijStyle`: [`draw_zellij_border`] paints the rounded corners, the
-///   `frame_active_fg`/`frame_fg` edges and the ` title ` top-border label — the
-///   cell's title is handed over as a single-entry "stack", which is exactly the
-///   shape a named single pane presents, so `build_top_border_content` renders it
-///   identically.
-/// - `TmuxStyle`: no border at all (as the server gives tmux panes none); the
-///   content runs edge-to-edge and [`composite`] draws the dividers between
-///   adjacent cells afterwards. The focus cue is the cursor, exactly as in a
-///   normal tmux-style tab.
+///   `frame_active_fg`/`frame_fg` edges and the titles in the top border. A cell
+///   with a slot of its own is handed over as a single-entry "stack", which is
+///   exactly the shape a named single pane presents.
+/// - `TmuxStyle`: no border at all (as the server gives tmux panes none), only
+///   the stack's tab bar; [`composite`] draws the dividers between adjacent
+///   cells afterwards. The focus cue is the cursor, exactly as in a normal
+///   tmux-style tab.
 #[allow(clippy::too_many_arguments)]
-fn draw_cell(
+fn draw_cell_frame(
     buf: &mut [Vec<RenderCell>],
-    area: Rect,
     rect: Rect,
-    cell: &ViewCell,
+    view: &ClientView,
+    idx: usize,
+    bar: Option<&StackBar>,
     focused: bool,
     theme: &CompositorTheme,
     mode: &str,
     style: &BorderStyle,
 ) {
-    let Some((ix, iy, iw, ih)) =
-        draw_cell_frame(buf, area, rect, cell, focused, theme, mode, style)
-    else {
-        return;
+    let (members, active) = match bar {
+        Some(bar) => (bar.members.clone(), bar.active),
+        None => (vec![idx], 0),
     };
-    if iw == 0 || ih == 0 {
-        return;
+    let titles = members
+        .iter()
+        .map(|&i| cell_title(&view.cells[i]))
+        .collect();
+    let ids = members.iter().map(|&i| view.cells[i].id).collect();
+    let stack_info = Some((titles, ids, active));
+    match style {
+        BorderStyle::ZellijStyle if fits_zellij_border(rect.width, rect.height) => {
+            draw_zellij_border(
+                buf,
+                rect,
+                &cell_border_fg(theme, focused),
+                &stack_info,
+                view.cells[idx].id,
+                mode,
+                theme,
+            );
+        }
+        BorderStyle::TmuxStyle if bar.is_some() => {
+            let mut regions = HitRegions::default();
+            draw_tmux_tab_bar(buf, rect, &stack_info, mode, &mut regions, theme);
+        }
+        _ => {}
     }
-    draw_cell_content(buf, cell, ix, iy, iw, ih);
-}
-
-/// Draw the frame of a cell, if `style` gives it one, and return its interior in
-/// buffer coordinates. `None` for a rect with no area.
-#[allow(clippy::too_many_arguments)]
-fn draw_cell_frame(
-    buf: &mut [Vec<RenderCell>],
-    area: Rect,
-    rect: Rect,
-    cell: &ViewCell,
-    focused: bool,
-    theme: &CompositorTheme,
-    mode: &str,
-    style: &BorderStyle,
-) -> Option<(usize, usize, usize, usize)> {
-    let ox = area.x as usize;
-    let oy = area.y as usize;
-    let rx = (rect.x as usize).saturating_sub(ox);
-    let ry = (rect.y as usize).saturating_sub(oy);
-    let rw = rect.width as usize;
-    let rh = rect.height as usize;
-    if rw == 0 || rh == 0 {
-        return None;
-    }
-
-    let (ix, iy, iw, ih) = cell_interior(rx, ry, rw, rh, style);
-
-    // A border was inset iff the interior is smaller than the rect.
-    if iw < rw && ih < rh {
-        // The title travels as a one-entry stack: `build_top_border_content`'s
-        // single-pane branch then renders ` title `, byte-for-byte what a named
-        // pane's top border shows. `cell_title` is never empty, so the label is
-        // always present.
-        let stack_info = Some((vec![cell_title(cell)], vec![cell.id], 0));
-        draw_zellij_border(
-            buf,
-            Rect {
-                x: rx as u16,
-                y: ry as u16,
-                width: rw as u16,
-                height: rh as u16,
-            },
-            &cell_border_fg(theme, focused),
-            &stack_info,
-            cell.id,
-            mode,
-            theme,
-        );
-    }
-    Some((ix, iy, iw, ih))
 }
 
 /// Paint what a cell holds into its interior: the snapshot, or the label that
 /// says why there is none.
-fn draw_cell_content(
-    buf: &mut [Vec<RenderCell>],
-    cell: &ViewCell,
-    ix: usize,
-    iy: usize,
-    iw: usize,
-    ih: usize,
-) {
+fn draw_cell_content(buf: &mut [Vec<RenderCell>], cell: &ViewCell, content: Rect) {
+    let (ix, iy) = (content.x as usize, content.y as usize);
+    let (iw, ih) = (content.width as usize, content.height as usize);
     // The source PANE is gone: the server said so, which outranks every other
     // state -- `disconnected`/`unavailable` are guesses about reachability, this
     // is a reported fact. Any snapshot still held is stale by definition, so it
@@ -1653,7 +1754,7 @@ pub fn cell_menu_facts(
         cell: cell.id,
         zoomed: view.zoom.is_some() && view.focused == idx,
         zoom_mode: view.zoom_mode,
-        monocle: matches!(view.layout, LayoutMode::Monocle(_)) && view.custom_tree.is_none(),
+        monocle: view.is_monocle(),
         blocked: goto_cell_target_at(view, idx, remote_connected)
             .err()
             .map(|r| r.reason()),
@@ -1670,17 +1771,11 @@ pub fn cell_menu_anchor(
     style: &BorderStyle,
 ) -> Option<(u16, u16)> {
     let rect = cell_rects(view, area).get(idx).copied().flatten()?;
-    let (ix, iy, iw, ih) = cell_interior(
-        rect.x as usize,
-        rect.y as usize,
-        rect.width as usize,
-        rect.height as usize,
-        cell_style(view, idx, style),
-    );
-    Some(if iw == 0 || ih == 0 {
+    let inner = cell_content_rect(view, idx, rect, style);
+    Some(if inner.width == 0 || inner.height == 0 {
         (rect.x, rect.y)
     } else {
-        (ix as u16, iy as u16)
+        (inner.x, inner.y)
     })
 }
 
@@ -2237,16 +2332,9 @@ mod tests {
             cell_menu_anchor(&v, area(80, 24), 1, &zj()),
             Some((rect.x + 1, rect.y + 1))
         );
-        let (ix, iy, _, _) = cell_interior(
-            rect.x as usize,
-            rect.y as usize,
-            rect.width as usize,
-            rect.height as usize,
-            &tmx(),
-        );
         assert_eq!(
             cell_menu_anchor(&v, area(80, 24), 1, &tmx()),
-            Some((ix as u16, iy as u16))
+            Some((rect.x, rect.y))
         );
         let m = view_n(2, monoclev(), 0);
         assert_eq!(
@@ -2480,8 +2568,8 @@ mod tests {
         let (rect, interior) = float_zoom_box(cells_area(a), (60, 50));
         for style in [BorderStyle::ZellijStyle, BorderStyle::TmuxStyle] {
             assert_eq!(
-                cell_content_size(rect, cell_style(&v, 0, &style)),
-                (interior.width, interior.height),
+                cell_content_rect(&v, 0, rect, &style),
+                interior,
                 "{style:?}"
             );
             assert_eq!(cell_style(&v, 1, &style), &style, "the other cell's style");
@@ -2599,7 +2687,7 @@ mod tests {
         let a = area(80, 25);
         let v = view_of(vec![cell_with(1, Some(snap_numbered(40, 100)))], gridv(), 0);
         let g = cell_content_geometry(&v, a, 0, &zj()).expect("geometry");
-        let (_, _, _, ih) = cell_interior(0, 0, 80, 24, &zj());
+        let ih = cell_content_rect(&v, 0, area(80, 24), &zj()).height as usize;
         assert_eq!(g.src_row0 as usize, 100 - ih);
         assert_eq!(g.rows as usize, ih);
         // The top painted row maps to the first row actually shown.
@@ -4265,7 +4353,7 @@ mod tests {
         use crate::screen::Screen;
         use crate::server::compositor::StatusInfo;
         use crate::server::session::TabActivity;
-        let mut tree = view.auto_tree();
+        let mut tree = view_tree(view).into_owned();
         name_stacks(&mut tree);
         let inner = cells_area(a);
         let screens: Vec<(PaneId, Screen)> = view
@@ -4394,22 +4482,27 @@ mod tests {
 
     /// The subscription size is the region actually painted, per style.
     #[test]
-    fn cell_content_size_tracks_the_border_style() {
+    fn the_content_rect_tracks_the_border_style() {
+        let v = view_n(1, gridv(), 0);
+        let size = |rect, style: &BorderStyle| {
+            let c = cell_content_rect(&v, 0, rect, style);
+            (c.width, c.height)
+        };
         let r = Rect {
             x: 0,
             y: 0,
             width: 40,
             height: 12,
         };
-        assert_eq!(cell_content_size(r, &zj()), (38, 10));
-        assert_eq!(cell_content_size(r, &tmx()), (40, 12));
+        assert_eq!(size(r, &zj()), (38, 10));
+        assert_eq!(size(r, &tmx()), (40, 12));
         // Below the shared border threshold zellij also goes edge-to-edge.
         let tiny = Rect {
             width: 2,
             height: 2,
             ..r
         };
-        assert_eq!(cell_content_size(tiny, &zj()), (2, 2));
+        assert_eq!(size(tiny, &zj()), (2, 2));
     }
 
     /// The tmux Monocle strip is the server's tab bar (status-bar background),
@@ -4444,6 +4537,313 @@ mod tests {
         assert_eq!(cell_at(&view, a, strip.x, strip.y, &tmx(), &tt()), Some(0));
     }
 
+    // -- Stacks ---------------------------------------------------------------
+
+    /// Four cells, the second and third in one stack with the second shown and
+    /// focused: `[1] [2*, 3] [4]`.
+    fn stacked() -> ClientView {
+        let mut v = view_n(4, columnsv(), 1);
+        let mut tree = LayoutNode::new_stack(1);
+        tree.split_vertical(1, 4);
+        tree.split_vertical(1, 2);
+        tree.add_to_stack(2, 3);
+        tree.activate(2);
+        v.custom_tree = Some(tree);
+        v
+    }
+
+    fn both_styles() -> [BorderStyle; 2] {
+        [zj(), tmx()]
+    }
+
+    #[test]
+    fn a_stack_shows_one_cell_and_its_bar_names_them_all() {
+        let a = area(160, 30);
+        let v = stacked();
+        for style in both_styles() {
+            assert!(cell_rects(&v, a)[2].is_none(), "the other member is hidden");
+            let bars = stack_bars(&v, a, &style);
+            assert_eq!(bars.len(), 1, "{style:?}");
+            assert_eq!((&bars[0].members, bars[0].active), (&vec![1, 2], 0));
+            let row: String = composite(&v, a, &tt(), "NORMAL", &style)[0]
+                .iter()
+                .map(|c| c.c)
+                .collect();
+            let strip = bars[0].strip;
+            let bar: String = row
+                .chars()
+                .skip(strip.x as usize)
+                .take(strip.width as usize)
+                .collect();
+            assert!(bar.contains("pane 2") && bar.contains("pane 3"), "{bar:?}");
+            assert!(
+                !bar.contains("pane 1") && !bar.contains("pane 4"),
+                "{bar:?}"
+            );
+        }
+    }
+
+    /// Every column of a bar resolves to the cell `tab_strip_layout` put there.
+    #[test]
+    fn a_bars_labels_are_hit_where_they_are_drawn() {
+        let a = area(160, 30);
+        let v = stacked();
+        for style in both_styles() {
+            let bar = stack_bars(&v, a, &style).remove(0);
+            let titles: Vec<String> = [1, 2].iter().map(|&i| cell_title(&v.cells[i])).collect();
+            let entries = tab_strip_layout(&titles, bar.strip.width as usize, &style, &tt());
+            assert_eq!(entries.len(), 2);
+            for col in 0..bar.strip.width {
+                let want = entries
+                    .iter()
+                    .find(|e| (e.start..e.end).contains(&(col as usize)))
+                    .map(|e| bar.members[e.index]);
+                let at = |y| stack_label_at(&v, a, bar.strip.x + col, y, &style, &tt());
+                assert_eq!(at(bar.strip.y), want, "{style:?} column {col}");
+                assert_eq!(at(bar.strip.y + 1), None);
+                let clicked = cell_at(&v, a, bar.strip.x + col, bar.strip.y, &style, &tt());
+                assert_eq!(clicked, want.or(Some(1)), "{style:?} column {col}");
+            }
+        }
+    }
+
+    /// The whole frame above the status bar, not only the bar, is what a tab
+    /// with the same tree draws.
+    #[test]
+    fn a_stacked_cell_looks_like_a_tabs_stack() {
+        let a = area(160, 30);
+        let mut v = stacked();
+        for c in &mut v.cells {
+            c.snapshot = Some(snap_filled(0, 0, ' '));
+        }
+        for style in both_styles() {
+            for focused in [1, 0] {
+                v.focused = focused;
+                let vbuf = composite(&v, a, &tt(), "NORMAL", &style);
+                let sbuf = server_frame(&v, a, &style);
+                for y in 0..a.height as usize - 1 {
+                    for x in 0..a.width as usize {
+                        let (c, s) = (&vbuf[y][x], &sbuf[y][x]);
+                        assert_eq!(
+                            (c.c, &c.fg, &c.bg, c.bold),
+                            (s.c, &s.fg, &s.bg, s.bold),
+                            "{style:?} focused {focused} at ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tmux_stack_loses_one_content_row_to_its_bar_everywhere() {
+        let a = area(160, 30);
+        let mut v = stacked();
+        let rect = cell_rects(&v, a)[1].unwrap();
+        let content = cell_content_rect(&v, 1, rect, &tmx());
+        assert_eq!(
+            content,
+            Rect {
+                y: rect.y + 1,
+                height: rect.height - 1,
+                ..rect
+            }
+        );
+        let alone = cell_rects(&v, a)[0].unwrap();
+        assert_eq!(cell_content_rect(&v, 0, alone, &tmx()), alone);
+        assert_eq!(
+            cell_content_rect(&v, 1, rect, &zj()).height,
+            rect.height - 2,
+            "a zellij bar is in the frame's top line"
+        );
+
+        let mut snap = snap_filled(content.width, content.height, 'x');
+        snap.cursor_visible = true;
+        v.cells[1].snapshot = Some(snap);
+        assert_eq!(focused_cursor(&v, a, &tmx()), Some((content.x, content.y)));
+        assert_eq!(
+            cell_content_at(&v, a, content.x, content.y, &tmx()),
+            Some((1, 0, 0))
+        );
+        assert_eq!(cell_content_at(&v, a, rect.x, rect.y, &tmx()), None);
+        assert_eq!(
+            cell_menu_anchor(&v, a, 1, &tmx()),
+            Some((content.x, content.y))
+        );
+    }
+
+    #[test]
+    fn a_fullscreen_zoom_covers_the_bars_and_a_float_leaves_them() {
+        let a = area(160, 30);
+        let mut v = stacked();
+        for style in both_styles() {
+            let bar = stack_bars(&v, a, &style);
+            v.zoom = Some(ZoomMode::Fullscreen);
+            assert!(stack_bars(&v, a, &style).is_empty());
+            let rect = cell_rects(&v, a)[1].unwrap();
+            let single = view_n(1, gridv(), 0);
+            assert_eq!(
+                cell_content_rect(&v, 1, rect, &style),
+                cell_content_rect(&single, 0, rect, &style),
+                "no row is kept for a bar that is not drawn"
+            );
+            v.zoom = Some(ZoomMode::Float);
+            assert_eq!(stack_bars(&v, a, &style), bar);
+            v.float_pct = (100, 100);
+            let strip = bar[0].strip;
+            assert_eq!(
+                stack_label_at(&v, a, strip.x + 2, strip.y, &style, &tt()),
+                None,
+                "a box over the bar takes the click"
+            );
+            v.float_pct = (90, 90);
+            v.zoom = None;
+        }
+    }
+
+    #[test]
+    fn an_automatic_view_and_a_slot_too_small_have_no_bar() {
+        let a = area(160, 30);
+        for style in both_styles() {
+            assert!(stack_bars(&view_n(4, columnsv(), 0), a, &style).is_empty());
+            assert!(stack_bars(&view_n(4, monoclev(), 0), a, &style).is_empty());
+            assert!(stack_bars(&stacked(), area(160, 2), &style).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_hand_arrangement_made_from_monocle_moves_focus_by_position() {
+        let a = area(160, 30);
+        let inner = cells_area(a);
+        let mut v = stacked();
+        v.layout = monoclev();
+        v.focused = 0;
+        assert!(
+            !v.move_focus(FocusDirection::Down, inner),
+            "paging would go to the next cell"
+        );
+        assert!(v.move_focus(FocusDirection::Right, inner));
+        assert_eq!(v.focused, 1);
+        assert!(v.move_focus(FocusDirection::Right, inner));
+        assert_eq!(v.focused, 2, "along the stack first, as in a tab");
+        v.custom_tree.as_mut().unwrap().activate(3);
+        assert!(v.move_focus(FocusDirection::Right, inner));
+        assert_eq!(v.focused, 3, "then out of it");
+        assert!(v.move_focus(FocusDirection::Left, inner));
+        assert_eq!(v.focused, 2, "back to the member that is shown");
+    }
+
+    /// The message as it goes out, which can be compared.
+    fn wire(msg: ClientMessage) -> String {
+        serde_json::to_string(&msg).unwrap()
+    }
+
+    fn sent(v: &ClientView, cmd: RemuxCommand) -> Result<String, String> {
+        stack_command(v, area(160, 30), &cmd, Some("Ctrl-a w a"))
+            .expect("a stack command")
+            .map(wire)
+    }
+
+    #[test]
+    fn stack_next_and_previous_wrap_in_the_focused_stack() {
+        let mut v = stacked();
+        let focus = |cell_id| Ok(wire(ClientMessage::ViewSetFocus { id: 0, cell_id }));
+        assert_eq!(sent(&v, RemuxCommand::PaneStackNext), focus(3));
+        assert_eq!(sent(&v, RemuxCommand::PaneStackPrev), focus(3));
+        v.focused = 2;
+        v.custom_tree.as_mut().unwrap().activate(3);
+        assert_eq!(sent(&v, RemuxCommand::PaneStackNext), focus(2));
+        v.focused = 0;
+        let refusal = Err("stack: this cell is not in a stack".to_string());
+        assert_eq!(sent(&v, RemuxCommand::PaneStackNext), refusal);
+
+        let m = view_n(3, monoclev(), 2);
+        assert_eq!(sent(&m, RemuxCommand::PaneStackNext), focus(1));
+        assert_eq!(sent(&m, RemuxCommand::PaneStackPrev), focus(2));
+        let one = view_n(1, monoclev(), 0);
+        assert_eq!(sent(&one, RemuxCommand::PaneStackNext), refusal);
+    }
+
+    #[test]
+    fn a_stack_command_names_the_cell_beside_or_says_why_not() {
+        let v = view_n(2, columnsv(), 0);
+        assert_eq!(
+            sent(&v, RemuxCommand::PaneStackIntoRight),
+            Ok(wire(ClientMessage::ViewStackCell {
+                id: 0,
+                cell_id: 1,
+                target: 2
+            }))
+        );
+        let mut zoomed = view_n(2, columnsv(), 0);
+        zoomed.zoom = Some(ZoomMode::Fullscreen);
+        assert_eq!(
+            sent(&zoomed, RemuxCommand::PaneStackIntoRight),
+            sent(&v, RemuxCommand::PaneStackIntoRight),
+            "the neighbour is the one in the arrangement under the zoom"
+        );
+        for (cmd, side) in [
+            (RemuxCommand::PaneStackIntoLeft, "to the left"),
+            (RemuxCommand::PaneStackIntoUp, "above"),
+            (RemuxCommand::PaneStackIntoDown, "below"),
+        ] {
+            assert_eq!(sent(&v, cmd), Err(format!("stack: no cell {side}")));
+        }
+        let last = view_n(2, columnsv(), 1);
+        assert_eq!(
+            sent(&last, RemuxCommand::PaneStackIntoRight),
+            Err("stack: no cell to the right".into())
+        );
+        assert_eq!(
+            sent(&v, RemuxCommand::PaneUnstackLeft),
+            Err("unstack: this cell is not in a stack".into())
+        );
+        assert_eq!(
+            sent(&stacked(), RemuxCommand::PaneUnstackDown),
+            Ok(wire(ClientMessage::ViewUnstackCell {
+                id: 0,
+                cell_id: 2,
+                dir: FocusDirection::Down
+            }))
+        );
+        assert_eq!(
+            sent(&v, RemuxCommand::PaneStackAdd),
+            Err("stack add: a view shows existing panes, add one with Ctrl-a w a".into())
+        );
+        let unbound = stack_command(&v, area(160, 30), &RemuxCommand::PaneStackAdd, None)
+            .map(|r| r.map(wire));
+        assert_eq!(
+            unbound,
+            Some(Err("stack add: a view shows existing panes".into()))
+        );
+        let empty = view_n(0, columnsv(), 0);
+        for cmd in [
+            RemuxCommand::PaneStackIntoLeft,
+            RemuxCommand::PaneUnstackUp,
+            RemuxCommand::PaneStackNext,
+            RemuxCommand::PaneStackAdd,
+        ] {
+            let got = sent(&empty, cmd);
+            assert_eq!(got, Err("stack: this view has no cells".into()));
+        }
+        assert!(stack_command(&v, area(160, 30), &RemuxCommand::PaneClose, None).is_none());
+    }
+
+    #[test]
+    fn only_a_hidden_cell_whose_pane_is_shown_is_a_hidden_alias() {
+        let a = area(160, 30);
+        let mut v = stacked();
+        let aliases = |v: &ClientView| -> Vec<bool> {
+            let rects = cell_rects(v, a);
+            (0..4).map(|i| v.is_hidden_alias(&rects, i)).collect()
+        };
+        assert_eq!(aliases(&v), [false; 4]);
+        v.cells[2].pane_id = v.cells[1].pane_id;
+        assert_eq!(aliases(&v), [false, false, true, false]);
+        v.cells[2].conn = ConnId::Remote("mini".into());
+        assert_eq!(aliases(&v), [false; 4], "the same id on another server");
+    }
+
     // -- Border drag ----------------------------------------------------------
 
     fn columnsv() -> LayoutMode {
@@ -4452,9 +4852,10 @@ mod tests {
 
     fn with_snapshots(mut v: ClientView, a: Rect, style: &BorderStyle) -> ClientView {
         let rects = cell_rects(&v, a);
-        for (cell, rect) in v.cells.iter_mut().zip(rects) {
-            let (w, h) = cell_content_size(rect.unwrap(), style);
-            cell.snapshot = Some(snap_filled(w, h, 'x'));
+        for (i, rect) in rects.into_iter().enumerate() {
+            let Some(rect) = rect else { continue };
+            let c = cell_content_rect(&v, i, rect, style);
+            v.cells[i].snapshot = Some(snap_filled(c.width, c.height, 'x'));
         }
         v
     }
