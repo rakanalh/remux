@@ -44,6 +44,9 @@ A view takes over the keyboard while it's on screen. The familiar pane keys act 
 | Move the focused cell | `Alt-H` / `Alt-J` / `Alt-K` / `Alt-L` |
 | Resize the focused cell | `Ctrl-a p R` then `h` / `j` / `k` / `l` |
 | Resize two cells with the mouse | drag the border between them |
+| Fold the focused cell into the neighbour's stack | `Ctrl-a p S` then `h` / `j` / `k` / `l` |
+| Take the focused cell out of its stack, on that side | `Ctrl-a p U` then `h` / `j` / `k` / `l` |
+| Next / previous cell in the stack | `Ctrl-a p ]` / `Ctrl-a p [` |
 | Make the focused cell the master | `Alt-m` or `Ctrl-a p m` |
 | Remove the focused cell from the view | `Ctrl-a w x` or `Ctrl-a p x` |
 | Open a cell's menu: zoom, go to tab, remove from view, close pane | Right click the cell, or `Ctrl-a p Space` for the focused cell |
@@ -66,6 +69,17 @@ In Monocle, a title strip along the top names every cell:
 
 ![A view in Monocle layout with its title strip](../../assets/screenshots/view-monocle.png)
 
+## Stacks in a view
+
+Several cells can share one slot, as panes do in a tab's [stack](/remux/layouts/#pane-stacks). One of them is visible, the slot's bar names them all, and the cells can come from different sessions and machines. The keys are the tab's: `Ctrl-a p S` and a direction folds the focused cell into the stack of the neighbour on that side, and `Ctrl-a p U` and a direction takes it out again. Stacking and unstacking switch the view to `custom` and end a zoom. Switching to another layout drops the stacks, because the view does not remember the arrangement.
+
+- `Ctrl-a p ]` and `Ctrl-a p [` show the next or previous cell of the stack. `Alt-h`/`j`/`k`/`l` step through it before they cross to the next slot.
+- `Alt-H` and `Alt-L` move the focused cell along its stack, and at the end take it out. `Alt-J` and `Alt-K` take it out at once, below or above.
+- A click on a title shows that cell. A right click on a title opens that cell's menu.
+- The focused cell is always the visible one, on every terminal showing the view. A hidden cell keeps running and does not affect its pane's size.
+
+When there is nothing to do, such as no neighbour on that side, the view's bar says so. `Ctrl-a p a`, which opens a new pane in the stack of a tab, is refused with a message too: a view only shows panes that exist, so add one with `Ctrl-a w a`.
+
 ## A pane in two places
 
 A pane can be on screen in its own session and in a view at the same time. While its own tab is showing in any attached terminal, the view's cell shows an **Active in session** placeholder instead of a copy, and the pane keeps its full size in its real tab. The cell comes back as soon as you leave that tab.
@@ -86,13 +100,11 @@ In the session manager, with a view or one of its cells highlighted:
 | Remove the highlighted cell | `v` `x` |
 | Delete the view | `v` `d`, or `d` then `y` to confirm |
 
-## Shared, but not saved
+## Shared and saved
 
 Views live on your local Remux server, so every terminal attached to it sees the same views. Adding a cell, moving focus, changing the layout or zooming in one terminal shows up in all the others. Their cells can still point at panes on any connected remote.
 
-:::note
-Views are kept in memory only. They are gone after `remux stop` or `remux restart`, even when your sessions are restored.
-:::
+Views are saved with your sessions and come back after `remux stop` or `remux restart`, stacks included. A cell whose pane no longer exists is dropped, and a view left with no cells is deleted. A cell on a remote shows `checking` and the remote's name until this terminal has heard from that remote, and one whose session has not been restored yet says `session not restored`.
 
 ## Related
 
