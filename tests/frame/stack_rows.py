@@ -659,6 +659,34 @@ def case_float_popup():
               f"float_popup: {style}: a press inside the float never reaches a label under it")
 
 
+def case_bg_tab():
+    r = Rig("bg_tab")
+    yield r
+    r.cmd("TabNew")
+    ids = r.watched(r.stack(["a", "b", "c", "d"]))
+    check(r.sizes(ids) == [(FULL - 3, COLS - 2)] * 4, f"bg_tab: four members ({r.sizes(ids)})")
+
+    def back(kind):
+        r.cmd({"TabGoto": 0})
+        gone = ids.pop(0)
+        r.cmd({"PaneCloseById": {"session": "main", "pane_id": gone}})
+        x = r.status().index("Tab 2") + 1
+        if kind == "left":
+            r.click(x, ROWS - 1)
+        else:
+            r.c.send({"RightClick": {"x": x, "y": ROWS - 1, "release": False}})
+            r.pump(0.3)
+        r.settle(ids)
+        r.pump(0.2)
+        p = parse(r.grid)
+        want = FULL - (len(ids) - 1)
+        check(p is not None and p["rows"] == want and r.sizes(ids) == [(want, COLS - 2)] * len(ids),
+              f"bg_tab: a {kind} click on the tab label sizes every member ({p and p['rows']}, {r.sizes(ids)})")
+
+    back("left")
+    back("right")
+
+
 CASES = {n[len("case_"):]: f for n, f in list(globals().items()) if n.startswith("case_")}
 
 

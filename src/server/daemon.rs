@@ -14233,6 +14233,7 @@ async fn handle_mouse_button(
                 let mut st = state.lock().await;
                 let _ = st.goto_tab(&session_name, tab_index);
             }
+            resize_session_panes(&session_name, state, panes, clients, config).await?;
             // The clicked tab's focused pane may be one this client scrolled
             // back, which the broadcast below would skip.
             // `TabTreeEntry::is_active` is in the pushed payload, so a tab-bar
@@ -14418,6 +14419,7 @@ async fn right_click_target(
             let Some((tab_id, count)) = opened else {
                 return Ok(());
             };
+            resize_session_panes(session_name, state, panes, clients, config).await?;
             clear_mouse_gesture(clients, client_id).await;
             mark_focus_changed();
             broadcast_full_render(session_name, state, panes, clients, config, prev_frames).await;
