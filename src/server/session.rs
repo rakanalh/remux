@@ -196,23 +196,29 @@ impl ServerView {
         }
     }
 
-    /// Apply `change` to the arrangement, then focus `cell_id` and release any
-    /// zoom. `change` reports whether it did anything. When it did not, the view
-    /// is left as it was, still automatic if it was, and `Err(refusal)` is
-    /// returned.
+    /// Apply `change` to the arrangement of the focused cell `cell_id`, then
+    /// release any zoom. `change` reports whether it did anything. When it did
+    /// not, the view is left as it was, still automatic if it was, and
+    /// `Err(refusal)` is returned.
+    ///
+    /// A client names the cell that was focused when the key was pressed. A
+    /// request for any other cell is refused, because another terminal moved
+    /// focus in between: the neighbour was picked for a cell that is no longer
+    /// there, and acting would also take focus back from that terminal.
     fn rearrange(
         &mut self,
         cell_id: CellId,
         refusal: &'static str,
         change: impl FnOnce(&mut LayoutNode) -> bool,
     ) -> Result<(), &'static str> {
-        let focused = self.index_of_id(cell_id).ok_or("no such cell")?;
+        if self.index_of_id(cell_id).ok_or("no such cell")? != self.focused {
+            return Err("not the focused cell");
+        }
         let mut tree = self.custom_tree.clone().unwrap_or_else(|| self.auto_tree());
         if !change(&mut tree) {
             return Err(refusal);
         }
         self.custom_tree = Some(tree);
-        self.focused = focused;
         self.zoom = None;
         self.show_focused();
         Ok(())
@@ -1436,8 +1442,8 @@ impl ServerState {
         changed
     }
 
-    /// Move cell `cell_id` of view `id` into the stack of cell `target`, as its
-    /// shown member, and focus it. A hand arrangement, so the view becomes
+    /// Move the focused cell `cell_id` of view `id` into the stack of cell
+    /// `target`, as its shown member. A hand arrangement, so the view becomes
     /// Custom and any zoom is released, as in a tab. `Err` names why nothing
     /// changed.
     pub fn view_stack_cell(
@@ -3455,14 +3461,51 @@ mod tests {
         }
     }
 
+    /// The client sends the cell focused when the key was pressed, so another
+    /// terminal may have moved focus since. Acting anyway would stack a cell
+    /// beside a target picked for another cell, and take focus back.
     #[test]
-    fn stacking_an_unfocused_cell_leaves_the_focused_cell_shown() {
+    fn a_request_for_a_cell_that_is_not_focused_is_refused() {
         let (mut st, id) = columns_view(4);
         let ids = order(&st);
         st.views[0].focused = 1;
-        assert_eq!(st.view_stack_cell(id, ids[3], ids[1]), Ok(()));
-        assert_eq!(st.views[0].focused_id(), ids[3], "the mover takes focus");
-        assert!(shown(&st).contains(&st.views[0].focused_id()));
+        let before = serde_json::to_string(&st).unwrap();
+        assert_eq!(
+            st.view_stack_cell(id, ids[3], ids[2]),
+            Err("not the focused cell")
+        );
+        assert_eq!(serde_json::to_string(&st).unwrap(), before);
+
+        let (mut st, id, ids) = stacked_view();
+        let before = serde_json::to_string(&st).unwrap();
+        assert_eq!(
+            st.view_unstack_cell(id, ids[2], FocusDirection::Left),
+            Err("not the focused cell")
+        );
+        assert!(
+            !st.view_move_cell(id, ids[2], FocusDirection::Right, VIEW_AREA),
+            "a move off the end of the stack is an unstack"
+        );
+        assert_eq!(serde_json::to_string(&st).unwrap(), before);
+    }
+
+    /// A tab's `PaneMove*` keeps a float while the pane moves along its stack
+    /// and ends it when the pane leaves the stack, like any other unstack.
+    #[test]
+    fn a_float_stays_on_a_move_along_the_stack_and_ends_out_of_it() {
+        let (mut st, id, ids) = stacked_view();
+        st.views[0].zoom = Some(ZoomMode::Float);
+        assert!(st.view_move_cell(id, ids[1], FocusDirection::Right, VIEW_AREA));
+        assert_eq!(stack_holding(&st, ids[1]), vec![ids[2], ids[1]]);
+        assert_eq!(st.views[0].zoom, Some(ZoomMode::Float));
+        assert!(st.view_move_cell(id, ids[1], FocusDirection::Right, VIEW_AREA));
+        assert_eq!(st.views[0].zoom, None);
+
+        let (mut st, id, ids) = monocle_view(3, 1);
+        st.views[0].zoom = Some(ZoomMode::Float);
+        assert!(st.view_move_cell(id, ids[1], FocusDirection::Right, VIEW_AREA));
+        assert_eq!(st.views[0].layout_name(), "monocle");
+        assert_eq!(st.views[0].zoom, Some(ZoomMode::Float));
     }
 
     #[test]

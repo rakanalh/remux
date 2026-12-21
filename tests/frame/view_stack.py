@@ -15,7 +15,10 @@ Every case starts from a View of its own, four cells in columns.
   move         a move along the stack, then out of it; in Monocle the layout
                stays `monocle`
   refused      an unknown View, cell or target, the same cell, one stack
-               already, no stack: nothing broadcast, one log line each
+               already, no stack, a cell that is not focused: nothing
+               broadcast, nothing saved, one log line each
+  stale        a stack request for the cell that WAS focused, after another
+               terminal moved focus, is refused
   drops        ViewSetLayout, ViewCycleLayout and ViewSetMaster drop the stacks
   persist      a stop and start on the same dirs: same stack, same shown cell
   heal         a state.json edited to hide the focused cell: shown after a start
@@ -25,6 +28,7 @@ Run:  python3 tests/frame/view_stack.py [case ...]
 import json
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import Client, Server, name_of  # noqa: E402
@@ -99,6 +103,12 @@ class Rig:
         self.cells = [c["id"] for c in self.lists()[-1]["cells"]]
         return self.cells
 
+    def stack(self, cell, target):
+        """Stack `cell` onto `target` as a client does: the server acts only on
+        the focused cell."""
+        self.send("ViewSetFocus", cell_id=cell)
+        self.send("ViewStackCell", cell_id=cell, target=target)
+
     def send(self, message, **fields):
         self.a.send({message: {"id": self.vid, **fields}})
 
@@ -127,7 +137,7 @@ class Rig:
     def stacked(self):
         """Cell 2 stacked onto cell 3."""
         c = self.new_view()
-        self.send("ViewStackCell", cell_id=c[1], target=c[2])
+        self.stack(c[1], c[2])
         self.after("stack")
         return c
 
@@ -151,6 +161,7 @@ def expect(view, slots, focus):
 
 def case_stack(r):
     c = r.new_view()
+    r.send("ViewSetFocus", cell_id=c[1])
     r.send("ViewToggleZoom", mode="fullscreen")
     assert r.after("zoom")["zoomed"]
     r.send("ViewStackCell", cell_id=c[1], target=c[2])
@@ -186,7 +197,7 @@ def case_remove_shown(r):
     # The last cell of the View stacked onto the first: the index rule would
     # focus its neighbour in the list instead of its mate.
     c = r.new_view()
-    r.send("ViewStackCell", cell_id=c[3], target=c[0])
+    r.stack(c[3], c[0])
     r.after("stack")
     r.send("ViewRemoveCell", cell_id=c[3])
     expect(r.after("remove last"), [([c[0]], c[0]), ([c[1]], c[1]), ([c[2]], c[2])], c[0])
@@ -209,6 +220,48 @@ def case_move(r):
     return "along the stack, then out of it; a Monocle View stays automatic"
 
 
+def state_file():
+    path = f"{RUNDIR}/data/remux/state.json"
+    try:
+        st = os.stat(path)
+        with open(path, "rb") as f:
+            return st.st_mtime_ns, f.read()
+    except FileNotFoundError:
+        return None
+
+
+def settled_state(quiet=1.2, timeout=10.0):
+    """`state.json` once no save has touched it for `quiet` seconds. Focus and
+    resize saves are coalesced over a short burst, so one may still be due."""
+    end = time.time() + timeout
+    last, since = state_file(), time.time()
+    while time.time() < end:
+        time.sleep(0.1)
+        now = state_file()
+        if now != last:
+            last, since = now, time.time()
+        elif time.time() - since >= quiet:
+            return now
+    raise AssertionError("state.json never settled")
+
+
+def barrier(r):
+    """Every message A sent before this has been handled: the server answers
+    A's messages in order. A Ping changes and saves nothing."""
+    r.a.send({"Ping": {"nonce": 77}})
+    while r.await_a("Pong")["nonce"] != 77:
+        pass
+
+
+def unsaved(r, before, what, window=1.5):
+    """Nothing wrote `state.json` within `window` seconds of the barrier, which
+    is longer than the server's save coalescing."""
+    end = time.time() + window
+    while time.time() < end:
+        assert state_file() == before, f"{what}: state.json was written"
+        time.sleep(0.05)
+
+
 def case_refused(r):
     other = r.stacked()
     tree = r.lists()[-1]["custom_tree"]
@@ -217,15 +270,19 @@ def case_refused(r):
         ("ViewStackCell", dict(cell_id=other[1], target=other[1]), "itself"),
         ("ViewStackCell", dict(cell_id=999, target=other[1]), "no such cell"),
         ("ViewStackCell", dict(cell_id=other[1], target=999), "no such cell"),
-        ("ViewUnstackCell", dict(cell_id=other[0], dir="Left"), "not in a stack"),
+        ("ViewStackCell", dict(cell_id=other[3], target=other[0]), "not the focused cell"),
+        ("ViewUnstackCell", dict(cell_id=other[2], dir="Left"), "not the focused cell"),
         ("ViewUnstackCell", dict(cell_id=999, dir="Left"), "no such cell"),
     ]
+    before = settled_state()
     start = len(r.srv.log())
     for message, fields, _ in attempts:
         r.send(message, **fields)
     unknown = r.vid + 100
     r.a.send({"ViewStackCell": {"id": unknown, "cell_id": other[0], "target": other[1]}})
     r.a.send({"ViewUnstackCell": {"id": unknown, "cell_id": other[0], "dir": "Left"}})
+    barrier(r)
+    unsaved(r, before, "a refusal")
     got = r.lists()
     assert len(got) == 1, f"a refusal was broadcast: {len(got) - 1} extra ViewList(s)"
     assert got[0]["custom_tree"] == tree, got[0]
@@ -237,10 +294,37 @@ def case_refused(r):
         assert message in line and why in line, f"{line!r} does not say {message}: {why}"
 
     c = r.new_view()
+    before = settled_state()
+    start = len(r.srv.log())
     r.send("ViewUnstackCell", cell_id=c[0], dir="Left")
+    barrier(r)
+    unsaved(r, before, "an unstack of a cell in no stack")
     got = r.lists()
     assert len(got) == 1 and got[0]["custom_tree"] is None, got
-    return f"{len(wanted)} refusals: no broadcast, one log line each, the View unchanged"
+    lines = [l for l in r.srv.log()[start:].split("\n") if "refused:" in l]
+    assert len(lines) == 1 and "not in a stack" in lines[0], lines
+    return (f"{len(wanted) + 1} refusals: no broadcast, nothing saved, one log line each, "
+            "the View unchanged")
+
+
+def case_stale(r):
+    c = r.new_view()
+    r.send("ViewSetFocus", cell_id=c[1])
+    r.after("focus")
+    # Terminal A asked to stack cell 2, the one focused when it pressed the key;
+    # terminal B moved focus before that request arrived.
+    r.send("ViewSetFocus", cell_id=c[3])
+    focus = r.after("the other terminal's focus")
+    start = len(r.srv.log())
+    for message, fields in (("ViewStackCell", dict(cell_id=c[1], target=c[2])),
+                            ("ViewUnstackCell", dict(cell_id=c[1], dir="Left"))):
+        r.send(message, **fields)
+    got = r.lists()
+    assert len(got) == 1, f"a stale request was broadcast: {len(got) - 1} extra ViewList(s)"
+    assert got[0]["custom_tree"] == focus["custom_tree"] and focused(got[0]) == c[3], got[0]
+    lines = [l for l in r.srv.log()[start:].split("\n") if "refused:" in l]
+    assert len(lines) == 2 and all("not the focused cell" in l for l in lines), lines
+    return "a request for a cell that is no longer focused changes nothing"
 
 
 def case_drops(r):
@@ -316,6 +400,7 @@ CASES = {
     "remove_shown": case_remove_shown,
     "move": case_move,
     "refused": case_refused,
+    "stale": case_stale,
     "drops": case_drops,
     "persist": case_persist,
     "heal": case_heal,

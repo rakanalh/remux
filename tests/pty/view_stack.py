@@ -25,7 +25,7 @@ after the keys and awaited in its file, never by a sleep.
   notices      a command with nothing to do says so and sends nothing
   two_terminals  a second client shows the stack and follows a next
   remote       a remote cell stacked onto a local one, the remote in front
-  alias        two cells on one pane, one hidden: the size and a selection
+  alias        two cells on one pane, one hidden: the size, a resize and a selection
   exited_hidden  a hidden member's program exits, then it is shown
   zoom         a fullscreen zoom follows next; a float ends
   monocle_out  unstacking from Monocle, then focus by position
@@ -537,6 +537,18 @@ def case_alias():
     v = r.view()
     check(v["cells"][1]["pane_id"] == v["cells"][2]["pane_id"], "alias: cells 2 and 3 show one pane")
     r.sized({1: (29, 58)}, "alias: the hidden cell comes later")
+    # A hidden alias that subscribes after the visible cell would erase that
+    # cell's demand, and the pane then stops following its slot. The other
+    # slot of the same width is the reference.
+    r.t.resize(COLS - 40, ROWS)
+    r.settle()
+    follows = lambda: r.panes[1].size() == r.panes[2].size() != (29, 58)
+    ok = wait_for(follows, r.t, 5.0)
+    check(ok, f"alias: the shown pane follows a narrower slot: {r.panes[1].size()}"
+              f" beside {r.panes[2].size()}")
+    r.t.resize(COLS, ROWS)
+    r.settle()
+    r.sized({1: (29, 58), 2: (29, 58)}, "alias: and back")
     select_marker(r, 1, "alias: the hidden cell comes later")
     r.keys(b"p", b"]")
     check(wait_for(lambda: r.focused() == 2, r.t), "alias: next shows the other cell")
