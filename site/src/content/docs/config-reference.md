@@ -26,7 +26,7 @@ Server-side. Needs `remux restart`.
 | Option | Type | Default | Reloads | Meaning |
 |---|---|---|---|---|
 | `border_style` | `"zellij_style"` \| `"tmux_style"` | `"zellij_style"` | restart | Boxed panes with names in the border, or minimal tmux-style dividers. `Ctrl-a g` toggles it at runtime. |
-| `default_layout` | `"bsp"` \| `"master"` \| `"monocle"` \| `"grid"` \| `"columns"` \| `"rows"` \| `"custom"` | `"bsp"` | restart | Layout every new tab starts in. If `[layouts]` disables it, new tabs use the first enabled layout. |
+| `default_layout` | `"bsp"` \| `"master"` \| `"master_left"` \| `"master_right"` \| `"monocle"` \| `"grid"` \| `"columns"` \| `"rows"` \| `"custom"` | `"bsp"` | restart | Layout every new tab starts in. If `[layouts]` disables it, new tabs use the first enabled layout. |
 | `which_key_position` | `"anchored"` \| `"centered"` \| `"full_width"` | `"anchored"` | live | Where the which-key popup is drawn. |
 | `popup_position` | `"float"` \| `"left"` \| `"right"` \| `"top"` \| `"bottom"` | `"float"` | live | Where the popup terminal sits. `float` is a framed box centred on the whole window, drawn over every sidebar. `top` and `bottom` dock a drawer across the window's full width, over the sidebars; `left` and `right` dock one beside the sidebars. A drawer leaves its outer edge open. The status bar row is never covered. A key bound to `PopupToggle <position> [size]` opens the popup at that position, and size, instead (see [Popup keys](/remux/keybindings/#popup-keys)). |
 | `popup_width_pct` | integer | `80` | live | Width of the popup terminal, as a percentage of the window's columns for `float`, or of the content area (the window minus the sidebars) for `left` and `right`. Ignored by `top` and `bottom`, which span the window. Clamped to 20–100. A `PopupToggle <position> <size>` key overrides it for the popups it opens. |
@@ -112,12 +112,14 @@ Hold `menu_modifier` with a right click to open the [pane menu](/remux/keybindin
 
 ## `[layouts]`
 
-Which automatic layouts `LayoutNext` (`Alt-Space`, `Ctrl-a Space`) cycles through, for tabs and Views. Server-side, needs `remux restart`. The cycle order is fixed: bsp, master, monocle, grid, columns, rows.
+Which automatic layouts `LayoutNext` (`Alt-Space`, `Ctrl-a Space`) cycles through, for tabs and Views. Server-side, needs `remux restart`. The cycle order is fixed: bsp, master, master_left, master_right, monocle, grid, columns, rows.
 
 | Option | Type | Default |
 |---|---|---|
 | `bsp` | bool | `true` |
 | `master` | bool | `true` |
+| `master_left` | bool | `true` |
+| `master_right` | bool | `true` |
 | `monocle` | bool | `true` |
 | `grid` | bool | `true` |
 | `columns` | bool | `true` |

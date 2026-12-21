@@ -47,7 +47,7 @@ These work directly in Normal mode, with no prefix. On a Mac they use the Option
 | Zoom the focused pane (fullscreen, or a float with `[zoom] mode = "float"`) | `Alt-z` |
 | Toggle the popup terminal | `Alt-p` |
 | Cycle the layout | `Alt-Space` |
-| Make the focused pane the master (Master layout) | `Alt-m` |
+| Make the focused pane the master (switches to Master unless the tab is in a master layout) | `Alt-m` |
 | Mirror mode: type into every pane of the tab, or every cell of the View | `Alt-i` |
 
 ### Cmd shortcuts (macOS)
