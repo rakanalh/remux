@@ -13454,7 +13454,7 @@ async fn handle_mouse_scroll(
     // Build composite to get hit regions and pane rects.
     update_auto_pane_names(&session_name, state, panes).await;
     let bar = compositor_mode(&mode, pin, &session_name, state).await;
-    let (_cells, _cx, _cy, _cv, _cs, _fpr, mut hit_regions, pane_rects, _ack, _bp, layer, _status) =
+    let (_cells, _cx, _cy, _cv, _cs, _fpr, hit_regions, pane_rects, _ack, _bp, layer, _status) =
         build_composite(
             &session_name,
             cols,
@@ -13481,22 +13481,25 @@ async fn handle_mouse_scroll(
         mouse_popup(layer.as_ref(), popup_local, asking, (cols, rows), config),
         &hit_regions,
     );
-    if let Some((rect, _)) = popup.hit {
-        // Stack/tab labels the popup covers must stop being clickable, or a
-        // click inside the popup could activate a hidden pane behind it.
-        hit_regions.stack_regions.retain(|r| {
-            !(r.y >= rect.y
-                && r.y < rect.y + rect.height
-                && r.x_end > rect.x
-                && r.x_start < rect.x + rect.width)
-        });
-    }
 
     // Find the pane under the cursor; fall back to whichever pane owns input
     // (the popup while it is up, else the active tab's focused pane).
     let target = hit_test_with_popup(x, y, &hit_regions, &pane_rects, &popup);
     let target_pane = match target {
         ClickTarget::Pane(id) => id,
+        ClickTarget::StackRow { pane, .. } => {
+            let st = state.lock().await;
+            let shown = st
+                .sessions
+                .get(&session_name)
+                .and_then(|s| s.tabs.get(s.active_tab))
+                .and_then(|t| layout::find_stack_names(&t.effective_layout(), pane))
+                .and_then(|(_, ids, active)| ids.get(active).copied());
+            match shown {
+                Some(p) => p,
+                None => return Ok(()),
+            }
+        }
         _ => {
             let st = state.lock().await;
             match st
@@ -13908,7 +13911,7 @@ async fn hit_frame(
 
     update_auto_pane_names(session_name, state, panes).await;
     let bar = compositor_mode(facts.mode, facts.pin, session_name, state).await;
-    let (_cells, _cx, _cy, _cv, _cs, _fpr, mut regions, pane_rects, _ack, _bp, layer, _status) =
+    let (_cells, _cx, _cy, _cv, _cs, _fpr, regions, pane_rects, _ack, _bp, layer, _status) =
         build_composite(
             session_name,
             cols,
@@ -13938,16 +13941,6 @@ async fn hit_frame(
         ),
         &regions,
     );
-    if let Some((rect, _)) = popup.hit {
-        // Stack/tab labels the popup covers must stop being clickable, or a
-        // click inside the popup could activate a hidden pane behind it.
-        regions.stack_regions.retain(|r| {
-            !(r.y >= rect.y
-                && r.y < rect.y + rect.height
-                && r.x_end > rect.x
-                && r.x_start < rect.x + rect.width)
-        });
-    }
     Some(HitFrame {
         regions,
         pane_rects,
@@ -15151,7 +15144,7 @@ async fn handle_mouse_drag(
     // Build composite to get pane rects for coordinate mapping.
     update_auto_pane_names(&session_name, state, panes).await;
     let bar = compositor_mode(&mode, pin, &session_name, state).await;
-    let (_cells, _cx, _cy, _cv, _cs, _fpr, mut hit_regions, pane_rects, _ack, _bp, layer, _status) =
+    let (_cells, _cx, _cy, _cv, _cs, _fpr, hit_regions, pane_rects, _ack, _bp, layer, _status) =
         build_composite(
             &session_name,
             cols,
@@ -15179,16 +15172,6 @@ async fn handle_mouse_drag(
         mouse_popup(layer.as_ref(), popup_local, asking, (cols, rows), config),
         &hit_regions,
     );
-    if let Some((rect, _)) = popup.hit {
-        // Stack/tab labels the popup covers must stop being clickable, or a
-        // click inside the popup could activate a hidden pane behind it.
-        hit_regions.stack_regions.retain(|r| {
-            !(r.y >= rect.y
-                && r.y < rect.y + rect.height
-                && r.x_end > rect.x
-                && r.x_start < rect.x + rect.width)
-        });
-    }
 
     // Find which pane the drag started in (the popup first, when it is up).
     let start_target = hit_test_with_popup(start_x, start_y, &hit_regions, &pane_rects, &popup);
@@ -18414,14 +18397,6 @@ async fn build_composite(
                 .unwrap_or_else(|| id.to_string());
             draw_popup(&mut cells, rect, &layer, &name, mode, compositor_theme);
         }
-        // The box covers stack labels, and a press on one must not activate a
-        // pane hidden behind the float.
-        hit_regions.stack_regions.retain(|r| {
-            !(r.y >= rect.y
-                && r.y < rect.y + rect.height
-                && r.x_end > rect.x
-                && r.x_start < rect.x + rect.width)
-        });
         hit_regions.float = Some((id, rect));
     }
 

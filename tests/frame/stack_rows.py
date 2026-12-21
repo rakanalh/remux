@@ -577,6 +577,88 @@ def case_menu():
         check(named == [pane] and r.focused() == pane, f"menu: a right press on a row opens its pane's menu ({named})")
 
 
+def last_line(grid, tag, x0, w):
+    seen = [int(m.group(1)) for y in range(ROWS - 1)
+            for m in re.finditer(tag + r"(\d+)\b", grid.row(y)[x0:x0 + w])]
+    return max(seen) if seen else None
+
+
+def case_wheel():
+    r = Rig("wheel")
+    yield r
+    ids = r.stack(["hid", "shown"])
+    r.cmd("PaneSplitVertical")
+    right = r.focused()
+    half = COLS // 2
+    for pane, tag in ((ids[0], "H"), (ids[1], "L"), (right, "R")):
+        r.type(pane, f"for i in $(seq 90); do echo {tag}$i; done")
+    wait_for(lambda: r.pump(0.2) or (last_line(r.grid, "L", 0, half) == 90 and last_line(r.grid, "R", half, half) == 90))
+    check(r.focused() == right, "wheel: the focus is in the other slot")
+    for _ in range(4):
+        r.c.send({"MouseScroll": {"x": 30, "y": 0, "up": True}})
+    r.pump(0.6)
+    left_now, right_now = last_line(r.grid, "L", 0, half), last_line(r.grid, "R", half, half)
+    check(left_now is not None and left_now < 90, f"wheel: a wheel on the row scrolls the stack's pane (last L{left_now})")
+    check(right_now == 90, f"wheel: the focused pane stays (last R{right_now})")
+    check(r.focused() == right, "wheel: the wheel moves no focus")
+
+
+def covered(r, before, ys):
+    """The rows of `ys` whose middle a box now covers while both ends stay,
+    with the columns of the box's left and right edges."""
+    out = []
+    for y in ys:
+        row, was = r.grid.row(y), before[y]
+        diff = [x for x in range(COLS) if row[x] != was[x]]
+        if diff and row[:3] == was[:3] and row[-1] == was[-1]:
+            out.append((y, diff[0], diff[-1]))
+    return out
+
+
+def case_float_popup():
+    names = ["a", "b", "c", "d", "e", "f"]
+    for kind in ("float", "popup"):
+        r = Rig(f"float_popup-{kind}")
+        yield r
+        ids = r.stack(names)
+        before = [r.grid.row(y) for y in range(ROWS - 1)]
+        for what, end in (("label", 2), ("far end", COLS - 1)):
+            r.show(ids[-1])
+            r.cmd("PaneToggleZoomFloat" if kind == "float" else {"PopupToggle": None}, 0.5)
+            rows = covered(r, before, range(len(names) - 1))
+            check(rows != [], f"float_popup: {kind}: the box covers part of a row")
+            if not rows:
+                continue
+            y, left, right = rows[-1]
+            check(end < left or end > right, f"float_popup: {kind}: the {what} of row {names[y]} is visible")
+            r.click((left + right) // 2, y)
+            check(r.focused() == ids[-1] and covered(r, before, [y]) != [],
+                  f"float_popup: {kind}: a press inside the box over row {names[y]} stays in the box")
+            r.click(end, y)
+            p = parse(r.grid)
+            check(r.focused() == ids[y] and p is not None and p["title"] == names[y],
+                  f"float_popup: {kind}: the visible {what} of row {names[y]} ends the box and expands it ({p and p['title']})")
+
+    for style, extra in (("tmux_style", ""), ("zellij_style", 'stack_style = "tabs"\n')):
+        r = Rig(f"float_popup-{style}", extra, style)
+        yield r
+        top = r.focused()
+        r.cmd("PaneSplitHorizontal")
+        low = r.stack(["one", "two", "three"])
+        r.show(low[-1])
+        r.show(top)
+        bar = [y for y in range(ROWS - 1) if "one" in r.grid.row(y) and "two" in r.grid.row(y)]
+        check(len(bar) == 1, f"float_popup: {style}: the lower stack has one label row ({bar})")
+        if len(bar) != 1:
+            continue
+        x = r.grid.row(bar[0]).index("two") + 1
+        r.cmd("PaneToggleZoomFloat", 0.5)
+        check("two" not in r.grid.row(bar[0]), f"float_popup: {style}: the float covers the label two")
+        r.click(x, bar[0])
+        check(r.focused() == top and "two" not in r.grid.row(bar[0]),
+              f"float_popup: {style}: a press inside the float never reaches a label under it")
+
+
 CASES = {n[len("case_"):]: f for n, f in list(globals().items()) if n.startswith("case_")}
 
 
