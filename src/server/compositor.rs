@@ -42,6 +42,9 @@ pub enum ClickTarget {
     Tab(usize),
     /// Click landed on a stack label (pane tab in a multi-pane stack header).
     StackLabel(PaneId),
+    /// Click landed on the title row of a hidden stack member: on its label,
+    /// or on the rest of the row, which is also a border line.
+    StackRow { pane: PaneId, label: bool },
     /// Click did not hit any interactive region.
     None,
 }
@@ -62,6 +65,16 @@ pub struct StackRegion {
     pub x_end: u16,
     pub y: u16,
     pub pane_id: PaneId,
+    pub kind: StackHit,
+}
+
+/// What a [`StackRegion`] covers. A title row has two regions, its label first,
+/// so a hit test reaches the whole-row one only off the label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackHit {
+    Strip,
+    RowLabel,
+    Row,
 }
 
 /// Regions collected during compositing for hit testing.
@@ -100,7 +113,12 @@ pub fn hit_test(
     // Check stack labels (pane tab headers).
     for region in &regions.stack_regions {
         if y == region.y && x >= region.x_start && x < region.x_end {
-            return ClickTarget::StackLabel(region.pane_id);
+            let pane = region.pane_id;
+            return match region.kind {
+                StackHit::Strip => ClickTarget::StackLabel(pane),
+                StackHit::RowLabel => ClickTarget::StackRow { pane, label: true },
+                StackHit::Row => ClickTarget::StackRow { pane, label: false },
+            };
         }
     }
 
@@ -951,6 +969,25 @@ fn draw_zellij_panes(
                             height: 1,
                             ..rect
                         };
+                        let single = std::slice::from_ref(&title);
+                        let width = usize::from(rect.width) - 2;
+                        let zellij = &BorderStyle::ZellijStyle;
+                        if let Some(e) = tab_strip_layout(single, width, zellij, theme).first() {
+                            hit_regions.stack_regions.push(StackRegion {
+                                x_start: rect.x + 1 + e.start as u16,
+                                x_end: rect.x + 1 + e.end as u16,
+                                y,
+                                pane_id: id,
+                                kind: StackHit::RowLabel,
+                            });
+                        }
+                        hit_regions.stack_regions.push(StackRegion {
+                            x_start: rect.x,
+                            x_end: rect.x + rect.width,
+                            y,
+                            pane_id: id,
+                            kind: StackHit::Row,
+                        });
                         draw_stack_row(buffer, line, i < *active, id, title, mode, theme);
                     }
                     None => {
@@ -986,6 +1023,7 @@ fn draw_zellij_panes(
                         x_end: strip_x + entry.end as u16,
                         y: y as u16,
                         pane_id: pane_ids[entry.index],
+                        kind: StackHit::Strip,
                     });
                 }
             }
@@ -1534,6 +1572,7 @@ pub fn draw_tmux_tab_bar(
             x_end: (x_start + entry.end).min(x_end) as u16,
             y: y as u16,
             pane_id: pane_ids[entry.index],
+            kind: StackHit::Strip,
         });
 
         let (fg, bg, bold) = if entry.index == active_idx {
@@ -4125,12 +4164,14 @@ mod tests {
                     x_end: 12,
                     y: 0,
                     pane_id: 1,
+                    kind: StackHit::Strip,
                 },
                 StackRegion {
                     x_start: 15,
                     x_end: 25,
                     y: 0,
                     pane_id: 2,
+                    kind: StackHit::Strip,
                 },
             ],
             ..Default::default()
@@ -4236,6 +4277,7 @@ mod tests {
                 x_end: 12,
                 y: 0,
                 pane_id: 3,
+                kind: StackHit::Strip,
             }],
             ..Default::default()
         };
@@ -4794,6 +4836,7 @@ mod stack_rows_tests {
 
     struct Frame {
         cells: Vec<Vec<RenderCell>>,
+        hits: HitRegions,
     }
 
     impl Frame {
@@ -4842,7 +4885,7 @@ mod stack_rows_tests {
             layout_mode: "custom".to_string(),
             search_info: None,
         };
-        let (cells, _) = composite(
+        let (cells, hits) = composite(
             &tree,
             &HashMap::from([(shown, &screen)]),
             area,
@@ -4857,7 +4900,28 @@ mod stack_rows_tests {
             &HashMap::new(),
             theme,
         );
-        Frame { cells }
+        Frame { cells, hits }
+    }
+
+    #[test]
+    fn a_rows_label_is_hit_before_the_row_and_the_box_title_is_not_a_row() {
+        let theme = CompositorTheme::default();
+        let f = frame(
+            &["api", "logs", "tests"],
+            1,
+            7,
+            StackStyle::Rows,
+            &theme,
+            None,
+        );
+        let at = |x, y| hit_test(x, y, &f.hits, &[]);
+        let row = |pane, label| ClickTarget::StackRow { pane, label };
+        assert_eq!(at(3, 0), row(1, true));
+        assert_eq!(at(10, 0), row(1, false));
+        assert_eq!(at(0, 0), row(1, false));
+        assert_eq!(at(15, 6), row(3, false));
+        assert_eq!(at(3, 6), row(3, true));
+        assert_eq!(at(3, 1), ClickTarget::None);
     }
 
     #[test]

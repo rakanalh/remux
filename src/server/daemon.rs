@@ -5897,6 +5897,13 @@ struct ClientConnection {
     /// pointer is by then: a release the application never saw a press for,
     /// or a press with no release, would leave its button state wrong.
     right_press: Option<PaneId>,
+    /// Set by a left press on a stack's title row that expanded its pane, and
+    /// cleared by the next left press, an Attach or a Detach. The press moves
+    /// the row away: the line under the pointer becomes the expanded pane's
+    /// own frame, so the release and any drag of the same gesture would hit
+    /// that pane, as a release with no press for its application or as a new
+    /// selection in a shell. While it is set, both are dropped.
+    row_press: bool,
     resize_drag: Option<PaneResizeDrag>,
     /// The tab this client's mirror mode is pinned to, from
     /// [`ClientMessage::SetMirror`]. Tab ids are server-global, so a pin can
@@ -6436,6 +6443,7 @@ impl RemuxServer {
                     tab_style: None,
                     popup_want: None,
                     right_press: None,
+                    row_press: false,
                     resize_drag: None,
                     mirror: None,
                     mirror_seq: 0,
@@ -8485,6 +8493,7 @@ async fn handle_attach(
                 end_mirror_pin(client_id, client, client.mirror, "attach");
             }
             client.resize_drag = None;
+            client.row_press = false;
             let left = client
                 .session_name
                 .replace(session_name.to_string())
@@ -8586,6 +8595,7 @@ async fn handle_detach(
         cls.get_mut(&client_id).and_then(|client| {
             end_mirror_pin(client_id, client, client.mirror, "detach");
             client.resize_drag = None;
+            client.row_press = false;
             client.session_name.take()
         })
     };
@@ -13999,6 +14009,14 @@ async fn handle_mouse_button(
             Some(c) => c,
             None => return Ok(()),
         };
+        if button == Button::Left {
+            if release && client.row_press {
+                return Ok(());
+            }
+            if !release {
+                client.row_press = false;
+            }
+        }
         // Clear any active selection on press. Also end any in-progress drag
         // gesture so the next drag starts a fresh anchor (a click always begins
         // a new selection in the same or a different pane). A RELEASE never
@@ -14089,7 +14107,12 @@ async fn handle_mouse_button(
     if !release
         && mode == "NORMAL"
         && !popup_local
-        && !matches!(target, ClickTarget::Tab(_) | ClickTarget::StackLabel(_))
+        && !matches!(
+            target,
+            ClickTarget::Tab(_)
+                | ClickTarget::StackLabel(_)
+                | ClickTarget::StackRow { label: true, .. }
+        )
     {
         if let Some(grabbed) =
             divider_press_target(&session_name, &hit_regions.content, x, y, state, clients).await
@@ -14131,7 +14154,10 @@ async fn handle_mouse_button(
     let on_popup = matches!(target, ClickTarget::Pane(id) if popup.pane == Some(id));
     let dismisses =
         !release && popup.pane.is_some() && !on_popup && !matches!(target, ClickTarget::Tab(_));
-    let renders_below = matches!(target, ClickTarget::Pane(_) | ClickTarget::StackLabel(_));
+    let renders_below = matches!(
+        target,
+        ClickTarget::Pane(_) | ClickTarget::StackLabel(_) | ClickTarget::StackRow { .. }
+    );
     let dismissed = dismisses
         && dismiss_overlay(
             &session_name,
@@ -14183,7 +14209,8 @@ async fn handle_mouse_button(
         // A press on the popup itself (a server-drawn popup's own cells) has
         // nothing to focus: the popup already owns input. Any other press
         // dismissed the popup above, so `popup_pane` is `None` for it.
-        ClickTarget::Pane(_) | ClickTarget::StackLabel(_) if popup_pane.is_some() => {}
+        ClickTarget::Pane(_) | ClickTarget::StackLabel(_) | ClickTarget::StackRow { .. }
+            if popup_pane.is_some() => {}
         ClickTarget::Pane(pane_id) => {
             let mut st = state.lock().await;
             let sess = match st.sessions.get_mut(&session_name) {
@@ -14224,7 +14251,12 @@ async fn handle_mouse_button(
             broadcast_full_render(&session_name, state, panes, clients, config, prev_frames).await;
             repaint_scrolled_requester(client_id, state, panes, clients, config, prev_frames).await;
         }
-        ClickTarget::StackLabel(pane_id) => {
+        ClickTarget::StackLabel(pane_id) | ClickTarget::StackRow { pane: pane_id, .. } => {
+            if matches!(target, ClickTarget::StackRow { .. }) {
+                if let Some(c) = clients.lock().await.get_mut(&client_id) {
+                    c.row_press = true;
+                }
+            }
             // Activate the stacked pane.
             let mut st = state.lock().await;
             let sess = match st.sessions.get_mut(&session_name) {
@@ -14373,7 +14405,9 @@ async fn right_click_target(
                 RightPress::Nothing => {}
             }
         }
-        ClickTarget::StackLabel(pane_id) if popup.pane.is_none() => {
+        ClickTarget::StackLabel(pane_id) | ClickTarget::StackRow { pane: pane_id, .. }
+            if popup.pane.is_none() =>
+        {
             clear_mouse_gesture(clients, client_id).await;
             menu_for(pane_id).await;
         }
@@ -14407,7 +14441,7 @@ async fn right_click_target(
             )
             .await;
         }
-        ClickTarget::StackLabel(_) | ClickTarget::None => {}
+        ClickTarget::StackLabel(_) | ClickTarget::StackRow { .. } | ClickTarget::None => {}
     }
     Ok(())
 }
@@ -15091,6 +15125,9 @@ async fn handle_mouse_drag(
             Some(c) => c,
             None => return Ok(()),
         };
+        if client.row_press {
+            return Ok(());
+        }
         (
             client.session_name.clone(),
             client.mode.clone(),
@@ -22554,6 +22591,7 @@ mod popup_tests {
             closer: None,
             popup_want: want,
             right_press: None,
+            row_press: false,
             resize_drag: None,
             mirror: None,
             mirror_seq: 0,

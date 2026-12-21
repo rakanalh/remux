@@ -208,6 +208,20 @@ def case_no_resize():
     check(shown == set(NAMES), f"no_resize: every member was shown ({shown})")
     check([r.resizes(p) for p in ids] == [0, 0, 0],
           f"no_resize: stepping through the stack resized no pane ({[r.resizes(p) for p in ids]})")
+    clicked = set()
+    for pane in ids * 2:
+        p = parse(r.grid)
+        rows = [(n, p["y"] - len(p["above"]) + i) for i, n in enumerate(p["above"])]
+        rows += [(n, p["y"] + p["rows"] + 2 + i) for i, n in enumerate(p["below"])]
+        want = NAMES[ids.index(pane)]
+        hits = [y for n, y in rows if n == want]
+        if hits:
+            r.click(40, hits[0])
+            clicked.add((parse(r.grid) or {}).get("title"))
+    r.settle(ids)
+    check(clicked == set(NAMES), f"no_resize: a click on each row expanded it ({clicked})")
+    check([r.resizes(p) for p in ids] == [0, 0, 0],
+          f"no_resize: clicking through the stack resized no pane ({[r.resizes(p) for p in ids]})")
 
 
 def case_members():
@@ -422,6 +436,145 @@ def case_restart():
           f"restart: the stack and its rows are back ({p})")
     ids = r.watched(r.panes())
     check(r.sizes(ids) == [(FULL - 2, COLS - 2)] * 3, f"restart: with the same sizes ({r.sizes(ids)})")
+
+
+def split_below(r, top, bottom):
+    """A stack of `top` over a stack of `bottom`; returns both id lists and the
+    first screen row of the lower one."""
+    up = r.stack(top)
+    r.cmd("PaneSplitHorizontal")
+    down = r.stack(bottom)
+    r.watched(up + down)
+    r.pump(0.2)
+    slot = r.size(up[0])[0] + 2 + len(top) - 1
+    return up, down, slot
+
+
+def drag_moves(r, label, at, to, pane, delta, ids):
+    before = r.size(pane)[0]
+    r.gesture(at, to)
+    ok = wait_for(lambda: r.size(pane)[0] == before + delta)
+    r.settle(ids)
+    r.pump(0.2)
+    check(ok, f"border_drag: {label} drags the split ({before} -> {r.size(pane)[0]}, wanted {before + delta})")
+
+
+def case_click():
+    r = Rig("click")
+    yield r
+    api, logs, tests = r.stack()
+    for pane, name, where in ((api, "api", 0), (tests, "tests", ROWS - 2)):
+        for what, x in (("label", 3), ("filler", 60), ("left end cell", 0), ("right end cell", COLS - 1)):
+            r.show(logs)
+            assert parse(r.grid)["title"] == "logs"
+            r.click(x, where)
+            p = parse(r.grid)
+            check(r.focused() == pane and p is not None and p["title"] == name,
+                  f"click: the {what} of the {name} row expands it ({p and p['title']})")
+
+
+def case_stray():
+    r = Rig("stray")
+    yield r
+    api, logs, tests = r.stack()
+    path = r.stub(api)
+    r.show(logs)
+    start = r.barrier(api, path)
+    for how in ("click", "drag"):
+        r.show(logs)
+        r.press(40, 0)
+        r.drag((40, 0), (44, 6))
+        r.drag((40, 0), (41, 0))
+        if how == "click":
+            r.release(40, 0)
+        else:
+            r.drag((40, 0), (46, 8), final=True)
+        r.pump(0.3)
+        check(r.focused() == api, f"stray: {how}: the press expanded the pane")
+        got = r.barrier(api, path)
+        check(got == start + MARK, f"stray: {how}: the application got only the barrier ({got[len(start):]!r})")
+        start = got
+    r.press(40, 6)
+    r.release(40, 6)
+    got = r.barrier(api, path)[len(start):]
+    check(len(re.findall(rb"\x1b\[<0;\d+;\d+[Mm]", got)) == 2,
+          f"stray: the next press on its content is reported again ({got!r})")
+
+    def copied(msgs):
+        return [m for m in msgs if name_of(m) == "CopyToClipboard"]
+
+    r.type(tests, "printf 'PICK%s\\n' ME; printf 'PICK%s\\n' ME")
+    for label, at, to, want in (("row", (40, ROWS - 2), (2, 4), 0), ("content", (2, 6), (30, 3), 1)):
+        r.show(logs if label == "row" else tests)
+        r.press(*at)
+        r.drag(at, to)
+        msgs = r.c.drain(0.3)
+        r.drag(at, to, final=True)
+        msgs += r.c.drain(0.5)
+        for m in msgs:
+            r.grid.apply(m)
+        check(r.focused() == tests and len(copied(msgs)) == want,
+              f"stray: a drag from the {label} selects {'nothing' if not want else 'text'} ({copied(msgs)})")
+
+
+def case_border_drag():
+    r = Rig("border_drag")
+    yield r
+    up, down, y = split_below(r, ["top"], ["one", "two", "three"])
+    ids = up + down
+    r.show(down[1])
+    check(r.grid.row(y).startswith("╭ one ─"), f"border_drag: row one is on the split ({r.grid.row(y)[:12]!r})")
+    drag_moves(r, "the filler", (60, y), (60, y - 3), up[0], -3, ids)
+    check(r.focused() == down[1], "border_drag: the filler drag expanded nothing")
+    y -= 3
+    r.click(60, y)
+    check(r.focused() == down[1], "border_drag: a click on the filler does nothing")
+    drag_moves(r, "the facing line", (60, y - 1), (60, y + 1), up[0], 2, ids)
+    y += 2
+    before = r.srv.log().count("pane drag start")
+    r.click(3, y)
+    check(r.focused() == down[0], "border_drag: the label expands its pane")
+    check(r.srv.log().count("pane drag start") == before, "border_drag: the label starts no drag")
+
+    r = Rig("border_drag2")
+    yield r
+    up, down, y = split_below(r, ["a-one", "a-two"], ["b-one", "b-two"])
+    ids = up + down
+    r.show(up[0])
+    r.show(down[1])
+    check(r.grid.row(y - 1).startswith("╰ a-two ─") and r.grid.row(y).startswith("╭ b-one ─"),
+          f"border_drag: two title rows face each other ({r.grid.row(y - 1)[:12]!r} {r.grid.row(y)[:12]!r})")
+    drag_moves(r, "the upper row's filler", (60, y - 1), (60, y + 2), up[0], 3, ids)
+    drag_moves(r, "the lower row's filler", (60, y + 3), (60, y), up[0], -3, ids)
+    r.click(3, y - 1)
+    check(r.focused() == up[1], "border_drag: the upper row's label expands its pane")
+
+    r = Rig("border_drag3")
+    yield r
+    ids = r.stack(["a", "b"])
+    r.cmd("PaneSplitVertical")
+    right = r.focused()
+    r.watched(ids + [right])
+    width = r.size(ids[0])[1]
+    r.gesture((width + 1, 0), (width + 5, 4))
+    ok = wait_for(lambda: r.size(ids[0])[1] == width + 4)
+    check(ok, f"border_drag: a row's end cell drags the split beside it ({width} -> {r.size(ids[0])[1]})")
+
+
+def case_menu():
+    r = Rig("menu")
+    yield r
+    api, logs, tests = r.stack()
+    for pane, x, y in ((api, 3, 0), (tests, 70, ROWS - 2)):
+        r.show(logs)
+        r.c.send({"RightClick": {"x": x, "y": y, "release": False}})
+        got = []
+        for m in r.c.drain(0.5):
+            r.grid.apply(m)
+            if name_of(m) == "ContextMenu":
+                got.append(only(m, "ContextMenu"))
+        named = [g["target"].get("Pane", {}).get("pane_id") for g in got]
+        check(named == [pane] and r.focused() == pane, f"menu: a right press on a row opens its pane's menu ({named})")
 
 
 CASES = {n[len("case_"):]: f for n, f in list(globals().items()) if n.startswith("case_")}
