@@ -383,22 +383,22 @@ const MIN_ROWS_BOX: usize = 5;
 
 /// Where a stack's panes are drawn inside the stack's slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StackGeom {
+pub(crate) struct StackGeom {
     /// The rect the active pane's border is drawn around.
-    pub frame: Rect,
+    pub(crate) frame: Rect,
     /// The rect the active pane's screen is drawn into.
-    pub content: Rect,
+    pub(crate) content: Rect,
     /// How many title rows sit above the frame, one for each pane before the
     /// active one. 0 when the stack is not drawn as rows.
-    pub above: u16,
+    pub(crate) above: u16,
     /// How many title rows sit below the frame.
-    pub below: u16,
+    pub(crate) below: u16,
 }
 
 impl StackGeom {
     /// The screen row of the `i`th pane's title row. `None` for the active
     /// pane, and for every pane of a stack that is not drawn as rows.
-    pub fn row_y(&self, i: usize) -> Option<u16> {
+    pub(crate) fn row_y(&self, i: usize) -> Option<u16> {
         let above = usize::from(self.above);
         if i < above {
             Some(self.frame.y - self.above + i as u16)
@@ -417,7 +417,7 @@ impl StackGeom {
 /// `len` is the number of panes in the stack and `active` the index of the one
 /// it shows. The size of `content` does not depend on `active`, so stepping
 /// through a stack resizes no pane.
-pub fn stack_geom(
+fn stack_geom(
     border: &BorderStyle,
     look: StackStyle,
     slot: Rect,
@@ -457,7 +457,7 @@ pub fn stack_geom(
 ///
 /// `layout` must be the layout being drawn. Under a fullscreen zoom that is the
 /// tab's effective layout, a stack of one pane, and not the real tree.
-pub fn pane_geom(
+pub(crate) fn pane_geom(
     border: &BorderStyle,
     look: StackStyle,
     layout: &LayoutNode,
