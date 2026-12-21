@@ -599,6 +599,26 @@ def case_wheel():
     check(right_now == 90, f"wheel: the focused pane stays (last R{right_now})")
     check(r.focused() == right, "wheel: the wheel moves no focus")
 
+    r = Rig("wheel-report")
+    yield r
+    top, mid, bot = r.stack(["top", "mid", "bot"])
+    path = r.stub(mid)
+    r.show(mid)
+    p = parse(r.grid)
+    if p is None or (p["above"], p["below"]) != (["top"], ["bot"]):
+        check(False, f"wheel: mid is shown between one row above and one below ({p})")
+        return
+    start = r.barrier(mid, path)
+    last = p["y"] + p["rows"]
+    for y in (p["y"] - 1, p["y"] + p["rows"] + 2, last):
+        r.c.send({"MouseScroll": {"x": 30, "y": y, "up": True}})
+    got = r.barrier(mid, path)[len(start):]
+    reports = [(int(c), int(w)) for c, w in re.findall(rb"\x1b\[<64;(\d+);(\d+)M", got)]
+    check(len(reports) == 3 and all(1 <= w <= p["rows"] and c == 30 for c, w in reports),
+          f"wheel: a wheel on a title row reports a cell inside the shown pane ({reports}, {p['rows']} rows)")
+    check(len(reports) == 3 and reports[1] == reports[2],
+          f"wheel: the row below reports as the box's last row ({reports})")
+
 
 def covered(r, before, ys):
     """The rows of `ys` whose middle a box now covers while both ends stay,

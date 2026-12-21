@@ -13031,6 +13031,14 @@ fn report_coords(content: Rect, x: u16, y: u16) -> (u16, u16) {
     (col, row)
 }
 
+fn clamp_into(content: Rect, x: u16, y: u16) -> (u16, u16) {
+    let last = |start: u16, len: u16| start.saturating_add(len.saturating_sub(1));
+    (
+        x.clamp(content.x, last(content.x, content.width)),
+        y.clamp(content.y, last(content.y, content.height)),
+    )
+}
+
 /// Write a mouse report to a pane's PTY, if the pane is still alive. Every
 /// mouse report remux forwards goes through here, so that the output the
 /// program prints in reply is not read as an agent working.
@@ -13528,6 +13536,11 @@ async fn handle_mouse_scroll(
 
     match route {
         MouseRoute::App { sgr, .. } => {
+            let (x, y) = if matches!(target, ClickTarget::StackRow { .. }) {
+                clamp_into(content, x, y)
+            } else {
+                (x, y)
+            };
             let (col, row) = report_coords(content, x, y);
             let bytes = wheel_report(sgr, up, col, row);
             log::debug!(
