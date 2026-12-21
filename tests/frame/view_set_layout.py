@@ -26,7 +26,7 @@ CONFIG = """
 [layouts]
 columns = false
 """
-EXPECTED = ["bsp", "master", "monocle", "grid", "rows"]
+EXPECTED = ["bsp", "master", "master_left", "master_right", "monocle", "grid", "rows"]
 
 
 def view_lists(msgs):

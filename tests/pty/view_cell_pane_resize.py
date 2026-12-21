@@ -139,7 +139,7 @@ def cycle_to(t, name, obs, fails):
     that showed it", not "unchanged since the start".
     """
     before = obs.sizes(0.4)
-    for _ in range(6):
+    for _ in range(9):
         if name in t.rows_text()[-1].lower():
             return before
         before = obs.sizes(0.4)

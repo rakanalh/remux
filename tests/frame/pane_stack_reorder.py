@@ -26,7 +26,7 @@ Run: python3 tests/frame/pane_stack_reorder.py
 import os
 import re
 import sys
-from harness import Server, Client, name_of, only
+from harness import Server, Client, name_of, only, layout_on_bar
 from rundirs import run_dir  # noqa: E402
 
 RUNDIR = run_dir("rmxsro")
@@ -69,11 +69,7 @@ class Grid:
         return ["".join(r) for r in self.g]
 
     def layout_name(self):
-        bar = "".join(self.g[self.rows - 1])
-        for cand in ("monocle", "master", "custom", "grid", "bsp"):
-            if cand in bar:
-                return cand
-        return "?"
+        return layout_on_bar("".join(self.g[self.rows - 1]))
 
     def boxes(self):
         """Top-left corners of complete rounded boxes."""
@@ -162,8 +158,7 @@ def open_monocle_three(cli, name):
     mark(cli, "two")
     cmd(cli, "PaneNew")
     mark(cli, "three")
-    cmd(cli, "LayoutNext")
-    cmd(cli, "LayoutNext")
+    cmd(cli, {"LayoutSet": "monocle"})
     # Renamed only now: a Monocle rebuild starts every stack name afresh.
     name_three_backwards(cli)
     return snapshot(cli)

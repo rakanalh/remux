@@ -109,8 +109,7 @@ def monocle_case(style, cols, expect_cut):
     print(f"--- {style}: 4 panes in Monocle at {cols} columns")
     srv, cli = session(style, cols, 4)
     try:
-        cmd(cli, "LayoutNext")
-        cmd(cli, "LayoutNext")
+        cmd(cli, {"LayoutSet": "monocle"})
         g = snapshot(cli, cols)
         print(f"  strip:  {g[0]!r}")
         print(f"  status: {g[-1][-20:]!r}")

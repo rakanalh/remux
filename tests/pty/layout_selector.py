@@ -12,7 +12,7 @@ What it covers:
 
   1  `ESC g` opens the switcher
   2  the list is the SERVER's `[layouts]`: `grid = false` leaves grid out, the
-     other five automatic layouts are listed, and the current one is marked
+     other seven automatic layouts are listed, and the current one is marked
   3  Enter applies the highlighted layout: the status bar's layout name, which
      the SERVER composites, changes to it
   4  a `LayoutSet grid` bound in config is refused by the server, so the client
@@ -72,7 +72,7 @@ def encodings(letter):
         (f"CSI {ord(letter.upper())};4u", f"\x1b[{ord(letter.upper())};4u".encode()),
     ]
 
-EXPECTED = ["bsp", "master", "monocle", "columns", "rows"]
+EXPECTED = ["bsp", "master", "master_left", "master_right", "monocle", "columns", "rows"]
 TITLE = "Switch Layout"
 
 CONFIG = """

@@ -70,7 +70,7 @@ def check_set_master(t, label):
     st = status(t)
     print(f"{label}: after   focused(was right)@{cr} other@{cl} status={st.strip()!r}")
 
-    is_master = "master" in st
+    is_master = st.split()[-1:] == ["master"]
     promoted = 0 <= cr < cl
     if not (is_master and promoted):
         t.dump(f"{label} after SetMaster")

@@ -532,11 +532,13 @@ pub enum WhichKeyPosition {
 /// The layout every new tab starts in; see [`Config::new_tab_layout`] for the
 /// `[layouts]` fallback.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum DefaultLayout {
     #[default]
     Bsp,
     Master,
+    MasterLeft,
+    MasterRight,
     Monocle,
     Grid,
     Columns,
@@ -551,6 +553,10 @@ impl DefaultLayout {
         match self {
             DefaultLayout::Bsp => LayoutMode::Bsp(BspLayout),
             DefaultLayout::Master => LayoutMode::Master(MasterLayout::default()),
+            DefaultLayout::MasterLeft => LayoutMode::Master(MasterLayout::at(MasterPosition::Left)),
+            DefaultLayout::MasterRight => {
+                LayoutMode::Master(MasterLayout::at(MasterPosition::Right))
+            }
             DefaultLayout::Monocle => LayoutMode::Monocle(MonocleLayout),
             DefaultLayout::Grid => LayoutMode::Grid(GridLayout),
             DefaultLayout::Columns => LayoutMode::Columns(ColumnsLayout),
@@ -1442,7 +1448,15 @@ mod tests {
     #[test]
     fn default_layout_parses_every_value_to_its_layout_mode() {
         for value in [
-            "bsp", "master", "monocle", "grid", "columns", "rows", "custom",
+            "bsp",
+            "master",
+            "master_left",
+            "master_right",
+            "monocle",
+            "grid",
+            "columns",
+            "rows",
+            "custom",
         ] {
             let config: Config =
                 toml::from_str(&format!("[appearance]\ndefault_layout = \"{value}\"\n")).unwrap();
@@ -1480,7 +1494,8 @@ mod tests {
             crate::server::layout::EnabledLayouts::default()
         );
         let d = &config.layouts;
-        assert!(d.bsp && d.master && d.monocle && d.grid && d.columns && d.rows);
+        assert!(d.bsp && d.master && d.master_left && d.master_right);
+        assert!(d.monocle && d.grid && d.columns && d.rows);
     }
 
     #[test]
@@ -1489,13 +1504,14 @@ mod tests {
             r#"
             [layouts]
             master = false
+            master_right = false
             grid = false
         "#,
         )
         .unwrap();
         let l = &config.layouts;
-        assert!(!l.master && !l.grid);
-        assert!(l.bsp && l.monocle && l.columns && l.rows);
+        assert!(!l.master && !l.master_right && !l.grid);
+        assert!(l.bsp && l.master_left && l.monocle && l.columns && l.rows);
     }
 
     #[test]

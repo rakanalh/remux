@@ -29,7 +29,7 @@ import os
 import re
 import sys
 import time
-from harness import Server, Client, name_of, only
+from harness import Server, Client, name_of, only, layout_on_bar
 from rundirs import run_dir  # noqa: E402
 
 RUNDIR = run_dir("rmxfs-mono")
@@ -78,11 +78,7 @@ class Grid:
         return ["".join(r) for r in self.g]
 
     def layout_name(self):
-        bar = "".join(self.g[self.rows - 1])
-        for cand in ("monocle", "master", "custom", "grid", "bsp"):
-            if cand in bar:
-                return cand
-        return "?"
+        return layout_on_bar("".join(self.g[self.rows - 1]))
 
     def where(self, pattern):
         rx = re.compile(pattern)
@@ -180,8 +176,7 @@ def monocle_case(cli):
     open_session(cli, "mono")
     cmd(cli, "PaneNew")
     cmd(cli, "PaneNew")
-    cmd(cli, "LayoutNext")
-    cmd(cli, "LayoutNext")
+    cmd(cli, {"LayoutSet": "monocle"})
     # Named only once in Monocle, stepping back from the last pane: a Monocle
     # rebuild starts every stack name afresh. The marker is the PROMPT, not a
     # line of output, because a hidden stack pane is resized when it is shown

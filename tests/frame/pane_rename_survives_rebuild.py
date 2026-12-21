@@ -1,8 +1,7 @@
 """A `PaneRename` survives every rebuild of the layout tree.
 
 The name a user gives a pane outranks its OSC title and its process name. It is
-kept in the layout tree, and an automatic layout (Bsp, Master, Monocle, Grid,
-Columns, Rows) replaces that tree with a fresh one whenever the pane set or the
+kept in the layout tree, and every automatic layout replaces that tree with a fresh one whenever the pane set or the
 mode changes. Each case renames a pane and then does one thing that rebuilds or
 replaces the tree, and checks the name on BOTH surfaces: the pane's border in a
 full frame, and the pane's `name` in `SessionTree`.
@@ -192,7 +191,7 @@ def main():
         cmd(c, "PaneSplitVertical")
         cmd(c, "LayoutNext")
         pid = rename(c, "s7")
-        for _ in range(6):
+        for _ in range(8):
             cmd(c, "LayoutNext")
         status = screen_text(c).splitlines()[-1]
         check("custom" in status, f"7: back in Custom ({status.strip()[-12:]!r})")

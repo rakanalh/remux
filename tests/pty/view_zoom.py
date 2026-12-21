@@ -47,6 +47,10 @@ COLS, ROWS = 120, 40
 RUNDIR = os.environ.get("REMUX_VZOOM_RUN") or run_dir("rmx-vzoom")
 ALT_Z, ALT_U, ALT_I, ALT_Y = b"\x1bz", b"\x1bu", b"\x1bi", b"\x1by"
 ALT_H, ALT_L, ALT_SPACE = b"\x1bh", b"\x1bl", b"\x1b "
+# Every automatic layout is enabled here, so this many Alt-Space presses reach
+# any layout from any other, a hand-arranged View included. A View has no key
+# for LayoutSet: the command goes to the tab behind it.
+CYCLE_LEN = 8
 TRACKER = b"printf '\\033[?1002h\\033[?1006h\\033[?1049h'; cat -v\r"
 UNTRACK = b"printf '\\033[?1002l\\033[?1006l\\033[?1049l'\r"
 PRESS_REPORT = re.compile(r"\^\[\[<0;\d+;\d+M")
@@ -278,7 +282,7 @@ def click_section(t, cell_size):
 
 def monocle_section(t):
     reset(t)
-    for _ in range(8):
+    for _ in range(CYCLE_LEN):
         if "monocle" in t.rows_text()[-1]:
             break
         t.send(ALT_SPACE, 0.8)
@@ -298,7 +302,7 @@ def monocle_section(t):
           f"{strip!r} -> {t.rows_text()[0]!r}")
     t.send(ALT_U, SETTLE)
     check("Monocle: the float is released", not zoomed(t), t.rows_text()[-1])
-    for _ in range(8):
+    for _ in range(CYCLE_LEN):
         if "grid" in t.rows_text()[-1]:
             break
         t.send(ALT_SPACE, 0.8)

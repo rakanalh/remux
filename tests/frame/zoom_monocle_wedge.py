@@ -137,7 +137,7 @@ def part_cycle(srv, rtts):
     # Walk the rest of the automatic cycle; the zoom must never come back and
     # Monocle must list every pane in its strip.
     seen = {}
-    for _ in range(4):
+    for _ in range(6):
         cmd(c, f, "LayoutNext")
         seen[f.layout()] = (f.zoomed(), f.strip_entries(), f.boxes())
     check(all(not z for z, _, _ in seen.values()),
@@ -166,10 +166,7 @@ def part_restore(rtts):
     c, f = attach(srv)
     cmd(c, f, "PaneNew", 1.2)
     cmd(c, f, "PaneNew", 1.2)
-    for _ in range(5):
-        if f.layout() == "monocle":
-            break
-        cmd(c, f, "LayoutNext")
+    cmd(c, f, {"LayoutSet": "monocle"})
     check(f.layout() == "monocle" and f.strip_entries() == 3,
           "saved in Monocle with all three panes", f"layout={f.layout()}")
     c.close()

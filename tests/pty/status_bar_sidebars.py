@@ -128,7 +128,8 @@ def check_full_width_bar(t, label, needle):
     layout = text.rstrip().split()[-1]
     check(f"{label}: the layout indicator ends at the terminal's right edge",
           text.rstrip().endswith(layout) and len(text.rstrip()) == COLS - 1
-          and layout in ("bsp", "master", "monocle", "grid", "custom"),
+          and layout in ("bsp", "master", "master_left", "master_right", "monocle",
+                         "grid", "columns", "rows", "custom"),
           repr(text[-20:]))
 
 

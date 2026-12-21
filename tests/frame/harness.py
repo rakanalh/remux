@@ -262,5 +262,12 @@ def name_of(msg):
     return None
 
 
+def layout_on_bar(row):
+    """The layout name on a status bar row: its last word, matched whole because
+    `master` is also the start of `master_left` and `master_right`."""
+    words = row.split()
+    return words[-1] if words else "?"
+
+
 def only(msg, key):
     return msg[key] if isinstance(msg, dict) and key in msg else None

@@ -146,8 +146,7 @@ def monocle_from_bsp(cli, name):
     open_session(cli, name)
     cmd(cli, "PaneNew")
     cmd(cli, "PaneNew")
-    cmd(cli, "LayoutNext")
-    cmd(cli, "LayoutNext")
+    cmd(cli, {"LayoutSet": "monocle"})
     return stty_size(cli)
 
 
@@ -161,8 +160,7 @@ def case_hidden_pane_is_sized(cli):
     type_line(cli, f"(sleep 4; stty size > {out}) &")
     cmd(cli, "PaneNew")
     cmd(cli, "PaneNew")
-    cmd(cli, "LayoutNext")
-    cmd(cli, "LayoutNext")
+    cmd(cli, {"LayoutSet": "monocle"})
     ref = stty_size(cli)
     deadline = time.time() + 8
     while not os.path.exists(out) and time.time() < deadline:

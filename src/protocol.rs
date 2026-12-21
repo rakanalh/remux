@@ -291,7 +291,13 @@ pub enum ConnDescriptor {
 /// 33 -> 34: stacks inside a View. Adds [`ClientMessage::ViewStackCell`] and
 /// [`ClientMessage::ViewUnstackCell`]. A 33 server cannot decode them and drops
 /// the connection.
-pub const PROTOCOL_VERSION: u32 = 34;
+///
+/// 34 -> 35: the `master_left` and `master_right` layouts. A [`ViewInfo`]'s
+/// `layout` carries a `position` on the `Master` mode. A 34 client DECODES it,
+/// drops the field and draws the View as the centred master, so its cell sizes
+/// and click targets are not the server's, with no error. The bump makes a 34
+/// client refuse the new server at the handshake.
+pub const PROTOCOL_VERSION: u32 = 35;
 
 /// `text` as a paste to a pane whose bracketed-paste (2004) flag is `wrap`.
 ///
@@ -2860,7 +2866,7 @@ pub enum RemuxCommand {
     // -- Layout commands ------------------------------------------------------
     ToggleStyle,
     LayoutNext,
-    /// Switch the active tab to the named layout (`"bsp"`, `"master"`, ...,
+    /// Switch the active tab to the named layout (`"bsp"`, `"master_left"`, ...,
     /// `"custom"`). The server refuses a layout that `[layouts]` disables, and
     /// `"custom"` when the tab has no restorable Custom layout.
     LayoutSet(String),
@@ -5226,11 +5232,12 @@ mod tests {
     /// `PaneMenu` and drops a `RightClick`'s `force_menu`, and a peer on 30 or
     /// below cannot decode `ViewSetSplitRatio`, and a peer on 31 drops a
     /// `RightClick`'s `pane_id`, and a peer on 32 cannot decode
-    /// `SubscribeQuota`, and a peer on 33 cannot decode `ViewStackCell`. The
-    /// handshake has to refuse each pairing.
+    /// `SubscribeQuota`, and a peer on 33 cannot decode `ViewStackCell`, and a
+    /// peer on 34 drops a View layout's `position`. The handshake has to refuse
+    /// each pairing.
     #[test]
-    fn protocol_version_is_34_for_view_stacks() {
-        assert_eq!(PROTOCOL_VERSION, 34);
+    fn protocol_version_is_35_for_the_side_master_layouts() {
+        assert_eq!(PROTOCOL_VERSION, 35);
     }
 
     #[test]
