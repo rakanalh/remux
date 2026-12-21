@@ -141,14 +141,15 @@ Claude's reply does not tell an API-key user from a signed-out one, so one text 
  quota · mini
 
  Claude                  max
- 5h    ███░░░░░░░  31% 2h10m
- week  █████████░  92%   3d
+ 5h    ▆▆▆▆▆▆▆▆▆▆  31% 2h10m
+ week  ▆▆▆▆▆▆▆▆▆▆  92%   3d
 
  Codex                  free
- 30d   ░░░░░░░░░░   0%   21d
+ 30d   ▆▆▆▆▆▆▆▆▆▆   0%   21d
 ```
 
 - The percent is always printed, so colour is never the only signal. A non-zero percent fills at least one cell. Only 100% fills the bar.
+- Both parts of the bar are drawn with `▆` (U+2586), which leaves the top of the cell empty so that bars on consecutive rows do not touch. The filled part takes the colour below; the empty part uses `sidebar_dim_fg`.
 - Below 75% the fill uses `tab_silent_fg`, from 75% `tab_activity_fg`, from 90% `tab_bell_fg`. The agents panel already uses the last two for its states.
 - As the panel narrows, first the reset time goes, then the bar. The label and percent stay, but a label longer than 8 characters is cut when that keeps the bar. Minimum size is 14 columns by 3 rows.
 - Too many lines: the window scrolls with `j`/`k`/`g`/`G`, and the blank row under the header shows `↑ N more` / `↓ N more`, as in the agents panel. There is no selected row, because a row has no action.

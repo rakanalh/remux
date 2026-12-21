@@ -115,14 +115,14 @@ How much of your Claude and Codex plan limits is used, on the machine you are lo
 quota · local
 
 Claude                     max
-5h   █████░░░░░░░░░░  31% 2h10m
-week ██████████████░  92%    3d
+5h   ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆  31% 2h10m
+week ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆  92%    3d
 
 Codex                     free
-30d  ░░░░░░░░░░░░░░░   0%   21d
+30d  ▆▆▆▆▆▆▆▆▆▆▆▆▆▆▆   0%   21d
 ```
 
-Each provider shows its plan and one line per limit: the limit's period, a bar, the percent **used**, and the time until it resets. The bar turns to the activity colour from 75% and to the alert colour from 90%. A narrow sidebar drops the reset time first, then the bar. 32 columns show everything.
+Each provider shows its plan and one line per limit: the limit's period, a bar, the percent **used**, and the time until it resets. The filled part of the bar is coloured and the rest is dim. It turns to the activity colour from 75% and to the alert colour from 90%. A narrow sidebar drops the reset time first, then the bar. 32 columns show everything.
 
 The header names the machine. The panel follows you: switch to a tab on a remote, or focus a remote's cell in a [View](/remux/views/), and it shows that remote's limits. A remote that drops reads `not connected`.
 
