@@ -1903,7 +1903,7 @@ fn leaf_solo_pane_name(node: &LayoutNode, pane: PaneId) -> Option<(String, Optio
 ///
 /// Returns `false` and leaves the tree untouched when either pane is missing,
 /// or when both already share a stack.
-fn move_pane_into_stack(root: &mut LayoutNode, pane: PaneId, target: PaneId) -> bool {
+pub fn move_pane_into_stack(root: &mut LayoutNode, pane: PaneId, target: PaneId) -> bool {
     let same_stack = find_stack_for_pane(root, pane).is_some_and(|s| s.contains(&target));
     if pane == target || same_stack || !contains_pane(root, target) {
         return false;

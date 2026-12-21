@@ -4315,6 +4315,8 @@ fn paint_view(
 /// reflowing shell hid but a full-screen app (neovim in a quarter-height pane)
 /// exposed as a tiny render inside a big cell.
 ///
+/// A hidden cell whose pane a visible cell shows is not subscribed at all
+/// ([`ClientView::is_hidden_alias`](crate::client::view::ClientView::is_hidden_alias)).
 /// Two cells impose NO demand:
 /// - a cell HIDDEN by the current layout (Monocle's unfocused cells, and the
 ///   other cells under a fullscreen zoom): it is still subscribed -- at
@@ -4360,8 +4362,14 @@ async fn subscribe_view_cells(
     };
     let inner = crate::client::view::cells_area(area);
     let rects = crate::client::view::cell_rects(view, area);
-    let styles: Vec<_> = (0..view.cells.len())
-        .map(|i| crate::client::view::cell_style(view, i, border_style))
+    let contents: Vec<_> = (0..view.cells.len())
+        .map(|i| {
+            let rect = rects[i].unwrap_or(inner);
+            crate::client::view::cell_content_rect(view, i, rect, border_style)
+        })
+        .collect();
+    let hidden_aliases: Vec<bool> = (0..view.cells.len())
+        .map(|i| view.is_hidden_alias(&rects, i))
         .collect();
     for (i, cell) in view.cells.iter_mut().enumerate() {
         // The source pane is gone (the server reported `PaneExited`). Nothing can
@@ -4379,6 +4387,9 @@ async fn subscribe_view_cells(
             cell.unavailable = pending_reason(mgr, cell);
             continue;
         }
+        if hidden_aliases[i] {
+            continue;
+        }
         // Visible cells subscribe at their rect's interior. Cells hidden by the
         // current layout (e.g. Monocle's unfocused cells) still get a
         // subscription -- at the full cell area with NO size demand -- so a
@@ -4388,13 +4399,12 @@ async fn subscribe_view_cells(
             // `None` here IS "hidden by the current layout": `cell_rects` places
             // only the cells the layout draws.
             let placed = rects.get(i).copied().flatten();
-            let rect = placed.unwrap_or(inner);
             // The demanded size is the cell's CONTENT region, which depends on
             // the border style (zellij loses a row/column to each border edge,
-            // tmux is edge-to-edge). Sharing `cell_content_size` with the
+            // tmux only a stack's bar). Sharing `cell_content_rect` with the
             // compositor keeps the reflowed pane exactly the size that is drawn,
             // instead of leaving two blank columns in tmux style.
-            let (cols, rows) = crate::client::view::cell_content_size(rect, styles[i]);
+            let (cols, rows) = (contents[i].width, contents[i].height);
             if cols > 0 && rows > 0 {
                 // No transport for this cell's server: start/observe a lazy dial
                 // and label the cell honestly instead of subscribing into the
@@ -5480,6 +5490,11 @@ async fn run_view_cell_op(
 ///   re-subscribe the view's cells to the content rect that moved
 ///   (`handle_chrome_resize` cannot: it repaints with `chrome.paint`).
 /// - `PaneMove{Left,Right,Up,Down}` -> `ViewMoveCell { dir }`.
+/// - `PaneStackInto*` -> `ViewStackCell` with the cell beside the focused one,
+///   picked here on this terminal's geometry; `PaneUnstack*` ->
+///   `ViewUnstackCell`; `PaneStackNext` and `PaneStackPrev` -> `ViewSetFocus`
+///   on the next or previous member of the stack. With nothing to do, and for
+///   `PaneStackAdd`, a notice on the view's bar says why, and nothing is sent.
 /// - `PaneToggleZoom`, `PaneToggleZoomFullscreen` and `PaneToggleZoomFloat` ->
 ///   `ViewToggleZoom`. `PaneToggleZoom` carries no mode: the server resolves it
 ///   from `[zoom]`, which a client never reads.
@@ -5554,6 +5569,33 @@ async fn handle_view_command(
 
     let view_id = views[av].id;
 
+    // A neighbour is resolved against the rect the view is PAINTED into, not the
+    // raw terminal: with a sidebar open the two differ, and a neighbour computed
+    // from the wrong width is the wrong cell.
+    let (cols, rows) = renderer.size();
+    let content = chrome.content_rect(cols, rows);
+    let area = crate::server::layout::Rect {
+        x: 0,
+        y: 0,
+        width: content.width,
+        height: content.height,
+    };
+    let add_key = input.binding_hint("ViewAddPane");
+    if let Some(step) =
+        crate::client::view::stack_command(&views[av], area, cmd, add_key.as_deref())
+    {
+        hide_whichkey!();
+        match step {
+            Ok(msg) => mgr.send(&ConnId::Local, msg).await?,
+            Err(why) => {
+                log::info!("view {view_id}: {why}");
+                show_view_notice(input, Some(&views[av]), why);
+            }
+        }
+        repaint!();
+        return Ok(true);
+    }
+
     let dir = match cmd {
         RemuxCommand::PaneFocusLeft => Some(FocusDirection::Left),
         RemuxCommand::PaneFocusRight => Some(FocusDirection::Right),
@@ -5563,17 +5605,6 @@ async fn handle_view_command(
     };
     if let Some(dir) = dir {
         hide_whichkey!();
-        // Resolved against the rect the view is PAINTED into, not the raw
-        // terminal: with a sidebar open the two differ, and a neighbour
-        // computed from the wrong width is the wrong cell.
-        let (cols, rows) = renderer.size();
-        let content = chrome.content_rect(cols, rows);
-        let area = crate::server::layout::Rect {
-            x: 0,
-            y: 0,
-            width: content.width,
-            height: content.height,
-        };
         // A panel already holds the keyboard: this is the way OUT, and the view
         // must not see the key at all. Running `move_focus` first would move a
         // CELL and leave the user stuck in the sidebar.
@@ -5628,18 +5659,17 @@ async fn handle_view_command(
                 .copied()
                 .flatten()
                 .map(|r| {
-                    let (ix, iy, iw, ih) = crate::client::view::cell_interior(
-                        r.x as usize,
-                        r.y as usize,
-                        r.width as usize,
-                        r.height as usize,
+                    let inner = crate::client::view::cell_content_rect(
+                        &views[av],
+                        views[av].focused,
+                        r,
                         border_style,
                     );
                     crate::protocol::PaneRect {
-                        x: ix as u16,
-                        y: iy as u16,
-                        width: iw as u16,
-                        height: ih as u16,
+                        x: inner.x,
+                        y: inner.y,
+                        width: inner.width,
+                        height: inner.height,
                         // Reaching here means `move_focus` found no cell that way.
                         neighbors: crate::protocol::FocusNeighbors::default(),
                     }
@@ -6244,12 +6274,13 @@ async fn run_client_loop(
     // gestures; see [`MouseGrab`].
     let mut mouse_grab: Option<MouseGrab> = None;
     let mut resize_drag: Option<ResizeDrag> = None;
-    // An in-progress drag-selection inside a VIEW cell: the cell's connection,
-    // its source pane, and the press point in that pane's own content
-    // coordinates. Kept separate from `drag_start` because a client displaying
+    // An in-progress drag-selection inside a VIEW cell: the cell's id and
+    // connection, its source pane, and the press point in that pane's own
+    // content coordinates. The cell is found again by id, because two cells can
+    // show one pane. Kept separate from `drag_start` because a client displaying
     // a view is detached: the gesture is routed by pane identity, and it stays
     // bound to the cell it started in even as the pointer leaves that cell.
-    let mut view_drag: Option<(ConnId, protocol::PaneId, u16, u16)> = None;
+    let mut view_drag: Option<(protocol::CellId, ConnId, protocol::PaneId, u16, u16)> = None;
     let mut last_drag_send: Instant = Instant::now();
     /// Minimum interval between drag event sends (~16ms = ~60fps).
     const DRAG_THROTTLE: Duration = Duration::from_millis(16);
@@ -9867,10 +9898,22 @@ async fn run_client_loop(
                                     )?;
                                     renderer.flush()?;
                                 }
+                                // A stack's title can lie on the divider's band,
+                                // and a click on one shows its cell.
+                                let on_label = crate::client::view::stack_label_at(
+                                    &views[av],
+                                    area,
+                                    mx,
+                                    my,
+                                    &view_border_style,
+                                    &compositor_theme,
+                                )
+                                .is_some();
                                 // The zoom this press ended is already cleared,
                                 // so without `ended_float` the press would find
                                 // a divider under the float it just ended.
                                 let border = (!ended_float
+                                    && !on_label
                                     && input.mode == Mode::Normal
                                     && !input.has_overlay()
                                     && !menu_was_open)
@@ -9939,7 +9982,7 @@ async fn run_client_loop(
                                 {
                                     if let Some(cell) = views[av].cells.get(idx) {
                                         view_drag =
-                                            Some((cell.conn.clone(), cell.pane_id, cx, cy));
+                                            Some((cell.id, cell.conn.clone(), cell.pane_id, cx, cy));
                                         mgr.send(
                                             &cell.conn,
                                             ClientMessage::MouseClick {
@@ -10058,11 +10101,8 @@ async fn run_client_loop(
                                 // over the absolute selection range and honors
                                 // `mouse_auto_yank`, replying with
                                 // `CopyToClipboard` just as it does for a pane.
-                                if let Some((conn, pane_id, sx, sy)) = view_drag.take() {
-                                    let idx = views[av]
-                                        .cells
-                                        .iter()
-                                        .position(|cell| cell.pane_id == pane_id);
+                                if let Some((cell_id, conn, pane_id, sx, sy)) = view_drag.take() {
+                                    let idx = views[av].index_of_id(cell_id);
                                     if let Some((ex, ey)) = idx.and_then(|i| {
                                         crate::client::view::cell_content_pos(
                                             &views[av],
@@ -10127,8 +10167,19 @@ async fn run_client_loop(
                                 // view: it takes the same focused-cell fallback a
                                 // pointer that is off every cell already takes,
                                 // rather than resolving to whichever cell happens
-                                // to touch the seam.
-                                let target = if inside {
+                                // to touch the seam. So does one over a stack's
+                                // title, whose cell may not be shown.
+                                let on_label = inside
+                                    && crate::client::view::stack_label_at(
+                                        &views[av],
+                                        area,
+                                        mx,
+                                        my,
+                                        &view_border_style,
+                                        &compositor_theme,
+                                    )
+                                    .is_some();
+                                let target = if inside && !on_label {
                                     crate::client::view::cell_at(
                                         &views[av],
                                         area,
@@ -10189,13 +10240,10 @@ async fn run_client_loop(
                                 // turns into an edge auto-scroll step (which also
                                 // extends the selection, since the anchor is held
                                 // in eviction-stable absolute coordinates).
-                                if let Some((conn, pane_id, sx, sy)) = view_drag.clone() {
+                                if let Some((cell_id, conn, pane_id, sx, sy)) = view_drag.clone() {
                                     let now = Instant::now();
                                     if now.duration_since(last_drag_send) >= DRAG_THROTTLE {
-                                        let idx = views[av]
-                                            .cells
-                                            .iter()
-                                            .position(|cell| cell.pane_id == pane_id);
+                                        let idx = views[av].index_of_id(cell_id);
                                         if let Some((ex, ey)) = idx.and_then(|i| {
                                             crate::client::view::cell_content_pos(
                                                 &views[av],
