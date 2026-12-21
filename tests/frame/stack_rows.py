@@ -95,11 +95,8 @@ def is_strip(grid, names, x0=0, w=COLS):
             and p["rows"] == grid.rows - 3 and all(f" {n} " in top for n in names))
 
 
-ROWS_LOOK = 'stack_style = "rows"\n'
-
-
 class Rig(pdr.Rig):
-    def __init__(self, name, extra=ROWS_LOOK, config_style="zellij_style", toggle=False):
+    def __init__(self, name, extra="", config_style="zellij_style", toggle=False):
         super().__init__(name, config_style, toggle, True, extra)
 
     def name(self, pane, name):
@@ -327,7 +324,7 @@ def case_monocle():
 
 def case_zoom():
     for style, full in (("zellij_style", (FULL, COLS - 2)), ("tmux_style", (ROWS - 1, COLS))):
-        r = Rig(f"zoom-{style}", ROWS_LOOK, style)
+        r = Rig(f"zoom-{style}", "", style)
         yield r
         ids = r.watched(r.stack())
         r.cmd("PaneToggleZoomFullscreen")
@@ -357,7 +354,7 @@ def case_toggle():
     check(p is not None and p["above"] == NAMES[:2], f"toggle: rows again ({p})")
     check(r.sizes(ids) == [(FULL - 2, COLS - 2)] * 3, f"toggle: the rows' sizes ({r.sizes(ids)})")
 
-    r = Rig("toggle-against", ROWS_LOOK, "tmux_style", True)
+    r = Rig("toggle-against", "", "tmux_style", True)
     yield r
     ids = r.watched(r.stack())
     r.pump(0.2)
@@ -685,6 +682,24 @@ def case_bg_tab():
 
     back("left")
     back("right")
+
+
+def case_unknown():
+    cases = [('"foo"', "zellij_style"), ("7", "zellij_style"), ('"foo"', "tmux_style")]
+    for i, (value, style) in enumerate(cases):
+        r = Rig(f"unknown-{i}", f"stack_style = {value}\n", style)
+        yield r
+        r.stack()
+        for _ in range(3):
+            r.cmd("PaneStackNext", 0.2)
+        if style == "zellij_style":
+            p = parse(r.grid)
+            check(p is not None and len(p["above"]) + len(p["below"]) == 2, f"unknown: {value} draws rows ({p})")
+        else:
+            check("╭" not in "".join(r.grid.row(y) for y in range(ROWS)),
+                  f"unknown: {value} keeps the config's border_style = {style}")
+        warned = r.srv.log().count("stack_style = ")
+        check(warned == 1, f"unknown: {value} warns once ({warned} lines)")
 
 
 CASES = {n[len("case_"):]: f for n, f in list(globals().items()) if n.startswith("case_")}

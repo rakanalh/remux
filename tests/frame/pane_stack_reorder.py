@@ -35,6 +35,10 @@ COLS, ROWS = 100, 30
 fails = []
 
 
+# `strips()` reads the pane order off the strip's labels.
+STRIP = '[appearance]\nstack_style = "tabs"\n'
+
+
 def check(cond, msg):
     if cond:
         print(f"  PASS {msg}")
@@ -166,7 +170,7 @@ def open_monocle_three(cli, name):
 
 def main():
     os.environ["HOME"] = RUNDIR
-    srv = Server(RUNDIR).start()
+    srv = Server(RUNDIR).start(STRIP)
     cli = Client(srv.sock)
     try:
         cli.hello()

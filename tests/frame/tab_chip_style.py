@@ -41,6 +41,10 @@ LEFT_CAP, RIGHT_CAP = "", ""
 fails = []
 
 
+# The chips under test are the strip's, which zellij borders draw only when asked.
+STRIP = '[appearance]\nstack_style = "tabs"\n'
+
+
 def check(cond, msg):
     if cond:
         print(f"  PASS {msg}")
@@ -126,7 +130,7 @@ def is_capped(text):
 
 def capped_phase(border_style, y):
     print(f"--- rounded (sent by the client), {border_style}")
-    config = f'[appearance]\nborder_style = "{border_style}"\n'
+    config = STRIP + f'border_style = "{border_style}"\n'
     srv = Server(RUNDIR).start(config)
     cli = Client(srv.sock)
     try:
@@ -188,7 +192,7 @@ def capped_phase(border_style, y):
 
 def plain_phase():
     print("--- default (plain), zellij_style")
-    srv = Server(RUNDIR).start()
+    srv = Server(RUNDIR).start(STRIP)
     cli = Client(srv.sock)
     try:
         cli.hello()
@@ -207,7 +211,7 @@ def plain_phase():
 
 def fallback_phase():
     print("--- server rounded: silent client gets caps, `plain` client does not")
-    srv = Server(RUNDIR).start('[appearance.theme]\ntab_style = "rounded"\n')
+    srv = Server(RUNDIR).start(STRIP + '[appearance.theme]\ntab_style = "rounded"\n')
     cli = Client(srv.sock)
     try:
         cli.hello()
@@ -227,7 +231,7 @@ def fallback_phase():
 
 def reload_phase():
     print("--- re-sending the style redraws (config reload)")
-    srv = Server(RUNDIR).start()
+    srv = Server(RUNDIR).start(STRIP)
     cli = Client(srv.sock)
     try:
         cli.hello()
@@ -250,7 +254,7 @@ def reload_phase():
 
 def two_clients_phase():
     print("--- two clients, one session, different styles")
-    srv = Server(RUNDIR).start()
+    srv = Server(RUNDIR).start(STRIP)
     a, b = Client(srv.sock), Client(srv.sock)
     try:
         a.hello()

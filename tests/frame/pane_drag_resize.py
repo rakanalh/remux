@@ -736,7 +736,9 @@ def main():
             rig = f"{config_style}{'-t' if toggle else ''}"
             if rigs and rig not in rigs:
                 continue
-            run(f"{n}-{rig}", STYLED.get(n) or TWO_RIGS[n], (config_style, toggle))
+            # Title rows have their own drag cases, in `stack_rows.py`.
+            extra = 'stack_style = "tabs"\n' if n == "stack_label" else ""
+            run(f"{n}-{rig}", STYLED.get(n) or TWO_RIGS[n], (config_style, toggle, True, extra))
     print()
     if FAILS:
         print(f"FAILED {len(FAILS)}:")

@@ -77,9 +77,9 @@ def set_title(cli, title):
     cli.drain(0.3)
 
 
-def session(style, cols, panes):
+def session(style, cols, panes, extra=""):
     """A server and client with `panes` titled panes in a BSP tab."""
-    srv = Server(RUNDIR).start(CONFIG.format(style=style))
+    srv = Server(RUNDIR).start(CONFIG.format(style=style) + extra)
     try:
         cli = Client(srv.sock)
         cli.hello()
@@ -130,7 +130,7 @@ def monocle_case(style, cols, expect_cut):
 
 def custom_stack_case(style, cols):
     print(f"--- {style}: a 2-pane stack in a Custom layout at {cols} columns")
-    srv, cli = session(style, cols, 3)
+    srv, cli = session(style, cols, 3, 'stack_style = "tabs"\n')
     try:
         # BSP puts pane 2 right of pane 1 and pane 3 below pane 2; stacking the
         # focused pane 3 into its left neighbour leaves a 2-pane stack on the

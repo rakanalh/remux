@@ -322,9 +322,9 @@ impl Default for AppearanceConfig {
 pub enum StackStyle {
     /// A one-row title line each, above and below the active pane's box.
     /// Needs zellij borders and enough height, else the stack uses `Tabs`.
+    #[default]
     Rows,
     /// One tab strip on the top border.
-    #[default]
     Tabs,
 }
 
@@ -338,7 +338,7 @@ fn stack_style<'de, D: serde::Deserializer<'de>>(de: D) -> Result<StackStyle, D:
         "tabs" => StackStyle::Tabs,
         _ => {
             log::warn!(
-                "config: [appearance] stack_style = {name:?} is not one of \"rows\" or \"tabs\"; using \"tabs\""
+                "config: [appearance] stack_style = {name:?} is not one of \"rows\" or \"tabs\"; using \"rows\""
             );
             StackStyle::default()
         }
@@ -1328,14 +1328,14 @@ mod tests {
     }
 
     #[test]
-    fn stack_style_reads_each_name_and_falls_back_to_the_default() {
+    fn stack_style_reads_each_name_and_falls_back_to_rows() {
         for (value, want) in [
-            (None, StackStyle::Tabs),
+            (None, StackStyle::Rows),
             (Some("\"rows\""), StackStyle::Rows),
             (Some("\"tabs\""), StackStyle::Tabs),
             (Some("\"Tabs\""), StackStyle::Tabs),
-            (Some("\"foo\""), StackStyle::Tabs),
-            (Some("7"), StackStyle::Tabs),
+            (Some("\"foo\""), StackStyle::Rows),
+            (Some("7"), StackStyle::Rows),
         ] {
             let line = value.map_or(String::new(), |v| format!("stack_style = {v}\n"));
             let text = format!(
