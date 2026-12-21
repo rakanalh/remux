@@ -34,7 +34,7 @@ Built on a client-server architecture with Unix socket IPC, async I/O via tokio,
 - **Move to tab** — `Ctrl-a p t` opens a picker of every session on the pane's server, each with its tabs and a `+ new tab`, the pane's own session first; pick one and the focused pane moves there with its running program and scrollback intact, and focus follows it, into another session too. A tab left empty closes, and so does a session.
 - **Zoom** — toggle a focused pane to fullscreen and back, keeping the rest of the layout intact (`Alt-z` or `Ctrl-a z`). With `[zoom] mode = "float"` the pane instead becomes a framed, centred box drawn over a layout that does not move (`width` / `height` default to 90% of the area the tab fills), and `PaneToggleZoomFloat` float-zooms whatever the mode is. A click outside the float, or `Alt-h/j/k/l`, snaps it back and then acts as it would have without the float; splitting, cycling the layout or closing the pane ends it too. The float and the popup terminal are never open together. See [Zoom](#zoom).
 - **Resize** — grow/shrink the focused pane edge by a configurable amount.
-- **Seven layout algorithms** — **BSP** (recursive binary space partitioning, the default), **Master** (one large pane + evenly divided secondaries), **Monocle** (one pane fullscreen, cycle with stack next/prev), **Grid** (equal-size cells, `ceil(sqrt(n))` columns — the default for Views while enabled), **Columns** (every pane side by side, equal widths), **Rows** (every pane stacked, equal heights), and **Custom** (your exact manual splits, no auto-redistribution). Cycle the automatic ones with `Alt-Space` / `Ctrl-a Space` (BSP → Master → Monocle → Grid → Columns → Rows, then back to a remembered Custom arrangement), or pick one directly from the **layout switcher** (`Alt-g` / `Ctrl-a L`), which lists exactly the layouts the cycle visits with the current one marked (`Enter` or `l` applies, `Esc` closes); in a View it lists and switches the View's layout, and with the popup terminal open it says so and offers nothing. Turn any of them off under `[layouts]`.
+- **Nine layout algorithms** — **BSP** (recursive binary space partitioning, the default), **Master** (one large pane + evenly divided secondaries), **Master-left** and **Master-right** (the large pane at full height on that side, the others in one column beside it), **Monocle** (one pane fullscreen, cycle with stack next/prev), **Grid** (equal-size cells, `ceil(sqrt(n))` columns — the default for Views while enabled), **Columns** (every pane side by side, equal widths), **Rows** (every pane stacked, equal heights), and **Custom** (your exact manual splits, no auto-redistribution). Cycle the automatic ones with `Alt-Space` / `Ctrl-a Space` (BSP → Master → Master-left → Master-right → Monocle → Grid → Columns → Rows, then back to a remembered Custom arrangement), or pick one directly from the **layout switcher** (`Alt-g` / `Ctrl-a L`), which lists exactly the layouts the cycle visits with the current one marked (`Enter` or `l` applies, `Esc` closes); in a View it lists and switches the View's layout, and with the popup terminal open it says so and offers nothing. Turn any of them off under `[layouts]`.
 - **Popup terminal** — a scratch terminal drawn over the layout instead of occupying a slot in it. Toggle with `Alt-p` (or `Ctrl-a p o`), or bind keys that open it at a given position (`"Alt--" = "PopupToggle bottom"`, see [Popup keys](#popup-keys)); it keeps running while hidden, so it's the same terminal with the same history every time you pull it up. One per tab — the first toggle in a tab starts a shell in that tab's focused pane's directory, and each tab keeps its own popup open or closed. `popup_position` puts it as a `float` centered over the whole window, sidebars included (the default), or as a drawer on the `left`, `right`, `top` or `bottom`; `popup_width_pct` / `popup_height_pct` (default 80×80) size it, and the pane-resize keys resize it while open, for that key's position and size only. Position and size apply on save. Two tabs whose popups are open at different positions share one popup terminal size, so switching between them resizes the popups (programs inside redraw, as on any terminal resize). It takes no space from the surrounding panes and is excluded from every layout operation, so `Alt-Space`, zoom, and pane move/swap can never pull it into the layout. A left click anywhere outside the box closes it and then lands as if the popup had not been there (it focuses the pane or drives the sidebar), except a click on a tab, which only switches tabs and leaves the popup of the tab you left up, as a tab key does. `Alt-h/j/k/l` closes it and moves focus one step among the panes from the pane you were on before it opened; with no pane that way it still closes and you stay put, and these keys never move the keyboard into a sidebar while the popup is up. The wheel does not close it: it scrolls whatever is under the pointer.
 - **Login-shell panes** — new panes spawn their shell as a login shell so your profile/rc files run as expected.
 - **Two rendering styles** — **Zellij style** (rounded box borders with pane names) and **Tmux style** (minimal dividers). Toggle live with `Ctrl-a g`.
@@ -216,9 +216,23 @@ Recursively splits screen space, alternating horizontal and vertical. Each new p
 
 ### Master
 
-One master pane takes 60% of the width. With two panes it sits on the left and the other pane fills the remaining 40%. From three panes on it moves to the centre, with a column on each side taking 20% of the width; the secondary panes alternate left and right in pane order (the second pane on the left, the third on the right, and so on), and each column splits its height evenly. The master is the first pane of the tab, so new panes never take the slot. Ideal for a primary editor with supporting terminals. Use `SetMaster` to promote the focused pane.
+One master pane takes 60% of the width. With two panes it sits on the left and the other pane fills the remaining 40%. From three panes on it moves to the centre, with a column on each side taking 20% of the width; the secondary panes alternate left and right in pane order (the second pane on the left, the third on the right, and so on), and each column splits its height evenly. The master is the first pane of the tab, so new panes never take the slot. Ideal for a primary editor with supporting terminals. Use `SetMaster` to promote the focused pane: in any master layout it changes only the master, and from any other layout it switches to Master, even when `[layouts]` disables it.
 
 ![Master layout](docs/screenshots/layout-master.png)
+
+### Master-left
+
+The master pane takes 60% of the width at full height on the **left**, and every other pane shares one column on the right in equal heights, top to bottom in pane order. A new pane joins the bottom of the column. With two panes it looks the same as Master. The config name is `master_left`.
+
+![Master-left layout](docs/screenshots/layout-master-left.png)
+
+### Master-right
+
+The mirror image: the master is at full height on the **right** and the column is on the left. The config name is `master_right`.
+
+Switching between the three master layouts keeps the pane you made the master. Switching to any other layout forgets it, and the first pane is the master again.
+
+![Master-right layout](docs/screenshots/layout-master-right.png)
 
 ### Monocle
 
@@ -479,7 +493,7 @@ Wherever `h` / `j` / `k` / `l` pick a direction to focus, move, stack, unstack o
 | `b` | Open the **Sidebar** group |
 | `v` | Enter Visual mode |
 | `g` | Toggle border style (Zellij ⇄ Tmux) *(→ Normal)* |
-| `Space` | Cycle layout (BSP → Master → Monocle → Grid → Columns → Rows) *(→ Normal)* |
+| `Space` | Cycle layout (BSP → Master → Master-left → Master-right → Monocle → Grid → Columns → Rows) *(→ Normal)* |
 | `L` | Layout switcher |
 | `z` | Zoom the focused pane *(→ Normal)* |
 | `}` | Next tab *(→ Normal)* |
@@ -502,7 +516,7 @@ Wherever `h` / `j` / `k` / `l` pick a direction to focus, move, stack, unstack o
 | `z` | Toggle zoom *(→ Normal)* |
 | `c` | Clear the pane and drop its scrollback *(→ Normal)* |
 | `o` | Toggle the popup terminal *(→ Normal)* |
-| `m` | Make the focused pane the master (Master layout) *(→ Normal)* |
+| `m` | Make the focused pane the master (switches to Master unless the tab is in a master layout) *(→ Normal)* |
 | `r` | Rename pane |
 | `t` | Move the pane to another tab or a new one, in any session (opens a picker) |
 | `a` | Add pane to stack *(→ Normal)* |
@@ -615,7 +629,7 @@ There are deliberately no default keys for focusing a *specific* sidebar: `Alt-h
 | `Alt-z` | Toggle pane zoom (fullscreen, or a float with `[zoom] mode = "float"`) |
 | `Alt-p` | Toggle the popup terminal |
 | `Alt-Space` | Cycle layout |
-| `Alt-m` | Make the focused pane the master (Master layout) |
+| `Alt-m` | Make the focused pane the master (switches to Master unless the tab is in a master layout) |
 | `Alt-i` | Toggle mirror mode (`"Alt-i" = ""` gives `ESC i` back to your programs) |
 | `Cmd-k` | Clear the focused pane and drop its scrollback (`PaneClearScrollback`) |
 | `Cmd-l` | Send `Ctrl-l` to the focused pane and keep its scrollback (`PaneClear`) |
@@ -751,9 +765,9 @@ Every command below is a `RemuxCommand` recognised by the config parser and the 
 | `SessionMoveToFolder` | — | Open a folder picker to move the current session. |
 | `SessionSwitchLast` | — | Toggle back to the previously-attached session. |
 | `ToggleStyle` | — | Toggle border rendering between Zellij and Tmux styles. |
-| `LayoutNext` | — | Cycle the layout mode (BSP → Master → Monocle → Grid → Columns → Rows), skipping any disabled under `[layouts]`, then back to a remembered Custom arrangement. |
-| `LayoutSet` | `<layout>` | Switch the active tab to `bsp`, `master`, `monocle`, `grid`, `columns`, `rows` or `custom`. The server refuses a layout disabled under `[layouts]`, and `custom` when the tab has no remembered Custom arrangement. |
-| `SetMaster` | — | Make the focused pane the master pane (Master layout). |
+| `LayoutNext` | — | Cycle the layout mode (BSP → Master → Master-left → Master-right → Monocle → Grid → Columns → Rows), skipping any disabled under `[layouts]`, then back to a remembered Custom arrangement. |
+| `LayoutSet` | `<layout>` | Switch the active tab to `bsp`, `master`, `master_left`, `master_right`, `monocle`, `grid`, `columns`, `rows` or `custom`. The server refuses a layout disabled under `[layouts]`, and `custom` when the tab has no remembered Custom arrangement. |
+| `SetMaster` | — | Make the focused pane the master pane. `master`, `master_left` and `master_right` stay as they are; any other layout switches to `master`, even when `[layouts]` disables it. |
 | `PopupToggle` | `[float\|left\|right\|top\|bottom] [size]` | Show/hide the active tab's popup terminal (created on first use, kept running while hidden). A hidden popup opens at the named position, or at `popup_position` with none, sized by `size` (percent: `80` or `80x60` for a float, one number for a drawer's axis) or by `popup_width_pct` / `popup_height_pct` with none; a visible one closes, whatever the key names. |
 | `ViewNew` | `[name]` | Create a view and enter it (prompts when no name is given). |
 | `ViewAddPane` | — | Add the focused pane to a view (opens the view picker). |
@@ -828,7 +842,7 @@ The full, commented reference is [`config.sample.toml`](config.sample.toml), and
 - **`[appearance]`**
   - `status_bar_position` — `"bottom"`. **`"top"` currently has no effect**: the server always composites the status bar onto the last row. Documented rather than removed because the option is still read; treat `"bottom"` as the only working value.
   - `border_style` — `"zellij_style"` or `"tmux_style"`.
-  - `default_layout` — `"bsp"` (the default), `"master"`, `"monocle"`, `"grid"`, `"columns"`, `"rows"`, or `"custom"`: the layout every new tab starts in — a new session's first tab, `TabNew`, `remux new-tab`, and a pane moved to a new tab. If `[layouts]` disables it, new tabs start in the first enabled layout, with a warning in the log.
+  - `default_layout` — `"bsp"` (the default), `"master"`, `"master_left"`, `"master_right"`, `"monocle"`, `"grid"`, `"columns"`, `"rows"`, or `"custom"`: the layout every new tab starts in — a new session's first tab, `TabNew`, `remux new-tab`, and a pane moved to a new tab. If `[layouts]` disables it, new tabs start in the first enabled layout, with a warning in the log.
   - `which_key_position` — `"anchored"`, `"centered"`, or `"full_width"`.
   - `popup_position` — `"float"` (the default), `"left"`, `"right"`, `"top"`, or `"bottom"`: where the popup terminal sits. A float is centered over the whole window, sidebars included; a drawer docks to that edge and leaves its outer edge open.
   - `popup_width_pct` / `popup_height_pct` — popup terminal size as a percentage of the window (`float`) or content area (`left`, `right`) width, and of the window height minus the status bar (`float`, `top`, `bottom`); each is ignored where the position spans that axis (default 80 / 80, clamped to 20–100). Both keys and `popup_position` apply on save.
@@ -868,7 +882,7 @@ size = 30
   - **Two grades of evidence ship here, and the line does not run along agent names.** The Claude Code *question menu*, the `omp` and the `opencode` patterns were matched against a real pane, blocked and then answered again, so both that they turn the panel red and that they let it go are observed. The Claude Code *permission* pattern and both `codex` patterns were read out of the shipped binaries instead: the wordings are real, but nobody watched one of those prompts appear or clear — codex could not be driven as far as an approval on either machine available. If a pane ever sticks on *needs input*, this is the section to correct.
   - **Edits here need `remux restart`.** This section is read by the *server*, at startup — unlike keybindings and remotes, it does not hot-reload. It bites exactly when it matters, because you edit a pattern *because* an agent is blocked and the panel is not saying so.
 - **`[notifications]`** — desktop notifications for agents, read by the *client*, so for a remote agent it is your local config that applies; edits apply on save. `enabled`, `needs_input`, `finished` and `exited` are each `true` by default. macOS uses `osascript` and Linux `notify-send`; `command = ["prog", "arg", …]` runs something else, with an argument that is exactly `{title}` or `{body}` replaced by that text and no shell involved. Two clients on the same machine attached to the same server show one notification between them, not two.
-- **`[layouts]`** — `bsp`, `master`, `monocle`, `grid`, `columns`, `rows`, each `true` by default. `false` drops that layout from the `LayoutNext` cycle, for tabs and Views alike, and from the layout switcher, for tabs and Views alike; the order of the rest is unchanged. After the last enabled layout, the cycle returns to a remembered Custom arrangement if there is one. A new tab, session or View whose default layout is disabled starts in the first enabled one. Custom is manual and not listed. Disabling everything is treated as enabling everything, with a warning. Read by the server at startup, so `remux restart` after a change; a tab already in a layout you disable keeps it until the next cycle.
+- **`[layouts]`** — `bsp`, `master`, `master_left`, `master_right`, `monocle`, `grid`, `columns`, `rows`, each `true` by default. `false` drops that layout from the `LayoutNext` cycle, for tabs and Views alike, and from the layout switcher, for tabs and Views alike; the order of the rest is unchanged. After the last enabled layout, the cycle returns to a remembered Custom arrangement if there is one. A new tab, session or View whose default layout is disabled starts in the first enabled one. Custom is manual and not listed. Disabling everything is treated as enabling everything, with a warning. Read by the server at startup, so `remux restart` after a change; a tab already in a layout you disable keeps it until the next cycle.
 - **`[mouse]`** — `menu_modifier = "alt"` (the default), `"ctrl"` or `"none"`: hold it with a right click to open the pane menu over an application that tracks the mouse. Read by the client, and again on a config reload. Some terminals keep Alt+click or Ctrl+right-click for themselves; `Ctrl-a p Space` opens the same menu from the keyboard. See [Context menu](https://rakanalh.github.io/remux/keybindings/#context-menu).
 - **`[zoom]`** — how `PaneToggleZoom` zooms a pane: `mode = "fullscreen"` (the default) or `"float"`; `width` and `height` size a float as a percentage of the area the tab's layout fills (default 90 / 90, clamped to 20–100 like the popup). Read by the server at startup, so `remux restart` after a change. See [Zoom](#zoom).
 - **`[remotes.<name>]`** — declare SSH-reachable remote servers:

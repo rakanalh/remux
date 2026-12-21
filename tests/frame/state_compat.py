@@ -15,6 +15,7 @@ harness is run once per old binary, naming its cases:
 
   71b60fb (before agent session restore): new_to_old, old_to_new
   7e6c39e (before views were persisted):  views_new_to_old, views_old_to_new
+  1ccf74b (before the side masters):      layout_new_to_old, layout_old_to_new
 
 With no case named, the agent session cases run.
 
@@ -26,6 +27,10 @@ views_new_to_old  this build saves a View and a `state_id`; the old server
                   starts on the same dirs and still restores the session.
 views_old_to_new  the old server saves a session while a View exists; this build
                   restores the session with an empty view registry.
+layout_new_to_old this build saves a `master_left` tab with a chosen master; the
+                  old server restores it as `master` with the same master.
+layout_old_to_new the old server saves a `master` tab with a chosen master; this
+                  build restores it as the centred `master`, master kept.
 
 Both servers log "restored N sessions" only after `load_state` parsed the
 file; a file it cannot parse is logged as a failure and starts fresh, so the
@@ -42,7 +47,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import BIN, Client, Server, name_of  # noqa: E402
+from harness import BIN, Client, Server, layout_on_bar, name_of  # noqa: E402
 from rundirs import run_dir  # noqa: E402
 
 RUNDIR = os.environ.get("RMX_RUNDIR") or run_dir("rmx-statecompat")
@@ -249,11 +254,86 @@ def views_old_to_new():
         srv.kill()
 
 
+def master_tab(srv, layout):
+    """A session "compat" of three panes in `layout`, its SECOND pane the
+    master (the first is what an unset master falls back to). Returns that pane."""
+    c = Client(srv.sock)
+    c.hello()
+    c.send({"CreateSession": {"name": "compat", "folder": None}})
+    c.send({"Attach": {"session_name": "compat"}})
+    c.send({"Resize": {"cols": 100, "rows": 30}})
+    for cmd in ("PaneNew", "PaneNew", {"LayoutSet": layout}):
+        c.send({"Command": cmd})
+    c.drain(1.0)
+    c.send("ListSessionTree")
+    tree = next(m["SessionTree"] for m in c.drain(0.8) if name_of(m) == "SessionTree")
+    second = sorted(p["id"] for p in tree["unfiled"][0]["tabs"][0]["panes"])[1]
+    c.send({"Command": {"SessionSwitchPane": {"session": "compat", "tab_index": 0,
+                                              "pane_id": second}}})
+    c.send({"Command": "SetMaster"})
+    c.drain(0.6)
+    c.close()
+    return second
+
+
+def saved_master(srv):
+    """The `Master` layout mode of the saved session's one tab, or None."""
+    with open(state_file(srv)) as f:
+        tab = json.load(f)["state"]["sessions"]["compat"]["tabs"][0]
+    return tab["layout_mode"].get("Master")
+
+
+def layout_on_screen(srv):
+    c = Client(srv.sock)
+    c.hello()
+    c.send({"Attach": {"session_name": "compat"}})
+    c.send({"Resize": {"cols": 100, "rows": 30}})
+    frames = [m["FullRender"]["cells"] for m in c.drain(1.0) if name_of(m) == "FullRender"]
+    c.close()
+    return layout_on_bar("".join(cell["c"] for cell in frames[-1][-1])) if frames else None
+
+
+def layout_across(label, writer, reader, layout, position):
+    """`writer` saves a tab in `layout`, `reader` restores it as `master`."""
+    srv = Server(f"{RUNDIR}-{label}").start(config=CONFIG)
+    srv.kill()
+    try:
+        launch(srv, writer)
+        master = master_tab(srv, layout)
+        stop(srv)
+        saved = saved_master(srv) or {}
+        check(saved.get("position") == position and saved.get("master_pane") == master,
+              f"{label}: the saved tab has position {position} and master {master} ({saved})")
+        between(srv)
+        offset = len(srv.log())
+        launch(srv, reader)
+        n = restored_since(srv, offset)
+        check(n == 1, f"{label}: the other build restored the session (restored {n})")
+        shown = layout_on_screen(srv)
+        check(shown == "master", f"{label}: and shows it as master ({shown})")
+        stop(srv)
+        kept = (saved_master(srv) or {}).get("master_pane")
+        check(kept == master, f"{label}: with the same master pane ({kept})")
+        check("panicked at" not in srv.log(), f"{label}: no panic in the log")
+    finally:
+        srv.kill()
+
+
+def layout_new_to_old():
+    layout_across("layout_new_to_old", BIN, OLD, "master_left", "Left")
+
+
+def layout_old_to_new():
+    layout_across("layout_old_to_new", OLD, BIN, "master", None)
+
+
 CASES = {
     "new_to_old": new_to_old,
     "old_to_new": old_to_new,
     "views_new_to_old": views_new_to_old,
     "views_old_to_new": views_old_to_new,
+    "layout_new_to_old": layout_new_to_old,
+    "layout_old_to_new": layout_old_to_new,
 }
 
 

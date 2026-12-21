@@ -61,8 +61,24 @@ impl LayoutAlgorithm for BspLayout {
     }
 }
 
-/// Master layout: one master pane in the center with secondary panes
-/// in left/right columns.
+/// Where the master pane sits. `Center` splits the other panes between a left
+/// and a right column (with two panes the master is on the left). `Left` and
+/// `Right` put the master at full height on that side and the others in one
+/// column beside it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MasterPosition {
+    #[default]
+    Center,
+    Left,
+    Right,
+}
+
+/// Master layout: one master pane, with the other panes in columns beside it.
+///
+/// `master`, `master_left` and `master_right` are one type with a `position`,
+/// not three [`LayoutMode`] variants, because an unknown variant fails the
+/// whole `state.json` and an older build would then start with no sessions. An
+/// older build ignores the unknown field and shows the centred layout.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MasterLayout {
@@ -71,6 +87,17 @@ pub struct MasterLayout {
     /// silently hand the master slot to a different pane.
     pub master_pane: Option<PaneId>,
     pub master_ratio: f32,
+    pub position: MasterPosition,
+}
+
+impl MasterLayout {
+    /// The default master layout at `position`, with no pane chosen as master.
+    pub fn at(position: MasterPosition) -> Self {
+        Self {
+            position,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for MasterLayout {
@@ -78,13 +105,18 @@ impl Default for MasterLayout {
         Self {
             master_pane: None,
             master_ratio: 0.6,
+            position: MasterPosition::Center,
         }
     }
 }
 
 impl LayoutAlgorithm for MasterLayout {
     fn name(&self) -> &str {
-        "master"
+        match self.position {
+            MasterPosition::Center => "master",
+            MasterPosition::Left => "master_left",
+            MasterPosition::Right => "master_right",
+        }
     }
 
     fn build_tree(&self, panes: &[PaneId], _active_pane: PaneId) -> LayoutNode {
@@ -107,6 +139,32 @@ impl LayoutAlgorithm for MasterLayout {
             .copied()
             .filter(|&p| p != master_pane)
             .collect();
+
+        let side_column = || {
+            fold_equal(
+                others.iter().map(|&p| LayoutNode::new_stack(p)).collect(),
+                Direction::Horizontal,
+            )
+        };
+        match self.position {
+            MasterPosition::Center => {}
+            MasterPosition::Left => {
+                return LayoutNode::Split {
+                    direction: Direction::Vertical,
+                    ratio: master_ratio,
+                    first: Box::new(LayoutNode::new_stack(master_pane)),
+                    second: Box::new(side_column()),
+                };
+            }
+            MasterPosition::Right => {
+                return LayoutNode::Split {
+                    direction: Direction::Vertical,
+                    ratio: 1.0 - master_ratio,
+                    first: Box::new(side_column()),
+                    second: Box::new(LayoutNode::new_stack(master_pane)),
+                };
+            }
+        }
 
         if others.len() == 1 {
             // 2 panes: simple vertical split, master on left.
@@ -337,8 +395,8 @@ pub enum LayoutMode {
     /// Binary Space Partitioning: alternates V/H splits, always splitting
     /// the last-added pane's slot.
     Bsp(BspLayout),
-    /// Master layout: one master pane in the center with secondary panes
-    /// in left/right columns.
+    /// Master layout: one master pane, in the center or on one side, with the
+    /// other panes in columns beside it.
     Master(MasterLayout),
     /// Monocle: all panes in a single full-screen stack.
     Monocle(MonocleLayout),
@@ -381,12 +439,18 @@ impl LayoutMode {
     }
 
     /// Cycle to the next automatic layout mode.
-    /// Order: Bsp -> Master -> Monocle -> Grid -> Columns -> Rows -> Bsp
-    /// (Custom also goes to Bsp).
+    /// Order: Bsp -> Master -> master_left -> master_right -> Monocle -> Grid
+    /// -> Columns -> Rows -> Bsp (Custom also goes to Bsp).
     pub fn next(&self) -> LayoutMode {
         match self {
             LayoutMode::Bsp(_) => LayoutMode::Master(MasterLayout::default()),
-            LayoutMode::Master(_) => LayoutMode::Monocle(MonocleLayout),
+            LayoutMode::Master(m) => match m.position {
+                MasterPosition::Center => {
+                    LayoutMode::Master(MasterLayout::at(MasterPosition::Left))
+                }
+                MasterPosition::Left => LayoutMode::Master(MasterLayout::at(MasterPosition::Right)),
+                MasterPosition::Right => LayoutMode::Monocle(MonocleLayout),
+            },
             LayoutMode::Monocle(_) => LayoutMode::Grid(GridLayout),
             LayoutMode::Grid(_) => LayoutMode::Columns(ColumnsLayout),
             LayoutMode::Columns(_) => LayoutMode::Rows(RowsLayout),
@@ -395,14 +459,34 @@ impl LayoutMode {
         }
     }
 
+    /// `self` with `old`'s master pane and ratio when both are master layouts,
+    /// so a switch that only moves the master's side does not also put a
+    /// different pane in the master slot.
+    pub fn keeping_master_of(mut self, old: &LayoutMode) -> LayoutMode {
+        if let (LayoutMode::Master(new), LayoutMode::Master(old)) = (&mut self, old) {
+            new.master_pane = old.master_pane;
+            new.master_ratio = old.master_ratio;
+        }
+        self
+    }
+
     /// Cycle to the next automatic layout mode that `enabled` allows, in the
     /// order of [`LayoutMode::next`].
+    ///
+    /// The search stops after one full cycle. `allows` treats all-off as
+    /// all-on, so a full cycle always finds a mode while `allows` and
+    /// `none_enabled` read the same fields. If they disagree, this returns
+    /// the unfiltered next mode instead of looping, because the daemon calls
+    /// it with the server state lock held.
     pub fn next_enabled(&self, enabled: &EnabledLayouts) -> LayoutMode {
         let mut mode = self.next();
-        while !enabled.allows(&mode) {
+        for _ in 0..LayoutMode::automatic_modes().len() {
+            if enabled.allows(&mode) {
+                return mode;
+            }
             mode = mode.next();
         }
-        mode
+        self.next()
     }
 
     /// Whether [`LayoutMode::next_enabled`] wraps back to the start of the
@@ -415,10 +499,12 @@ impl LayoutMode {
     }
 
     /// Every automatic layout mode, in the order of [`LayoutMode::next`].
-    pub fn automatic_modes() -> [LayoutMode; 6] {
+    pub fn automatic_modes() -> [LayoutMode; 8] {
         [
             LayoutMode::Bsp(BspLayout),
             LayoutMode::Master(MasterLayout::default()),
+            LayoutMode::Master(MasterLayout::at(MasterPosition::Left)),
+            LayoutMode::Master(MasterLayout::at(MasterPosition::Right)),
             LayoutMode::Monocle(MonocleLayout),
             LayoutMode::Grid(GridLayout),
             LayoutMode::Columns(ColumnsLayout),
@@ -439,11 +525,15 @@ impl LayoutMode {
     fn cycle_index(&self) -> Option<usize> {
         match self {
             LayoutMode::Bsp(_) => Some(0),
-            LayoutMode::Master(_) => Some(1),
-            LayoutMode::Monocle(_) => Some(2),
-            LayoutMode::Grid(_) => Some(3),
-            LayoutMode::Columns(_) => Some(4),
-            LayoutMode::Rows(_) => Some(5),
+            LayoutMode::Master(m) => Some(match m.position {
+                MasterPosition::Center => 1,
+                MasterPosition::Left => 2,
+                MasterPosition::Right => 3,
+            }),
+            LayoutMode::Monocle(_) => Some(4),
+            LayoutMode::Grid(_) => Some(5),
+            LayoutMode::Columns(_) => Some(6),
+            LayoutMode::Rows(_) => Some(7),
             LayoutMode::Custom(_) => None,
         }
     }
@@ -461,6 +551,8 @@ impl LayoutMode {
 pub struct EnabledLayouts {
     pub bsp: bool,
     pub master: bool,
+    pub master_left: bool,
+    pub master_right: bool,
     pub monocle: bool,
     pub grid: bool,
     pub columns: bool,
@@ -472,6 +564,8 @@ impl Default for EnabledLayouts {
         Self {
             bsp: true,
             master: true,
+            master_left: true,
+            master_right: true,
             monocle: true,
             grid: true,
             columns: true,
@@ -484,7 +578,14 @@ impl EnabledLayouts {
     /// True when every automatic layout is switched off, which is treated as
     /// all of them on so the cycle is never empty.
     pub fn none_enabled(&self) -> bool {
-        !(self.bsp || self.master || self.monocle || self.grid || self.columns || self.rows)
+        !(self.bsp
+            || self.master
+            || self.master_left
+            || self.master_right
+            || self.monocle
+            || self.grid
+            || self.columns
+            || self.rows)
     }
 
     pub fn allows(&self, mode: &LayoutMode) -> bool {
@@ -493,7 +594,11 @@ impl EnabledLayouts {
         }
         match mode {
             LayoutMode::Bsp(_) => self.bsp,
-            LayoutMode::Master(_) => self.master,
+            LayoutMode::Master(m) => match m.position {
+                MasterPosition::Center => self.master,
+                MasterPosition::Left => self.master_left,
+                MasterPosition::Right => self.master_right,
+            },
             LayoutMode::Monocle(_) => self.monocle,
             LayoutMode::Grid(_) => self.grid,
             LayoutMode::Columns(_) => self.columns,
@@ -2911,6 +3016,249 @@ mod tests {
         }
     }
 
+    const MASTER_POSITIONS: [MasterPosition; 3] = [
+        MasterPosition::Center,
+        MasterPosition::Left,
+        MasterPosition::Right,
+    ];
+
+    #[test]
+    fn a_side_master_is_full_height_at_60_percent_with_one_even_column_beside_it() {
+        for position in [MasterPosition::Left, MasterPosition::Right] {
+            for chosen in [None, Some(3)] {
+                let layout = MasterLayout {
+                    master_pane: chosen,
+                    position,
+                    ..MasterLayout::default()
+                };
+                for n in 2..=6u64 {
+                    let panes: Vec<PaneId> = (1..=n).collect();
+                    let master = chosen.filter(|id| *id <= n).unwrap_or(1);
+                    let column: Vec<PaneId> =
+                        panes.iter().copied().filter(|&p| p != master).collect();
+                    for (w, h) in [(120u16, 60u16), (101, 47), (83, 31)] {
+                        let label = format!("{} n={n} {w}x{h} {chosen:?}", layout.name());
+                        let area = Rect {
+                            x: 0,
+                            y: 0,
+                            width: w,
+                            height: h,
+                        };
+                        let rects = compute_layout(&layout.build_tree(&panes, 1), area, 0);
+                        assert_eq!(rects.len() as u64, n, "{label}");
+                        let of = |id: PaneId| {
+                            rects
+                                .iter()
+                                .find(|(p, _)| *p == id)
+                                .unwrap_or_else(|| panic!("{label}: pane {id}"))
+                                .1
+                        };
+
+                        let m = of(master);
+                        let master_width = (0.6 * f64::from(w)).round() as u16;
+                        assert_eq!((m.width, m.y, m.height), (master_width, 0, h), "{label}");
+                        let column_x = match position {
+                            MasterPosition::Left => {
+                                assert_eq!(m.x, 0, "{label}");
+                                master_width
+                            }
+                            _ => {
+                                assert_eq!(m.x + m.width, w, "{label}");
+                                0
+                            }
+                        };
+
+                        let mut y = 0;
+                        for &id in &column {
+                            let r = of(id);
+                            assert_eq!(
+                                (r.x, r.width, r.y),
+                                (column_x, w - master_width, y),
+                                "{label}: pane {id}"
+                            );
+                            y += r.height;
+                        }
+                        assert_eq!(y, h, "{label}: the column fills the height");
+                        let heights = || column.iter().map(|&id| of(id).height);
+                        assert!(
+                            heights().max().unwrap() - heights().min().unwrap() <= 1,
+                            "{label}: {:?}",
+                            heights().collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lone_pane_fills_every_master_layout() {
+        for position in MASTER_POSITIONS {
+            let tree = MasterLayout::at(position).build_tree(&[7], 7);
+            assert!(matches!(tree, LayoutNode::Stack { ref panes, .. } if panes == &[7]));
+        }
+    }
+
+    #[test]
+    fn a_side_master_that_closed_gives_the_slot_to_the_first_pane() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 30,
+        };
+        let layout = MasterLayout {
+            master_pane: Some(99),
+            ..MasterLayout::at(MasterPosition::Left)
+        };
+        let rects = compute_layout(&layout.build_tree(&[4, 2, 3], 2), area, 0);
+        assert_eq!(rects[0].0, 4);
+        assert_eq!(rects[0].1.width, 60);
+    }
+
+    #[test]
+    fn a_switch_between_master_layouts_keeps_the_master_and_its_ratio() {
+        let chosen = LayoutMode::Master(MasterLayout {
+            master_pane: Some(3),
+            master_ratio: 0.7,
+            position: MasterPosition::Left,
+        });
+        for position in MASTER_POSITIONS {
+            match LayoutMode::Master(MasterLayout::at(position)).keeping_master_of(&chosen) {
+                LayoutMode::Master(m) => {
+                    assert_eq!(
+                        (m.master_pane, m.master_ratio, m.position),
+                        (Some(3), 0.7, position)
+                    );
+                }
+                other => panic!("expected a master layout, got {}", other.name()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_switch_from_another_layout_starts_with_no_chosen_master() {
+        let left = LayoutMode::Master(MasterLayout::at(MasterPosition::Left));
+        match left.keeping_master_of(&LayoutMode::Grid(GridLayout)) {
+            LayoutMode::Master(m) => assert_eq!(m.master_pane, None),
+            other => panic!("expected a master layout, got {}", other.name()),
+        }
+        let chosen = LayoutMode::Master(MasterLayout {
+            master_pane: Some(3),
+            ..MasterLayout::default()
+        });
+        let grid = LayoutMode::Grid(GridLayout).keeping_master_of(&chosen);
+        assert_eq!(grid.name(), "grid");
+    }
+
+    #[test]
+    fn every_master_position_survives_serialization() {
+        for position in MASTER_POSITIONS {
+            let mode = LayoutMode::Master(MasterLayout {
+                master_pane: Some(5),
+                ..MasterLayout::at(position)
+            });
+            let json = serde_json::to_string(&mode).expect("serialize");
+            match serde_json::from_str(&json).expect("deserialize") {
+                LayoutMode::Master(m) => {
+                    assert_eq!((m.master_pane, m.position), (Some(5), position), "{json}");
+                }
+                other => panic!("expected a master layout, got {}", other.name()),
+            }
+        }
+    }
+
+    /// A build that predates `position` reads the same `Master` variant.
+    /// Another variant name would fail its whole `state.json`.
+    #[test]
+    fn a_side_master_is_saved_under_the_master_variant() {
+        let mode = LayoutMode::Master(MasterLayout::at(MasterPosition::Left));
+        let json = serde_json::to_value(&mode).expect("serialize");
+        assert!(json.get("Master").is_some(), "{json}");
+    }
+
+    const NOTHING_ENABLED: EnabledLayouts = EnabledLayouts {
+        bsp: false,
+        master: false,
+        master_left: false,
+        master_right: false,
+        monocle: false,
+        grid: false,
+        columns: false,
+        rows: false,
+    };
+
+    #[test]
+    fn each_layouts_key_removes_exactly_its_own_layout() {
+        let all = EnabledLayouts::default().automatic_names();
+        assert_eq!(all.len(), 8);
+        for name in &all {
+            let enabled: EnabledLayouts =
+                toml::from_str(&format!("{name} = false")).expect("config");
+            let left: Vec<String> = all.iter().filter(|n| *n != name).cloned().collect();
+            assert_eq!(enabled.automatic_names(), left);
+
+            let mut cycle = cycle_names(&enabled, LayoutMode::Custom(CustomLayout), 8);
+            assert_eq!(cycle.pop().as_ref(), left.first(), "{name} off: it wraps");
+            assert_eq!(cycle, left, "{name} off");
+        }
+    }
+
+    #[test]
+    fn each_layouts_key_enabled_alone_is_the_layout_the_cycle_and_the_fallback_give() {
+        for mode in LayoutMode::automatic_modes() {
+            let name = mode.name();
+            let keys: String = LayoutMode::automatic_modes()
+                .iter()
+                .map(|key| format!("{} = {}\n", key.name(), key.name() == name))
+                .collect();
+            let only: EnabledLayouts = toml::from_str(&keys).expect("config");
+            assert_eq!(only.automatic_names(), [name], "{name} alone");
+            assert_eq!(
+                LayoutMode::Custom(CustomLayout).next_enabled(&only).name(),
+                name,
+                "{name} alone: the cycle"
+            );
+            for other in LayoutMode::automatic_modes() {
+                assert_eq!(
+                    only.or_first(other.clone()).name(),
+                    name,
+                    "{name} alone: or_first({})",
+                    other.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_enabled_master_layout_keeps_the_cycle_on_itself() {
+        let enabled = EnabledLayouts {
+            master_left: true,
+            ..NOTHING_ENABLED
+        };
+        assert_eq!(
+            cycle_names(&enabled, LayoutMode::default(), 3),
+            ["master_left", "master_left", "master_left"]
+        );
+        assert!(
+            LayoutMode::Master(MasterLayout::at(MasterPosition::Left)).is_last_enabled(&enabled)
+        );
+    }
+
+    #[test]
+    fn the_last_enabled_layout_can_be_a_side_master() {
+        let enabled = EnabledLayouts {
+            bsp: true,
+            master: true,
+            master_left: true,
+            ..NOTHING_ENABLED
+        };
+        assert!(
+            LayoutMode::Master(MasterLayout::at(MasterPosition::Left)).is_last_enabled(&enabled)
+        );
+        assert!(!LayoutMode::Master(MasterLayout::default()).is_last_enabled(&enabled));
+    }
+
     // Monocle tests
 
     #[test]
@@ -2944,7 +3292,13 @@ mod tests {
         assert!(matches!(mode, LayoutMode::Bsp(_)));
 
         let mode = mode.next();
-        assert!(matches!(mode, LayoutMode::Master(_)));
+        assert_eq!(mode.name(), "master");
+
+        let mode = mode.next();
+        assert_eq!(mode.name(), "master_left");
+
+        let mode = mode.next();
+        assert_eq!(mode.name(), "master_right");
 
         let mode = mode.next();
         assert!(matches!(mode, LayoutMode::Monocle(_)));
@@ -3227,11 +3581,22 @@ mod tests {
             .collect()
     }
 
+    const FULL_CYCLE_FROM_BSP: [&str; 8] = [
+        "master",
+        "master_left",
+        "master_right",
+        "monocle",
+        "grid",
+        "columns",
+        "rows",
+        "bsp",
+    ];
+
     #[test]
     fn test_next_enabled_with_everything_enabled_is_next() {
         assert_eq!(
-            cycle_names(&EnabledLayouts::default(), LayoutMode::default(), 6),
-            ["master", "monocle", "grid", "columns", "rows", "bsp"]
+            cycle_names(&EnabledLayouts::default(), LayoutMode::default(), 8),
+            FULL_CYCLE_FROM_BSP
         );
     }
 
@@ -3243,8 +3608,15 @@ mod tests {
             ..EnabledLayouts::default()
         };
         assert_eq!(
-            cycle_names(&enabled, LayoutMode::default(), 4),
-            ["monocle", "columns", "rows", "bsp"]
+            cycle_names(&enabled, LayoutMode::default(), 6),
+            [
+                "master_left",
+                "master_right",
+                "monocle",
+                "columns",
+                "rows",
+                "bsp"
+            ]
         );
         assert_eq!(
             cycle_names(&enabled, LayoutMode::Custom(CustomLayout), 1),
@@ -3260,12 +3632,8 @@ mod tests {
     #[test]
     fn test_next_enabled_with_one_layout_stays_on_it() {
         let enabled = EnabledLayouts {
-            bsp: false,
-            master: false,
-            monocle: false,
-            grid: false,
-            columns: false,
             rows: true,
+            ..NOTHING_ENABLED
         };
         assert_eq!(
             cycle_names(&enabled, LayoutMode::default(), 3),
@@ -3276,18 +3644,11 @@ mod tests {
 
     #[test]
     fn test_next_enabled_with_everything_disabled_cycles_everything() {
-        let none = EnabledLayouts {
-            bsp: false,
-            master: false,
-            monocle: false,
-            grid: false,
-            columns: false,
-            rows: false,
-        };
+        let none = NOTHING_ENABLED;
         assert!(none.none_enabled());
         assert_eq!(
-            cycle_names(&none, LayoutMode::default(), 6),
-            ["master", "monocle", "grid", "columns", "rows", "bsp"]
+            cycle_names(&none, LayoutMode::default(), 8),
+            FULL_CYCLE_FROM_BSP
         );
         assert!(matches!(
             none.or_first(LayoutMode::default()),
@@ -3363,7 +3724,7 @@ mod tests {
         let panes = vec![10, 20, 30, 40];
         let layout = MasterLayout {
             master_pane: None,
-            master_ratio: 0.6,
+            ..MasterLayout::default()
         };
         let tree = layout.build_tree(&panes, 10);
         let active = active_pane_ids(&tree);
@@ -3398,7 +3759,7 @@ mod tests {
     fn test_master_incremental_pane_add() {
         let layout = MasterLayout {
             master_pane: None,
-            master_ratio: 0.6,
+            ..MasterLayout::default()
         };
         let mut pane_order = vec![1];
 
@@ -3458,7 +3819,7 @@ mod tests {
     fn test_master_new_pane_does_not_become_master() {
         let layout = MasterLayout {
             master_pane: Some(2),
-            master_ratio: 0.6,
+            ..MasterLayout::default()
         };
         let mut pane_order = vec![1, 2, 3];
         let tree = layout.build_tree(&pane_order, 2);
@@ -3477,7 +3838,7 @@ mod tests {
         // because the master was tracked by index.
         let layout = MasterLayout {
             master_pane: Some(30),
-            master_ratio: 0.6,
+            ..MasterLayout::default()
         };
         let pane_order = vec![10, 20, 30];
         let tree = layout.build_tree(&pane_order, 30);
@@ -3501,7 +3862,7 @@ mod tests {
         // The master pane is gone: fall back to the first pane deterministically.
         let layout = MasterLayout {
             master_pane: Some(99),
-            master_ratio: 0.6,
+            ..MasterLayout::default()
         };
         let pane_order = vec![1, 2, 3];
         let tree = layout.build_tree(&pane_order, 1);
@@ -3516,6 +3877,7 @@ mod tests {
             serde_json::from_str(r#"{"master_idx":2,"master_ratio":0.6}"#).expect("deserialize");
         assert_eq!(old.master_pane, None);
         assert!((old.master_ratio - 0.6).abs() < f32::EPSILON);
+        assert_eq!(old.position, MasterPosition::Center);
     }
 
     #[test]
@@ -3643,14 +4005,7 @@ mod tests {
             width: 120,
             height: 35,
         };
-        let modes = [
-            LayoutMode::Bsp(BspLayout),
-            LayoutMode::Master(MasterLayout::default()),
-            LayoutMode::Monocle(MonocleLayout),
-            LayoutMode::Grid(GridLayout),
-            LayoutMode::Columns(ColumnsLayout),
-            LayoutMode::Rows(RowsLayout),
-        ];
+        let modes = LayoutMode::automatic_modes();
         let dirs = [
             FocusDirection::Left,
             FocusDirection::Right,
@@ -4596,12 +4951,14 @@ mod order_swap_tests {
     #[test]
     fn every_automatic_layout_expresses_every_neighbor_swap_as_a_reorder() {
         let masters = [
-            MasterLayout::default(),
-            MasterLayout {
-                master_pane: Some(3),
-                ..MasterLayout::default()
-            },
-        ];
+            MasterPosition::Center,
+            MasterPosition::Left,
+            MasterPosition::Right,
+        ]
+        .map(|position| MasterLayout {
+            master_pane: Some(3),
+            ..MasterLayout::at(position)
+        });
         let mut modes: Vec<LayoutMode> = LayoutMode::automatic_modes().to_vec();
         modes.extend(masters.into_iter().map(LayoutMode::Master));
         let mut swaps = 0;

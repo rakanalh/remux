@@ -24,7 +24,7 @@ so the box count is a direct read of "is the stack still a stack".
 Run: python3 tests/frame/stack_survives_rebuild.py
 """
 import sys
-from harness import Server, Client, name_of, only
+from harness import Server, Client, name_of, only, layout_on_bar
 from rundirs import run_dir  # noqa: E402
 
 RUNDIR = run_dir("rmxstk")
@@ -67,11 +67,7 @@ class Grid:
         return "".join(self.g[self.rows - 1])
 
     def layout_name(self):
-        bar = self.status_row()
-        for cand in ("monocle", "master", "custom", "grid", "bsp"):
-            if cand in bar:
-                return cand
-        return "?"
+        return layout_on_bar(self.status_row())
 
     def boxes(self):
         """Top-left corners of complete rounded boxes."""
@@ -121,7 +117,7 @@ def open_stacked(cli, name):
 
 def cycle_back_to_custom(cli, name):
     """`LayoutNext` around the automatic cycle until Custom returns."""
-    for _ in range(8):
+    for _ in range(10):
         cli.send({"Command": "LayoutNext"})
         g = snapshot(cli)
         if g.layout_name() == "custom":

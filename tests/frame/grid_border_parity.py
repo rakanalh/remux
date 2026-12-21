@@ -19,7 +19,7 @@ empirically on a NORMAL tab (no view involved):
 Run: python3 tests/frame/grid_border_parity.py
 """
 import sys
-from harness import Server, Client, name_of, only
+from harness import Server, Client, name_of, only, layout_on_bar
 from rundirs import run_dir  # noqa: E402
 
 RUNDIR = run_dir("rmxgbp")
@@ -109,6 +109,9 @@ def snapshot(cli):
     return g
 
 
+COMPARED = ("bsp", "master", "master_left", "master_right", "grid")
+
+
 def main():
     srv = Server(RUNDIR).start()
     cli = Client(srv.sock)
@@ -129,23 +132,15 @@ def main():
         for _ in range(8):
             cli.send({"Command": "LayoutNext"})
             g = snapshot(cli)
-            bar = g.status_row()
-            name = None
-            for cand in ("monocle", "master", "grid", "bsp"):
-                if cand in bar:
-                    name = cand
-                    break
-            if name and name not in seen:
-                seen[name] = g
-            if {"bsp", "master", "grid"} <= set(seen):
+            seen.setdefault(layout_on_bar(g.status_row()), g)
+            if set(COMPARED) <= set(seen):
                 break
 
         print("zellij style, layouts seen:", sorted(seen))
-        check({"bsp", "master", "grid"} <= set(seen),
-              "bsp / master / grid all reachable")
+        check(set(COMPARED) <= set(seen), f"{' / '.join(COMPARED)} all reachable")
 
         ref_glyphs, ref_colors, ref_boxes = None, None, None
-        for name in ("bsp", "master", "grid"):
+        for name in COMPARED:
             g = seen.get(name)
             if g is None:
                 continue

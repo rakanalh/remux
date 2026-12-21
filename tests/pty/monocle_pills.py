@@ -40,6 +40,9 @@ pane_title = "{title}"
 
 [appearance.theme]
 tab_style = "rounded"
+
+[keybindings.command]
+"Alt-u" = "LayoutSet monocle"
 """
 
 failures = []
@@ -79,8 +82,7 @@ def main():
         t.pump(0.5)
 
         print("--- 1 normal tab in Monocle")
-        for _ in range(2):
-            t.send(b"\x1b ", 0.8)
+        t.send(b"\x1bu", 0.8)
         row = strip_row(t)
         if VERBOSE:
             t.dump("monocle tab")
@@ -92,7 +94,7 @@ def main():
         print("--- 2 a View of the four panes in Monocle")
         sm_compose_view(t, panes=(0, 1, 2, 3), settle=1.5)
         row = ""
-        for _ in range(7):
+        for _ in range(9):
             row = strip_row(t)
             if row:
                 break

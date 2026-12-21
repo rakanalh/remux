@@ -29,7 +29,8 @@ from rundirs import run_dir  # noqa: E402
 MARK_A = "AAAA_status_marker"
 MARK_B = "BBBB_status_marker"
 
-LAYOUT_NAMES = {"bsp", "master", "monocle", "grid", "custom"}
+LAYOUT_NAMES = {"bsp", "master", "master_left", "master_right", "monocle", "grid",
+                "columns", "rows", "custom"}
 
 
 def style(cell):

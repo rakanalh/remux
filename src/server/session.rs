@@ -145,8 +145,17 @@ impl ServerView {
     /// Switch to the automatic layout `mode`. A view keeps no saved manual
     /// arrangement, so the custom tree is dropped rather than remembered. A
     /// float ends, as it does in a tab, and a fullscreen zoom stays.
+    ///
+    /// The master carries over only from a master layout on screen. A
+    /// hand-arranged view keeps its old `layout` under `custom_tree`, so that
+    /// field alone would carry a master that a hand-arranged tab, whose layout
+    /// is Custom, does not keep.
     fn set_layout(&mut self, mode: LayoutMode) {
-        self.layout = mode;
+        self.layout = if self.custom_tree.is_none() {
+            mode.keeping_master_of(&self.layout)
+        } else {
+            mode
+        };
         self.custom_tree = None;
         self.release_float_zoom();
     }
@@ -1320,13 +1329,14 @@ impl ServerState {
             .is_some_and(ServerView::release_float_zoom)
     }
 
-    /// Switch view `id` to the Master layout and promote its focused cell into
-    /// the master slot. Mirrors `RemuxCommand::SetMaster` on a real tab: the
-    /// promotion rebuilds the arrangement, so any manual tree is dropped (a view
-    /// has no `saved_custom_layout` slot, exactly as `view_cycle_layout` drops
-    /// it) and the zoom is released. An existing Master layout is mutated in
-    /// place so the user's `master_ratio` survives. Returns false, changing
-    /// nothing, for an unknown or empty view.
+    /// Promote view `id`'s focused cell into the master slot. A view that shows
+    /// a master layout keeps its `position`, and any other view, a
+    /// hand-arranged one included, goes to the centred `master`. Mirrors
+    /// `RemuxCommand::SetMaster` on a real tab: the promotion rebuilds the
+    /// arrangement, so any manual tree is dropped (a view has no
+    /// `saved_custom_layout` slot, exactly as `view_cycle_layout` drops it) and
+    /// the zoom is released. Returns false, changing nothing, for an unknown or
+    /// empty view.
     pub fn view_set_master(&mut self, id: ViewId) -> bool {
         let v = match self.find_view_mut(id) {
             Some(v) => v,
@@ -1336,9 +1346,10 @@ impl ServerState {
             return false;
         }
         let focused = v.focused_id();
+        let shows_master = v.custom_tree.is_none() && matches!(v.layout, LayoutMode::Master(_));
         v.custom_tree = None;
         v.zoom = None;
-        if !matches!(v.layout, LayoutMode::Master(_)) {
+        if !shows_master {
             v.layout = LayoutMode::Master(MasterLayout::default());
         }
         if let LayoutMode::Master(ref mut master) = v.layout {
@@ -3927,13 +3938,120 @@ mod tests {
             "bsp",
             "Grid disabled: first enabled"
         );
-        let names: Vec<String> = (0..5)
+        let names: Vec<String> = (0..7)
             .map(|_| {
                 st.view_cycle_layout(id, &enabled);
                 st.views[0].layout_name().to_string()
             })
             .collect();
-        assert_eq!(names, ["master", "monocle", "rows", "bsp", "master"]);
+        assert_eq!(
+            names,
+            [
+                "master",
+                "master_left",
+                "master_right",
+                "monocle",
+                "rows",
+                "bsp",
+                "master"
+            ]
+        );
+    }
+
+    fn view_with_three_cells() -> (ServerState, ViewId, Vec<CellId>) {
+        let mut st = ServerState::new();
+        let id = st.view_create("V".into(), &EnabledLayouts::default());
+        st.view_add_cells(
+            id,
+            (1..=3).map(|p| (ConnDescriptor::Local, p)).collect(),
+            &HashMap::new(),
+        );
+        let cells = st.views[0].cells.iter().map(|c| c.id).collect();
+        (st, id, cells)
+    }
+
+    fn view_master(st: &ServerState) -> Option<CellId> {
+        match &st.views[0].layout {
+            LayoutMode::Master(m) => m.master_pane,
+            other => panic!("expected a master layout, got {}", other.name()),
+        }
+    }
+
+    #[test]
+    fn a_view_keeps_its_master_between_master_layouts_only() {
+        let enabled = EnabledLayouts::default();
+        let (mut st, id, cells) = view_with_three_cells();
+        assert_eq!(st.view_set_layout(id, "master_left", &enabled), Ok(true));
+        st.view_set_focus(id, cells[2]);
+        assert!(st.view_set_master(id));
+        assert_eq!(st.views[0].layout_name(), "master_left");
+        assert_eq!(view_master(&st), Some(cells[2]));
+
+        st.view_cycle_layout(id, &enabled);
+        assert_eq!(st.views[0].layout_name(), "master_right");
+        assert_eq!(view_master(&st), Some(cells[2]), "through the cycle");
+
+        assert_eq!(st.view_set_layout(id, "master", &enabled), Ok(true));
+        assert_eq!(st.views[0].layout_name(), "master");
+        assert_eq!(view_master(&st), Some(cells[2]), "through the switcher");
+
+        assert_eq!(st.view_set_layout(id, "grid", &enabled), Ok(true));
+        assert_eq!(st.view_set_layout(id, "master_left", &enabled), Ok(true));
+        assert_eq!(view_master(&st), None, "grid forgot it");
+
+        st.view_set_focus(id, cells[2]);
+        assert!(st.view_set_master(id));
+        assert_eq!(view_master(&st), Some(cells[2]));
+        assert!(st.view_resize_cell(id, cells[0], FocusDirection::Left, 5));
+        assert_eq!(st.views[0].layout_name(), "custom");
+        assert_eq!(st.view_set_layout(id, "master_right", &enabled), Ok(true));
+        assert_eq!(view_master(&st), None, "a hand arrangement forgot it");
+        assert_eq!(st.view_set_layout(id, "master", &enabled), Ok(true));
+        assert_eq!(view_master(&st), None, "and stays forgotten");
+    }
+
+    #[test]
+    fn a_stack_onto_a_side_master_takes_its_slot_and_a_switch_forgets_the_master() {
+        let enabled = EnabledLayouts::default();
+        let (mut st, id) = columns_view(4);
+        let ids = order(&st);
+        assert_eq!(st.view_set_layout(id, "master_left", &enabled), Ok(true));
+        st.view_set_focus(id, ids[1]);
+        assert!(st.view_set_master(id));
+        st.view_set_focus(id, ids[3]);
+
+        assert_eq!(st.view_stack_cell(id, ids[3], ids[1]), Ok(()));
+        assert_eq!(st.views[0].layout_name(), "custom");
+        assert_eq!(stack_holding(&st, ids[3]), vec![ids[1], ids[3]]);
+        assert_eq!(
+            sides_now(&st, id, &[]),
+            (vec![ids[1], ids[3]], vec![ids[0], ids[2]]),
+            "the stack holds the master's slot on the left"
+        );
+        assert_eq!(shown(&st), vec![ids[3], ids[0], ids[2]]);
+
+        st.view_cycle_layout(id, &enabled);
+        assert_eq!(st.views[0].layout_name(), "master_right");
+        assert!(st.views[0].custom_tree.is_none(), "the stack went");
+        assert_eq!(view_master(&st), None, "and so did the chosen master");
+    }
+
+    #[test]
+    fn view_set_master_outside_a_master_layout_gives_the_centred_one() {
+        let enabled = EnabledLayouts::default();
+        let (mut st, id, cells) = view_with_three_cells();
+        assert!(st.view_set_master(id));
+        assert_eq!(st.views[0].layout_name(), "master", "from grid");
+
+        assert_eq!(st.view_set_layout(id, "master_right", &enabled), Ok(true));
+        assert!(st.view_resize_cell(id, cells[0], FocusDirection::Left, 5));
+        assert_eq!(st.views[0].layout_name(), "custom");
+        assert!(st.view_set_master(id));
+        assert_eq!(
+            st.views[0].layout_name(),
+            "master",
+            "from a hand arrangement that started as master_right"
+        );
     }
 
     #[test]
@@ -4909,8 +5027,8 @@ mod tests {
 mod popup_invariant_tests {
     use super::*;
     use crate::server::layout::{
-        BspLayout, ColumnsLayout, CustomLayout, Direction, GridLayout, MasterLayout, MonocleLayout,
-        RowsLayout,
+        BspLayout, ColumnsLayout, CustomLayout, Direction, GridLayout, MasterLayout,
+        MasterPosition, MonocleLayout, RowsLayout,
     };
 
     const AREA: Rect = Rect {
@@ -5076,6 +5194,8 @@ mod popup_invariant_tests {
         for mode in [
             LayoutMode::Bsp(BspLayout),
             LayoutMode::Master(MasterLayout::default()),
+            LayoutMode::Master(MasterLayout::at(MasterPosition::Left)),
+            LayoutMode::Master(MasterLayout::at(MasterPosition::Right)),
             LayoutMode::Monocle(MonocleLayout),
             LayoutMode::Grid(GridLayout),
             LayoutMode::Columns(ColumnsLayout),

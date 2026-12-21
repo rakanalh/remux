@@ -386,7 +386,7 @@ Every action you can bind or run from the command palette. The names are PascalC
 | `PaneMoveToTab` | Move the focused pane to another tab or a new one, in any session on this server (opens a picker) |
 | `PopupToggle [float\|left\|right\|top\|bottom] [size]` | Show or hide the active tab's popup terminal. A hidden popup opens at the named position, or at `popup_position` with none, sized by `size` in percent (`80` or `80x60` for a float, one number for a drawer's axis) or by `popup_width_pct` / `popup_height_pct` with none; a visible one closes, whatever the key names |
 | `ResizeLeft` / `Right` / `Up` / `Down` `[amount]` | Resize the focused pane by `amount` cells (default `1`) |
-| `SetMaster` | Make the focused pane the master pane |
+| `SetMaster` | Make the focused pane the master pane. Any layout but `master`, `master_left` and `master_right` switches to `master` |
 | `MirrorToggle` | Mirror mode on or off: typed and pasted input in Normal mode reaches every pane of the tab, or every cell of the View on screen, including panes hidden by zoom or Monocle and panes added while it is on (`remux split` included); a paste in Visual mode, the palette or a prompt goes to the focused pane only. The bar reads `[MIRROR N]`, N being the panes reached. `Esc` ends it too, and so does a switch of tab, View or session, or opening the popup. See [Mirror mode](/remux/keyboard/#mirror-mode) |
 
 ### Tabs

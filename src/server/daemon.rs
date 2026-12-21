@@ -10783,7 +10783,11 @@ async fn handle_command(
                 // Promoting a master rebuilds the arrangement, so it releases
                 // the zoom too (see `LayoutNext`).
                 tab.zoomed_pane = None;
-                // Switch to Master layout if not already in it.
+                // Any master layout keeps its `position`. Every other layout
+                // goes to the centred one even when `[layouts]` disables it,
+                // because `[layouts]` filters only what `LayoutNext` and the
+                // layout switcher offer, and SetMaster is a direct request for
+                // a master slot.
                 if !matches!(tab.layout_mode, LayoutMode::Master(_)) {
                     tab.layout_mode = LayoutMode::Master(MasterLayout::default());
                 }
@@ -14570,11 +14574,11 @@ fn zoom_moved_to_another_pane(tab: &session::Tab, before: PaneId) -> bool {
 
 /// Pure decision for the layout cycle's next mode, factored out for testing.
 ///
-/// The automatic cycle is `Bsp -> Master -> Monocle -> Grid -> Columns -> Rows
-/// -> Bsp`, skipping whatever `enabled` excludes. Two custom-aware detours ride
-/// on top: leaving `Custom` starts the automatic cycle at the first enabled
-/// mode, and leaving the last enabled mode returns to `Custom` when a
-/// restorable custom layout was remembered (`has_saved_custom`).
+/// The automatic cycle is the order of [`LayoutMode::next`], skipping whatever
+/// `enabled` excludes. Two custom-aware detours ride on top: leaving `Custom`
+/// starts the automatic cycle at the first enabled mode, and leaving the last
+/// enabled mode returns to `Custom` when a restorable custom layout was
+/// remembered (`has_saved_custom`).
 fn next_layout_mode(
     current: &LayoutMode,
     has_saved_custom: bool,
@@ -14601,7 +14605,7 @@ fn switch_tab_layout(tab: &mut session::Tab, mode: LayoutMode) {
     // tree -- and so a switch can never park a live zoom in Monocle,
     // the one mode that refuses to take one.
     tab.zoomed_pane = None;
-    tab.layout_mode = mode;
+    tab.layout_mode = mode.keeping_master_of(&tab.layout_mode);
     if tab.layout_mode.is_automatic() {
         tab.rebuild_if_automatic();
     } else if let Some(saved) = tab.saved_custom_layout.clone() {
@@ -21544,17 +21548,19 @@ mod tests {
 
     #[test]
     fn next_layout_mode_automatic_cycle() {
-        // Bsp -> Master -> Monocle -> Grid -> Columns -> Rows regardless of the
-        // saved-custom flag.
+        // The order holds regardless of the saved-custom flag.
         let all = EnabledLayouts::default();
         assert!(matches!(
             next_layout_mode(&LayoutMode::Bsp(BspLayout), false, &all),
             LayoutMode::Master(_)
         ));
-        assert!(matches!(
-            next_layout_mode(&LayoutMode::Master(MasterLayout::default()), false, &all),
-            LayoutMode::Monocle(_)
-        ));
+        for saved in [false, true] {
+            let mut mode = LayoutMode::Master(MasterLayout::default());
+            for next in ["master_left", "master_right", "monocle"] {
+                mode = next_layout_mode(&mode, saved, &all);
+                assert_eq!(mode.name(), next);
+            }
+        }
         // Monocle now always advances to Grid, even with a saved custom layout.
         assert!(matches!(
             next_layout_mode(&LayoutMode::Monocle(MonocleLayout), false, &all),
@@ -21644,6 +21650,8 @@ mod tests {
         let enabled = EnabledLayouts {
             bsp: false,
             master: false,
+            master_left: false,
+            master_right: false,
             monocle: false,
             grid: false,
             columns: true,
@@ -21687,7 +21695,15 @@ mod tests {
         }
         assert_eq!(
             layout_choices(&LayoutMode::Bsp(BspLayout), false, &no_grid),
-            ["bsp", "master", "monocle", "columns", "rows"]
+            [
+                "bsp",
+                "master",
+                "master_left",
+                "master_right",
+                "monocle",
+                "columns",
+                "rows"
+            ]
         );
     }
 
@@ -21706,6 +21722,8 @@ mod tests {
         let none = EnabledLayouts {
             bsp: false,
             master: false,
+            master_left: false,
+            master_right: false,
             monocle: false,
             grid: false,
             columns: false,
@@ -21713,7 +21731,7 @@ mod tests {
         };
         assert_eq!(
             layout_choices(&LayoutMode::Bsp(BspLayout), false, &none).len(),
-            6
+            8
         );
     }
 
@@ -26697,21 +26715,83 @@ mod popup_tests {
         rig.finish().await;
     }
 
+    async fn layout_and_master(rig: &Rig) -> (String, Option<PaneId>) {
+        let st = rig.state.lock().await;
+        let mode = &st.sessions["main"].tabs[0].layout_mode;
+        let master = match mode {
+            LayoutMode::Master(m) => m.master_pane,
+            _ => None,
+        };
+        (mode.name().to_string(), master)
+    }
+
+    #[tokio::test]
+    async fn a_tab_keeps_its_master_between_master_layouts_only() {
+        let dir = tempfile::tempdir().expect("dir");
+        let rig = Rig::new(100, 30, None, dir.path()).await;
+        let (_l, middle, _r) = three_panes(&rig, dir.path()).await;
+
+        rig.command(RemuxCommand::LayoutSet("master_left".into()))
+            .await;
+        rig.command(RemuxCommand::SetMaster).await;
+        let focused = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
+        assert_eq!(focused, middle);
+        let kept = |name: &str| (name.to_string(), Some(middle));
+        assert_eq!(layout_and_master(&rig).await, kept("master_left"));
+
+        rig.command(RemuxCommand::LayoutNext).await;
+        assert_eq!(layout_and_master(&rig).await, kept("master_right"));
+
+        rig.command(RemuxCommand::LayoutSet("master".into())).await;
+        assert_eq!(layout_and_master(&rig).await, kept("master"));
+
+        rig.command(RemuxCommand::LayoutSet("grid".into())).await;
+        rig.command(RemuxCommand::LayoutSet("master_right".into()))
+            .await;
+        assert_eq!(
+            layout_and_master(&rig).await,
+            ("master_right".to_string(), None)
+        );
+
+        rig.command(RemuxCommand::SetMaster).await;
+        rig.command(RemuxCommand::ResizeLeft(5)).await;
+        assert_eq!(layout_and_master(&rig).await.0, "custom");
+        rig.command(RemuxCommand::LayoutSet("master_left".into()))
+            .await;
+        assert_eq!(
+            layout_and_master(&rig).await,
+            ("master_left".to_string(), None),
+            "a hand arrangement forgot it"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn set_master_outside_a_master_layout_gives_the_centred_one_even_when_disabled() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let mut config = Config::default();
+        config.general.default_shell = Some("/bin/sh".to_string());
+        config.layouts.master = false;
+        rig.config = Arc::new(config);
+        let (_l, middle, _r) = three_panes(&rig, dir.path()).await;
+        rig.command(RemuxCommand::LayoutSet("bsp".into())).await;
+
+        rig.command(RemuxCommand::SetMaster).await;
+
+        assert_eq!(
+            layout_and_master(&rig).await,
+            ("master".to_string(), Some(middle))
+        );
+        rig.finish().await;
+    }
+
     #[tokio::test]
     async fn a_float_zoom_works_in_monocle_where_a_fullscreen_zoom_is_refused() {
         let dir = tempfile::tempdir().expect("dir");
         let rig = Rig::new(100, 30, None, dir.path()).await;
         let (_l, _middle, _r) = three_panes(&rig, dir.path()).await;
-        for _ in 0..4 {
-            let mode = rig.state.lock().await.sessions["main"].tabs[0]
-                .layout_mode
-                .name()
-                .to_string();
-            if mode == "monocle" {
-                break;
-            }
-            rig.command(RemuxCommand::LayoutNext).await;
-        }
+        rig.command(RemuxCommand::LayoutSet("monocle".into())).await;
         let tab_mode = rig.state.lock().await.sessions["main"].tabs[0]
             .layout_mode
             .name()
@@ -26837,16 +26917,8 @@ mod popup_tests {
         let dir = tempfile::tempdir().expect("dir");
         let rig = Rig::new(100, 30, None, dir.path()).await;
         three_panes(&rig, dir.path()).await;
-        for _ in 0..4 {
-            let name = rig.state.lock().await.sessions["main"].tabs[0]
-                .layout_mode
-                .name()
-                .to_string();
-            if name == "monocle" {
-                break;
-            }
-            rig.command(RemuxCommand::LayoutNext).await;
-        }
+        rig.command(RemuxCommand::LayoutSet("monocle".into())).await;
+        assert_eq!(layout_and_master(&rig).await.0, "monocle");
 
         rig.command(RemuxCommand::PaneToggleZoomFullscreen).await;
 

@@ -12,15 +12,13 @@
 Run: python3 tests/frame/split_keeps_line_layout.py
 """
 import os
-import re
 import sys
 import time
-from harness import Server, Client, name_of, only
+from harness import Server, Client, name_of, only, layout_on_bar
 from rundirs import run_dir  # noqa: E402
 
 RUNDIR = run_dir("rmxsplk")
 COLS, ROWS = 100, 31
-LAYOUTS = ("monocle", "master", "custom", "columns", "rows", "grid", "bsp")
 
 fails = []
 
@@ -53,9 +51,7 @@ class Grid:
                 self._put(ch["y"], ch["x"], ch["cell"])
 
     def layout_name(self):
-        words = set(re.findall(r"[a-z]+", "".join(self.g[ROWS - 1])))
-        hits = [c for c in LAYOUTS if c in words]
-        return hits[0] if len(hits) == 1 else f"?{hits}"
+        return layout_on_bar("".join(self.g[ROWS - 1]))
 
     def boxes(self):
         """(x, y, w, h) of every complete rounded box, in reading order."""

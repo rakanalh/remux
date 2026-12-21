@@ -1001,6 +1001,8 @@ MASTER_PANES = [
 # The master is the first pane made, so claude lands in it.
 shot("layout-master")(layout_shot("master", 5, seed=lambda w: seed_api(w, panes=MASTER_PANES),
                                   visible=[seen for _, seen in MASTER_PANES]))
+for side in ("master_left", "master_right"):
+    shot(f"layout-{side.replace('_', '-')}")(layout_shot(side, 5))
 shot("layout-monocle")(layout_shot("monocle", 4, visible=["Do you want to proceed?"]))
 shot("layout-grid")(layout_shot("grid", 6))
 shot("layout-columns")(layout_shot("columns", 3))
@@ -1328,7 +1330,7 @@ shot("search")(visual_shot(
     prep="cat logs/access.log\r"))
 
 
-def view_shot(cycles=0, layout="grid", ready=("postgres-0", "/metrics")):
+def view_shot(layout="grid", ready=("postgres-0", "/metrics")):
     """A view whose cells alias panes from three local sessions and the remote."""
     def run(env, out):
         env_ = env(config() + REMOTE_CONFIG)
@@ -1336,9 +1338,7 @@ def view_shot(cycles=0, layout="grid", ready=("postgres-0", "/metrics")):
         w = workspace(env_, panes=BSP_PANES, others=True)
         web, infra, api = w.panes("web"), w.panes("infra"), w.panes("api")
         vid = seed_view(w, "ops", [api[0], web[0], infra[1], [{"Remote": REMOTE}, remote.panes[1]]])
-        for _ in range(cycles):
-            w.send({"ViewCycleLayout": {"id": vid}})
-            time.sleep(0.3)
+        w.send({"ViewSetLayout": {"id": vid, "name": layout}})
         w.close()
         tui = attach(env_, [seen for _, seen in BSP_PANES])
         tui.send("\x1bs")
@@ -1354,8 +1354,7 @@ def view_shot(cycles=0, layout="grid", ready=("postgres-0", "/metrics")):
 
 
 shot("view-grid")(view_shot())
-# Grid -> Columns -> Rows -> Bsp -> Master -> Monocle.
-shot("view-monocle")(view_shot(cycles=5, layout="monocle", ready=("devbox: training",)))
+shot("view-monocle")(view_shot(layout="monocle", ready=("devbox: training",)))
 
 
 def sidebar_shot(edge, plugin, size, remote=False, ready=()):

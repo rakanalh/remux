@@ -287,8 +287,9 @@ pub struct ThemeConfig {
     /// Catppuccin palette while the counter has always used ANSI bright yellow.
     pub search_count_fg: ThemeColor,
     pub search_count_bg: ThemeColor,
-    /// The layout-mode indicator (`bsp`/`master`/`monocle`/`grid`/`custom`) at
-    /// the far right of the status bar.
+    /// The layout-mode indicator (`bsp`, `master`, `master_left`,
+    /// `master_right`, `monocle`, `grid`, `columns`, `rows` or `custom`) at the
+    /// far right of the status bar.
     pub layout_indicator_fg: ThemeColor,
     pub layout_indicator_bg: ThemeColor,
 

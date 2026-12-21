@@ -2,8 +2,8 @@
 
 Three panes in an automatic layout, cycled with `LayoutNext`:
 
-  1. The cycle runs bsp -> master -> monocle -> grid -> columns -> rows -> bsp,
-     read off the status bar after every step.
+  1. The cycle runs bsp -> master -> master_left -> master_right ->
+     monocle -> grid -> columns -> rows -> bsp, read off the status bar after every step.
   2. At `columns`, every pane reports `stty size`: equal heights spanning the
      full pane area, widths equal within one cell, left to right in pane order.
      The rounded boxes say the same thing from the frame's side.
@@ -12,7 +12,7 @@ Three panes in an automatic layout, cycled with `LayoutNext`:
   4. With a remembered Custom layout, `rows` (not `grid`) is where the cycle
      turns back to `custom`.
   5. With `[layouts] master = false, grid = false` in config.toml, the cycle is
-     bsp -> monocle -> columns -> rows -> bsp.
+     bsp -> master_left -> master_right -> monocle -> columns -> rows -> bsp.
   6. With `[layouts] bsp = false`, a new session and a new tab both start in
      master, the first enabled layout, instead of bsp.
   7. With `default_layout = "columns"`, a new session and a new tab both start
@@ -28,13 +28,13 @@ Run: python3 tests/frame/layout_columns_rows.py
 import os
 import re
 import sys
-from harness import Server, Client, name_of, only
+from harness import Server, Client, name_of, only, layout_on_bar
 from rundirs import run_dir  # noqa: E402
 
 RUNDIR = run_dir("rmxlcr")
 SOCK = f"{RUNDIR}/run/remux.sock"
 COLS, ROWS = 100, 31
-LAYOUTS = ("monocle", "master", "custom", "columns", "rows", "grid", "bsp")
+FULL_CYCLE = ["master", "master_left", "master_right", "monocle", "grid", "columns", "rows"]
 
 fails = []
 
@@ -76,9 +76,7 @@ class Grid:
         return text in "".join(self.g[self.rows - 1])
 
     def layout_name(self):
-        words = set(re.findall(r"[a-z]+", "".join(self.g[self.rows - 1])))
-        hits = [c for c in LAYOUTS if c in words]
-        return hits[0] if len(hits) == 1 else f"?{hits}"
+        return layout_on_bar("".join(self.g[self.rows - 1]))
 
     def boxes(self):
         """(x, y, w, h) of every complete rounded box, in reading order."""
@@ -167,11 +165,11 @@ def disabled_layouts_are_skipped():
         cmd(cli, "PaneNew")
         cmd(cli, "PaneNew")
         seen = [snapshot(cli).layout_name()]
-        for _ in range(4):
+        for _ in range(6):
             cmd(cli, "LayoutNext")
             seen.append(snapshot(cli).layout_name())
         print(f"  seen: {seen}")
-        check(seen == ["bsp", "monocle", "columns", "rows", "bsp"],
+        check(seen == ["bsp", "master_left", "master_right", "monocle", "columns", "rows", "bsp"],
               "the cycle skips master and grid")
 
     with_server("[layouts]\nmaster = false\ngrid = false\n", body)
@@ -243,7 +241,9 @@ def view_layout(msgs, view_id):
     for v in views or []:
         if v["id"] == view_id:
             layout = v["layout"]
-            return (next(iter(layout)) if isinstance(layout, dict) else layout).lower()
+            name = (next(iter(layout)) if isinstance(layout, dict) else layout).lower()
+            side = layout["Master"]["position"].lower() if name == "master" else "center"
+            return name if side == "center" else f"{name}_{side}"
     return None
 
 
@@ -259,11 +259,12 @@ def views_skip_disabled_layouts():
         first = view_layout(msgs, created)
         check(first == "bsp", f"a new View starts in bsp, not grid ({first})")
         seen = [first]
-        for _ in range(6):
+        for _ in range(8):
             cli.send({"ViewCycleLayout": {"id": created}})
             seen.append(view_layout(cli.drain(0.6), created))
         print(f"  seen: {seen}")
-        check(seen == ["bsp", "master", "monocle", "columns", "rows", "bsp", "master"],
+        check(seen == ["bsp", "master", "master_left", "master_right", "monocle",
+                       "columns", "rows", "bsp", "master"],
               "ViewCycleLayout skips grid")
 
     with_server("[layouts]\ngrid = false\n", body)
@@ -285,7 +286,7 @@ def main():
         print("cycle order")
         seen = [snapshot(cli).layout_name()]
         grids = {}
-        for _ in range(6):
+        for _ in range(8):
             cmd(cli, "LayoutNext")
             g = snapshot(cli)
             seen.append(g.layout_name())
@@ -337,18 +338,18 @@ def main():
                 cmd(cli, "PaneFocusDown")
                 cmd(cli, "PaneFocusDown")
         print(f"  seen: {seen}")
-        check(seen == ["bsp", "master", "monocle", "grid", "columns", "rows", "bsp"],
-              "LayoutNext cycles bsp -> master -> monocle -> grid -> columns -> rows -> bsp")
+        check(seen == ["bsp", *FULL_CYCLE, "bsp"],
+              f"LayoutNext cycles bsp -> {' -> '.join(FULL_CYCLE)} -> bsp")
 
         print("return to a remembered custom layout")
         cmd(cli, "PaneSplitVertical")
         check(snapshot(cli).layout_name() == "custom", "a manual split ejects to custom")
         after = []
-        for _ in range(7):
+        for _ in range(9):
             cmd(cli, "LayoutNext")
             after.append(snapshot(cli).layout_name())
         print(f"  seen: {after}")
-        check(after == ["bsp", "master", "monocle", "grid", "columns", "rows", "custom"],
+        check(after == ["bsp", *FULL_CYCLE, "custom"],
               "with a saved custom layout, rows (not grid) returns to custom")
 
         log = srv.log()

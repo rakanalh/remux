@@ -13,9 +13,10 @@
 //! the bottom bar mirrors the normal (server) status bar.
 //!
 //! Layout note: a view arranges its cells with the SAME automatic layout engine
-//! the server uses ([`LayoutMode`]: Bsp / Master / Monocle / Grid). Each cell is
-//! treated as a pseudo-pane whose id is its index, so the engine's `build_tree`
-//! and `compute_layout` place the cells; Monocle shows only the focused cell.
+//! the server uses ([`LayoutMode`]: Bsp / Master, centred or at either side /
+//! Monocle / Grid / Columns / Rows). Each cell is treated as a pseudo-pane
+//! whose id is its index, so the engine's `build_tree` and `compute_layout`
+//! place the cells; Monocle shows only the focused cell.
 //! The bottom row of the terminal is reserved for the view's status bar (see
 //! [`cells_area`]), so cell rects never overwrite it.
 //!
@@ -183,9 +184,10 @@ pub struct ClientView {
     pub name: String,
     pub cells: Vec<ViewCell>,
     /// How the cells are arranged. Reuses the server's automatic layout engine
-    /// (Bsp / Master / Monocle / Grid / Columns / Rows); the server cycles it with
-    /// [`LayoutMode::next_enabled`], which never yields Custom. Starts as Grid,
-    /// or the first enabled layout when `[layouts]` disables Grid.
+    /// (Bsp / Master, centred or at either side / Monocle / Grid / Columns /
+    /// Rows); the server cycles it with [`LayoutMode::next_enabled`], which
+    /// never yields Custom. Starts as Grid, or the first enabled layout when
+    /// `[layouts]` disables Grid.
     pub layout: LayoutMode,
     /// Index into `cells` of the focused cell. Always clamped to a valid index
     /// (or 0 when there are no cells) by the mutators below.
@@ -1888,7 +1890,8 @@ pub fn status_bar_row(
 /// [`cells_area`]). Mirrors the normal (server) status bar's left/right layout:
 /// the input `mode` (`[NORMAL]`, themed like the real bar), the `view_name`,
 /// the focused `cell_title` (`session / tab`, host-prefixed for remotes), and
-/// the `layout_name` (bsp/master/monocle/grid) right-aligned.
+/// the `layout_name` (`bsp`, `master`, `master_left`, `master_right`,
+/// `monocle`, `grid`, `columns`, `rows` or `custom`) right-aligned.
 ///
 /// Takes an already-resolved [`CompositorTheme`] so the colors match the normal
 /// bar exactly (built from the same `ThemeConfig`).
@@ -4006,7 +4009,7 @@ mod tests {
         let names: Vec<String> = {
             let mut m = LayoutMode::Rows(RowsLayout);
             let mut out = Vec::new();
-            for _ in 0..6 {
+            for _ in 0..8 {
                 m = m.next();
                 out.push(m.name().to_string());
             }
@@ -4014,7 +4017,16 @@ mod tests {
         };
         assert_eq!(
             names,
-            vec!["bsp", "master", "monocle", "grid", "columns", "rows"]
+            vec![
+                "bsp",
+                "master",
+                "master_left",
+                "master_right",
+                "monocle",
+                "grid",
+                "columns",
+                "rows"
+            ]
         );
     }
 

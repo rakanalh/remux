@@ -109,9 +109,9 @@
 
 # Layout every new tab starts in (a new session's first tab, TabNew,
 # `remux new-tab`, and moving a pane to a new tab): "bsp" | "master" |
-# "monocle" | "grid" | "columns" | "rows" | "custom" (default: "bsp"). A layout
-# disabled under [layouts] is replaced by the first enabled one, with a warning
-# in the log.
+# "master_left" | "master_right" | "monocle" | "grid" | "columns" | "rows" |
+# "custom" (default: "bsp"). A layout disabled under [layouts] is replaced by the
+# first enabled one, with a warning in the log.
 # default_layout = "bsp"
 
 # Which-key popup placement: "anchored" (bordered box centered horizontally,
@@ -179,8 +179,9 @@
 # Which automatic layouts `LayoutNext` (Alt+Space / Ctrl-a Space) cycles
 # through, and which ones the layout switcher (`LayoutQuickSwitch`, Alt-g /
 # Ctrl-a L) offers, for tabs and Views alike. The order is fixed:
-# bsp -> master -> monocle -> grid -> columns -> rows. A missing key means
-# enabled. Custom is manual and always reachable by splitting.
+# bsp -> master -> master_left -> master_right -> monocle -> grid -> columns ->
+# rows. A missing key means enabled. Custom is manual and always reachable by
+# splitting.
 #
 # A new tab (`default_layout`) or View (grid) whose layout is disabled starts in
 # the first enabled one instead. Disabling every layout is treated as enabling them all,
@@ -190,7 +191,9 @@
 #
 # [layouts]
 # bsp = true
-# master = true
+# master = true          # the master in the centre from three panes on
+# master_left = true     # the master on the left, the others in one column
+# master_right = true    # the master on the right, the others in one column
 # monocle = true
 # grid = true
 # columns = true
@@ -348,8 +351,8 @@
 # tab_activity_fg = "bright_yellow"
 # tab_silent_fg = "bright_green"
 
-# Right-hand end of the status bar: the layout indicator (bsp/master/monocle/
-# grid/custom) and the (n/m) search-match counter. Both are shared with a View's
+# Right-hand end of the status bar: the layout indicator (the layout's name,
+# such as bsp or master_left) and the (n/m) search-match counter. Both are shared with a View's
 # status bar, so theming them themes both.
 # layout_indicator_fg = "black"
 # layout_indicator_bg = { ansi = 245 }
@@ -846,15 +849,18 @@
 # Layout commands:
 #   ToggleStyle                     — Toggle border style between zellij and tmux
 #   LayoutNext                      — Cycle the enabled automatic layouts (BSP -> Master
-#                                     -> Monocle -> Grid -> Columns -> Rows), then back
-#                                     to a remembered Custom arrangement
+#                                     -> Master-left -> Master-right -> Monocle -> Grid
+#                                     -> Columns -> Rows), then back to a remembered
+#                                     Custom arrangement
 #   LayoutSet <layout>              — Switch the active tab to a layout by name (bsp,
-#                                     master, monocle, grid, columns, rows, custom);
-#                                     refused when [layouts] disables it
+#                                     master, master_left, master_right, monocle,
+#                                     grid, columns, rows, custom); refused when
+#                                     [layouts] disables it
 #   LayoutQuickSwitch               — Open the layout switcher (the layouts LayoutNext
 #                                     visits; Enter or l applies one; in a View,
 #                                     the View's layout)
-#   SetMaster                       — Set the focused pane as the master pane
+#   SetMaster                       — Set the focused pane as the master pane; a tab that
+#                                     is in no master layout switches to `master`
 #
 # Remote commands:
 #   RemoteConnect <dest|alias>      — Connect to a remote server (SSH destination

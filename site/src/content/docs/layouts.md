@@ -1,9 +1,9 @@
 ---
 title: Layouts
-description: Bsp, Master, Monocle, Grid, Columns, Rows and Custom layouts, zoom and pane stacks.
+description: Bsp, Master, Master-left, Master-right, Monocle, Grid, Columns, Rows and Custom layouts, zoom and pane stacks.
 ---
 
-Every tab has a layout mode that decides where its panes go. Six are **automatic**: Remux arranges the panes for you and rearranges them whenever a pane opens or closes. The seventh, **Custom**, is whatever you built by hand with splits, moves and resizes. The current layout's name is shown on the status bar.
+Every tab has a layout mode that decides where its panes go. Eight are **automatic**: Remux arranges the panes for you and rearranges them whenever a pane opens or closes. The ninth, **Custom**, is whatever you built by hand with splits, moves and resizes. The current layout's name is shown on the status bar.
 
 ## Cycle layouts
 
@@ -13,7 +13,7 @@ Every tab has a layout mode that decides where its panes go. Six are **automatic
 | Pick a layout from a list | `Alt-g` or `Ctrl-a L` |
 | Promote the focused pane to master | `Alt-m` or `Ctrl-a p m` |
 
-The cycle runs **Bsp → Master → Monocle → Grid → Columns → Rows** and back to Bsp. If the tab was in Custom when you started cycling, Remux remembers that arrangement: after the last automatic layout the cycle returns to it instead of wrapping to Bsp. That only happens while the tab still has exactly the panes the arrangement was made for; open or close a pane in between and the cycle stays automatic.
+The cycle runs **Bsp → Master → Master-left → Master-right → Monocle → Grid → Columns → Rows** and back to Bsp. If the tab was in Custom when you started cycling, Remux remembers that arrangement: after the last automatic layout the cycle returns to it instead of wrapping to Bsp. That only happens while the tab still has exactly the panes the arrangement was made for; open or close a pane in between and the cycle stays automatic.
 
 The layout switcher lists the same layouts the cycle visits, in cycle order, with the current one marked: the enabled automatic layouts, then Custom when the tab is in it or has a remembered arrangement. `j`/`k` move, `Enter` or `l` applies, `Esc` closes. The list comes from the server, so a layout turned off under `[layouts]` is never offered.
 
@@ -33,9 +33,23 @@ The default. Each pane splits the space left over by the previous one in half, a
 
 One **master** pane gets 60% of the width. With two panes the master sits on the left; with three or more it sits in the centre and the other panes alternate between a column on its left and a column on its right, sharing each column's height equally.
 
-`Alt-m` (or `Ctrl-a p m`) makes the focused pane the master, switching the tab to Master if it isn't in it already.
+`Alt-m` (or `Ctrl-a p m`) makes the focused pane the master. In Master, Master-left or Master-right only the master changes. From any other layout the tab switches to Master, even when `[layouts]` turns Master off.
 
 ![Master layout](../../assets/screenshots/layout-master.png)
+
+### Master-left
+
+The master takes 60% of the width at full height on the **left**. All the other panes share one column on the right, in equal heights, top to bottom. A new pane joins the bottom of the column. With two panes it looks the same as Master. Its name in the config and on the status bar is `master_left`.
+
+![Master-left layout](../../assets/screenshots/layout-master-left.png)
+
+### Master-right
+
+The mirror image of Master-left: the master is on the **right** and the column is on the left. Its name is `master_right`.
+
+Switching between the three master layouts keeps the pane you made the master. Switching to any other layout forgets it, and the first pane is the master again.
+
+![Master-right layout](../../assets/screenshots/layout-master-right.png)
 
 ### Monocle
 
@@ -84,7 +98,7 @@ You can also drag the border between two panes with the left mouse button. The b
 
 ```toml
 [appearance]
-default_layout = "grid"   # bsp (default) | master | monocle | grid | columns | rows | custom
+default_layout = "grid"   # bsp (default) | master | master_left | master_right | monocle | grid | columns | rows | custom
 ```
 
 The `[layouts]` section turns automatic layouts on and off. Every layout is enabled by default; setting one to `false` drops it from the cycle for tabs and Views alike, and from the layout switcher, without changing the order of the rest.
@@ -98,6 +112,7 @@ monocle = false
 - A new tab or View whose layout is disabled starts in the first enabled layout instead, and a warning goes to the log.
 - Disabling every layout is treated as enabling all of them.
 - A tab that is already in a layout you disable keeps it until you next cycle.
+- The keys are the names on the status bar, so write `master_left` with an underscore. A key Remux does not know is ignored.
 - Custom isn't listed. It's always reachable by splitting.
 
 :::caution

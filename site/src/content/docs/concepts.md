@@ -42,7 +42,7 @@ A left click outside the popup closes it, and the click then does what it would 
 
 ## Layouts
 
-Each tab has a **layout** that decides where its panes go. The automatic layouts (BSP, Master, Monocle, Grid, Columns and Rows) place panes for you; `Alt-Space` cycles through them. As soon as you split or resize by hand, the tab switches to **Custom**, which keeps exactly the arrangement you made. See [Layouts](/remux/layouts/).
+Each tab has a **layout** that decides where its panes go. The automatic layouts (BSP, Master, Master-left, Master-right, Monocle, Grid, Columns and Rows) place panes for you; `Alt-Space` cycles through them. As soon as you split or resize by hand, the tab switches to **Custom**, which keeps exactly the arrangement you made. See [Layouts](/remux/layouts/).
 
 ## Modes
 
