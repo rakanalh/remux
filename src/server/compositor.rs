@@ -1955,10 +1955,11 @@ pub(crate) fn render_pane_snapshot_at(screen: &Screen, scroll_offset: usize) -> 
 /// over the blitted grid.
 ///
 /// The selection's coordinates are content-relative to the pane's own grid, so
-/// the highlight is applied against a zero-origin rect. (A View cell's border is drawn by the *client*, around this grid, so
-/// the grid itself is borderless here.) Rows/columns are clamped to the
-/// snapshot's current size first, so a selection made before the pane shrank
-/// highlights what is still there instead of nothing.
+/// the highlight is applied against a zero-origin rect. (A View cell's border
+/// is drawn by the *client*, around this grid, so the grid itself is borderless
+/// here.) Rows/columns are clamped to the snapshot's current size first, so a
+/// selection made before the pane shrank highlights what is still there instead
+/// of nothing.
 pub(crate) fn render_pane_snapshot_selected(
     screen: &Screen,
     scroll_offset: usize,
