@@ -41,7 +41,9 @@ from rundirs import kill_relays, relay_pids, run_dir  # noqa: E402
 from view_goto_tab import focus_cell, make_session, make_view, switcher_selected, VIEW  # noqa: E402
 
 COLS, ROWS, WIDTH = 120, 30, 34
-BARS = "\u2588\u2591"
+BAR = "\u2586"
+# The default theme's `sidebar_dim_fg`, which draws a bar's empty cells.
+DIM = "6c7086"
 DAY = 86400
 LOCAL = dict(plan="max", percent="31%")
 MINI = dict(plan="pro", percent="77%")
@@ -122,6 +124,17 @@ class Rig:
         """The panel's rows, without the sidebar's frame."""
         return [r[-self.width:].strip("\u2502 ") for r in self.t.cell_rows()[:-1]]
 
+    def bar(self, label):
+        """The (filled, empty) cells of the bar on the panel row that starts with
+        `label`, told apart by colour because both are drawn with one glyph."""
+        s = self.t.screen
+        for y, row in enumerate(self.panel()):
+            if row.startswith(label):
+                cells = [s.buffer[y][x] for x in range(s.columns - self.width, s.columns)]
+                bar = [c.fg for c in cells if c.data == BAR]
+                return sum(fg != DIM for fg in bar), sum(fg == DIM for fg in bar)
+        return None
+
     def settle(self):
         """Read what the client writes until it pauses, so that a frame split
         over two reads is never judged."""
@@ -189,10 +202,14 @@ def case_local():
     rig.shows("local", "the panel fills")
     rows = rig.panel()
     week = next(r for r in rows if r.startswith("week"))
-    check("92%" in week and week.endswith("3d") and BARS[0] * 3 in week, f"local: the week's bar and time ({week!r})", rig.t)
+    filled, empty = rig.bar("week")
+    check("92%" in week and week.endswith("3d") and filled >= 3 and empty == 1,
+          f"local: the week's bar and time ({week!r}, {filled} filled, {empty} empty)", rig.t)
+    filled, empty = rig.bar("5h")
+    check(filled >= 1 and empty > filled, f"local: the 5h bar is under half full ({filled} filled, {empty} empty)", rig.t)
     codex = next(i for i, r in enumerate(rows) if r.startswith("Codex"))
-    check(rows[codex].endswith("free") and "0%" in rows[codex + 1] and BARS[0] not in rows[codex + 1],
-          f"local: an unused window has an empty bar ({rows[codex:codex + 2]})", rig.t)
+    check(rows[codex].endswith("free") and "0%" in rows[codex + 1] and rig.bar("30d") == (0, rows[codex + 1].count(BAR)),
+          f"local: an unused window has an empty bar ({rows[codex:codex + 2]}, {rig.bar('30d')})", rig.t)
     check(rig.stubs.calls("claude") == 1, "local: one run")
     rig.finish()
 
@@ -265,7 +282,7 @@ def case_lost():
     rig.set_shim(up=False)
     kill_relays(within=rig.remote.rundir)
     rig.watch(lambda rows: "not connected" in rows and "quota \u00b7 mini" in rows
-              and not any("%" in r or BARS[1] in r for r in rows), "the dropped remote reads `not connected`")
+              and not any("%" in r or BAR in r for r in rows), "the dropped remote reads `not connected`")
     rig.set_shim(up=True)
     rig.t.prefix(b"C", 1.0)
     rig.t.send(b"\x1b", 0.5)
@@ -346,8 +363,8 @@ def case_reload():
 def case_expired():
     rig = Rig("expired", limits=[("session", 31, 9), ("weekly_all", 92, 3 * DAY)])
     rig.shows("local", "the percent is shown")
-    rig.watch(lambda rows: any(r.startswith("5h") and r.endswith("reset") and "%" not in r and BARS[0] not in r
-                               for r in rows), "the percent goes at the reset", timeout=20)
+    rig.watch(lambda rows: any(r.startswith("5h") and r.endswith("reset") and "%" not in r for r in rows)
+              and rig.bar("5h")[0] == 0, "the percent goes at the reset", timeout=20)
     check(any("92%" in r for r in rig.panel()), "expired: the other window stays")
     check(rig.stubs.calls("claude") == 1, "expired: with no new fetch")
     rig.finish()

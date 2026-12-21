@@ -36,6 +36,9 @@ const MAX_PROVIDERS: usize = 8;
 /// `100%`
 const PERCENT_WIDTH: usize = 4;
 const RESET: &str = "reset";
+/// Leaves the top quarter of its cell empty, so that bars on consecutive rows
+/// do not touch. The fill and the track both use it and differ only in colour.
+const BAR: char = '\u{2586}';
 
 /// What one machine last reported, and when it arrived here. Its times are
 /// relative to that moment on THIS machine's clock.
@@ -418,9 +421,9 @@ fn paint_line(
                 75.. => theme.tab_activity_fg.clone(),
                 _ => theme.tab_silent_fg.clone(),
             };
-            let bar = "\u{2588}".repeat(full);
+            let bar = BAR.to_string().repeat(full);
             draw_text(grid, x(bar_at), y, &bar, fill_fg, bg.clone());
-            let rest = "\u{2591}".repeat(columns.bar - full);
+            let rest = BAR.to_string().repeat(columns.bar - full);
             draw_text(grid, x(bar_at + full), y, &rest, dim.clone(), bg.clone());
 
             let left_at = width - columns.left;
@@ -633,6 +636,16 @@ mod tests {
         painted_at(p, cols, rows, Instant::now())
     }
 
+    /// The filled and the empty cells of the bar on panel row `y`, told apart
+    /// by colour because both are drawn with one glyph.
+    fn bar_cells(p: &QuotaPlugin, cols: u16, rows: u16, now: Instant, y: usize) -> (usize, usize) {
+        let theme = CompositorTheme::default();
+        let grid = p.render_at(cols, rows, PanelFocus::Inactive, &theme, now);
+        let bar = grid[y].iter().filter(|c| c.c == BAR);
+        let track = bar.clone().filter(|c| c.fg == theme.sidebar_dim_fg).count();
+        (bar.count() - track, track)
+    }
+
     fn press(p: &mut QuotaPlugin, c: char) -> PluginAction {
         p.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
     }
@@ -646,14 +659,16 @@ mod tests {
                 " quota \u{b7} Mini",
                 "",
                 " Claude                   max",
-                " 5h   \u{2588}\u{2588}\u{2588}\u{2588}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}  31% 2h10m",
-                " week \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2591}  92%    3d",
+                " 5h   \u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}  31% 2h10m",
+                " week \u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}  92%    3d",
                 "",
                 " Codex                    max",
-                " 30d  \u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}\u{2591}   0%   21d",
+                " 30d  \u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}\u{2586}   0%   21d",
                 "",
             ]
         );
+        let fill = |y| bar_cells(&p, 29, 9, at, y);
+        assert_eq!([fill(3), fill(4), fill(7)], [(4, 8), (11, 1), (0, 12)]);
     }
 
     #[test]
@@ -667,7 +682,7 @@ mod tests {
                 row.starts_with(" week") && row.contains("92%"),
                 "{cols}: {row}"
             );
-            let has = (row.ends_with("3d"), row.contains('\u{2588}'));
+            let has = (row.ends_with("3d"), row.contains(BAR));
             assert!(
                 !has.0 || has.1,
                 "the bar goes after the time: {cols}: {row}"
@@ -709,7 +724,7 @@ mod tests {
         let (p, at) = panel(ConnId::Local, quota("week A very long model n"));
         for cols in 19..=40 {
             let rows = painted_at(&p, cols, 5, at);
-            assert!(rows[3].contains('\u{2588}'), "{cols}: {}", rows[3]);
+            assert!(rows[3].contains(BAR), "{cols}: {}", rows[3]);
             assert!(rows[4].starts_with(" week A v"), "{cols}: {}", rows[4]);
             assert!(rows[4].contains("50%"), "{cols}: {}", rows[4]);
         }
@@ -790,7 +805,7 @@ mod tests {
             )];
             let (p, at) = panel(ConnId::Local, quota);
             let grid = p.render_at(30, 4, PanelFocus::Inactive, &theme, at);
-            let cell = grid[3].iter().find(|c| c.c == '\u{2588}').unwrap();
+            let cell = grid[3].iter().find(|c| c.c == BAR).unwrap();
             assert_eq!(&cell.fg, want, "{percent}%");
         }
     }
@@ -819,13 +834,12 @@ mod tests {
         let (p, at) = panel(ConnId::Local, quota);
         assert!(painted_at(&p, 30, 5, at + Duration::from_secs(4))[3].contains("31%"));
         for cols in [30, 20, 14] {
-            let rows = painted_at(&p, cols, 5, at + Duration::from_secs(5));
+            let now = at + Duration::from_secs(5);
+            let rows = painted_at(&p, cols, 5, now);
             let row = &rows[3];
             assert!(row.ends_with("reset"), "{cols}: {row}");
-            assert!(
-                !row.contains('%') && !row.contains('\u{2588}'),
-                "{cols}: {row}"
-            );
+            assert!(!row.contains('%'), "{cols}: {row}");
+            assert_eq!(bar_cells(&p, cols, 5, now, 3).0, 0, "{cols}: {row}");
             assert!(rows[4].contains("92%"), "{cols}: the other window stays");
         }
     }
