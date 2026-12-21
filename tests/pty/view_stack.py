@@ -25,7 +25,8 @@ after the keys and awaited in its file, never by a sleep.
   notices      a command with nothing to do says so and sends nothing
   two_terminals  a second client shows the stack and follows a next
   remote       a remote cell stacked onto a local one, the remote in front
-  alias        two cells on one pane, one hidden: the size, a resize and a selection
+  alias        two cells on one pane, one hidden: the size, a resize, a wider second
+               terminal, and a selection
   exited_hidden  a hidden member's program exits, then it is shown
   zoom         a fullscreen zoom follows next; a float ends
   monocle_out  unstacking from Monocle, then focus by position
@@ -549,6 +550,19 @@ def case_alias():
     r.t.resize(COLS, ROWS)
     r.settle()
     r.sized({1: (29, 58), 2: (29, 58)}, "alias: and back")
+    # The visible cell's demand also has to survive against another viewer: a
+    # wider terminal on the same View gives the pane a wider slot, and the
+    # smaller of the two demands wins. With this client's demand erased, the
+    # pane would take the wider slot and be clipped here.
+    t2 = Tui(r.rundir, cols=COLS + 60, rows=ROWS)
+    t2.attach(r.t.env)
+    enter_view(t2)
+    r.shown([0, 1, 2], "alias: a wider second terminal", t2)
+    r.settle(quiet=1.0)
+    r.sized({1: (29, 58), 2: (29, 58)}, "alias: the narrower terminal's slot still sizes the pane")
+    check(t2.alive(), "alias: the second client is alive")
+    t2.child.terminate(force=True)
+    r.settle()
     select_marker(r, 1, "alias: the hidden cell comes later")
     r.keys(b"p", b"]")
     check(wait_for(lambda: r.focused() == 2, r.t), "alias: next shows the other cell")
