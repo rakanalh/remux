@@ -20,7 +20,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pane_drag_resize as pdr  # noqa: E402
-from harness import name_of, only  # noqa: E402
+from harness import layout_on_bar, name_of, only  # noqa: E402
 from pane_drag_resize import MARK, STUB, check, read, wait_for  # noqa: E402
 from rundirs import run_dir  # noqa: E402
 
@@ -701,6 +701,67 @@ def case_unknown():
         warned = r.srv.log().count("stack_style = ")
         check(warned == 1, f"unknown: {value} warns once ({warned} lines)")
 
+
+
+def side_column(r, side):
+    """`(x0, width)` of the column beside the master: the second box on row 0."""
+    split = r.grid.row(0).index("╭", 1)
+    return (split, COLS - split) if side == "left" else (0, split)
+
+
+def case_master_side():
+    for side in ("left", "right"):
+        r = Rig(f"master_side-{side}")
+        yield r
+        ids = [r.focused()]
+        for _ in range(3):
+            r.cmd("PaneNew")
+            ids.append(r.focused())
+        for pane, name in zip(ids, ["boss"] + NAMES):
+            r.name(pane, name)
+        r.show(ids[0])
+        r.cmd("SetMaster")
+        r.cmd({"LayoutSet": f"master_{side}"})
+        r.watched(ids)
+        check(layout_on_bar(r.status()) == f"master_{side}", f"master_side: {side}: on master_{side} ({r.status()!r})")
+        x0, w = side_column(r, side)
+        master = r.size(ids[0])
+        check(master == (FULL, COLS - w - 2), f"master_side: {side}: the master is full height ({master}, side {w})")
+        r.show(ids[3])
+        r.cmd("PaneStackIntoUp")
+        r.show(ids[1])
+        r.cmd("PaneStackIntoDown")
+        r.settle(ids)
+        r.pump(0.2)
+        check(layout_on_bar(r.status()) == "custom", f"master_side: {side}: stacking ejects to custom ({r.status()!r})")
+        p = parse(r.grid, x0, w)
+        names = sorted((p or {}).get("above", []) + [(p or {}).get("title")] + (p or {}).get("below", []))
+        check(p is not None and names == sorted(NAMES) and len(p["above"] + p["below"]) == 2,
+              f"master_side: {side}: the side column is one stack drawn as rows ({p})")
+        if p is not None:
+            check(r.sizes(ids[1:]) == [(p["rows"], w - 2)] * 3 and p["rows"] == FULL - 2,
+                  f"master_side: {side}: every member has the painted box's size ({r.sizes(ids[1:])}, {p})")
+        check(r.size(ids[0]) == master, f"master_side: {side}: the master kept its size ({r.size(ids[0])})")
+        steps = 0
+        while layout_on_bar(r.status()) != "monocle" and steps < 12:
+            r.cmd("LayoutNext", 0.3)
+            steps += 1
+        r.settle(ids)
+        r.pump(0.2)
+        check(layout_on_bar(r.status()) == "monocle" and is_strip(r.grid, ["boss"] + NAMES),
+              f"master_side: {side}: Monocle reached by LayoutNext ({steps} steps) shows the strip ({r.grid.row(0)[:60]!r})")
+        check(r.sizes(ids) == [(FULL, COLS - 2)] * 4,
+              f"master_side: {side}: Monocle sizes every pane to the strip's box ({r.sizes(ids)})")
+        while layout_on_bar(r.status()) != "custom" and steps < 24:
+            r.cmd("LayoutNext", 0.3)
+            steps += 1
+        r.settle(ids)
+        r.pump(0.2)
+        p = parse(r.grid, x0, w)
+        check(layout_on_bar(r.status()) == "custom" and p is not None and len(p["above"] + p["below"]) == 2,
+              f"master_side: {side}: back to Custom, the side stack has rows again ({p})")
+        check(r.sizes(ids[1:]) == [(FULL - 2, w - 2)] * 3,
+              f"master_side: {side}: and its members the rows' size again ({r.sizes(ids[1:])})")
 
 CASES = {n[len("case_"):]: f for n, f in list(globals().items()) if n.startswith("case_")}
 
