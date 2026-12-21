@@ -1194,6 +1194,14 @@ def section_paste_inject(t):
 def section_tab_to_view(t):
     print("tab_to_view")
     ensure_view(t)
+    # View focus is shared server state that outlives the visit, and view_paste
+    # leaves it on the remote cell.
+    w = wire()
+    try:
+        w.send({"ViewSetFocus": {"id": FIX.view_id, "cell_id": FIX.cells[("Local", FIX.a)]}})
+        w.drain(0.5)
+    finally:
+        w.close()
     enter_view(t)
     view_ready(t)
     t.send("cat -v > \"$OUT/tv-$MIRTAG-$REMUX_PANE\"\r", 0.8)
@@ -1206,13 +1214,12 @@ def section_tab_to_view(t):
     t.send(b"\x1b", 0.4)
     t.send(b"\r", 0.6)
     t.send(b"\x04", 0.8)
-    got = files("tv-")
-    check(list(got.values()) == ["^[\n"], "the next Esc reaches the focused cell as ^[",
+    got = tagged_files("tv-")
+    check(got == {("L", FIX.a): "^[\n"}, "the next Esc reaches the focused cell as ^[",
           f"got {got}")
     marker(t, "tv_one", 1.2)
     got = marks("tv_one")
-    check(len(got) == 1 and list(got.values()) == [1], "the next marker reaches one pane",
-          f"got {got}")
+    check(got == {("L", FIX.a): 1}, "the next marker reaches one pane", f"got {got}")
     t.prefix(b"wq", 1.5)
 
 
