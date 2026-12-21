@@ -107,6 +107,15 @@
 # "tmux_style" (minimal dividers) (default: "zellij_style").
 # border_style = "zellij_style"
 
+# How a stack shows the panes it is not showing: "rows" | "tabs" (default:
+# "rows"). "rows" gives each hidden pane a one-line title row, the ones before
+# the shown pane above its box and the ones after it below; "tabs" names them
+# all in one strip on the box's top border. Rows need "zellij_style" borders
+# and room for a five-line box: a shorter stack, tmux_style borders and the
+# Monocle layout use the strip whatever this says. An unknown value warns and
+# means "rows". Read by the server: run `remux restart` after changing it.
+# stack_style = "rows"
+
 # Layout every new tab starts in (a new session's first tab, TabNew,
 # `remux new-tab`, and moving a pane to a new tab): "bsp" | "master" |
 # "master_left" | "master_right" | "monocle" | "grid" | "columns" | "rows" |

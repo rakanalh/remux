@@ -1349,6 +1349,18 @@ mod tests {
     }
 
     #[test]
+    fn the_sample_configs_stack_style_line_parses_uncommented() {
+        let sample = include_str!("../../config.sample.toml");
+        let line = sample
+            .lines()
+            .find_map(|l| l.strip_prefix("# stack_style = "))
+            .expect("config.sample.toml has a stack_style line");
+        assert_eq!(line, "\"rows\"", "the sample names the default");
+        let config = Config::parse(&format!("[appearance]\nstack_style = {line}\n")).unwrap();
+        assert_eq!(config.appearance.stack_style, StackStyle::Rows);
+    }
+
+    #[test]
     fn zoom_mode_rejects_an_unknown_spelling() {
         assert!(toml::from_str::<Config>("[zoom]\nmode = \"Float\"\n").is_err());
     }

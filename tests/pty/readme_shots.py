@@ -1074,9 +1074,10 @@ def seed_stack(w, name="api"):
     w.cmd({"SessionSwitchPane": {"session": name, "tab_index": 0, "pane_id": ids[3]}}, 0.6)
 
 
-def stack_shot(tab_style):
+def stack_shot(tab_style, look="tabs"):
     def run(env, out):
-        env_ = env(config().replace('tab_style = "rounded"', f'tab_style = "{tab_style}"'))
+        cfg = config(extra=f'stack_style = "{look}"\n')
+        env_ = env(cfg.replace('tab_style = "rounded"', f'tab_style = "{tab_style}"'))
         demo_repo(env_)
         install_standins(env_)
         env_.start_server()
@@ -1091,6 +1092,7 @@ def stack_shot(tab_style):
 
 shot("stack-rounded")(stack_shot("rounded"))
 shot("stack-plain")(stack_shot("plain"))
+shot("stack-rows")(stack_shot("plain", "rows"))
 
 
 def border_shot(style):
