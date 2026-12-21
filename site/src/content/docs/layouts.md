@@ -164,7 +164,20 @@ The float and the [popup terminal](/remux/keybindings/) are never open together:
 
 ## Pane stacks
 
-A stack is several panes sharing one slot in the layout, like tabs inside a pane. Only one is visible at a time; the slot's border lists all of them, and you can click a name to switch to it.
+A stack is several panes sharing one slot in the layout. Only one is visible at a time. Each of the others has a one-line title row: the panes before the shown one sit above its box and the panes after it below, and a click anywhere on a row expands that pane. The wheel on a row scrolls the shown pane, and a right click opens the row's pane menu.
+
+![A pane stack drawn as title rows](../../assets/screenshots/stack-rows.png)
+
+Every pane of a stack keeps the same size whichever one is shown, so moving through a stack resizes nothing; adding or removing a member changes the height by one row. Where a row's line is also the border of a split, a press off its title drags the split, as on any border.
+
+`stack_style` under `[appearance]` picks the look:
+
+| Value | Look |
+|---|---|
+| `"rows"` (default) | One title row for each hidden pane, as above |
+| `"tabs"` | One strip on the box's top border naming every pane; click a name to switch |
+
+Rows need `zellij_style` borders and room for a box of five lines. A stack too short for that, tmux-style borders and the [Monocle](#monocle) layout always use the strip. A fullscreen zoom shows the pane alone. `stack_style` is read by the server, so run `remux restart` after changing it; on a remote, the remote's own config decides.
 
 ![A pane stack with plain tab labels](../../assets/screenshots/stack-plain.png)
 
@@ -184,7 +197,7 @@ Unstacking only does something when the pane shares its stack with at least one 
 
 **Focus is stack-aware.** `Alt-h`/`j`/`k`/`l` step through the panes of a stack before crossing to the neighbouring slot.
 
-The stack's names can be drawn as chips. Set `tab_style` under `[appearance.theme]` (see [Theme](/remux/theme/)):
+With `stack_style = "tabs"`, the names can be drawn as chips. Set `tab_style` under `[appearance.theme]` (see [Theme](/remux/theme/)):
 
 ![A pane stack with rounded tab chips](../../assets/screenshots/stack-rounded.png)
 

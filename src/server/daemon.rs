@@ -24,9 +24,9 @@ use crate::screen::Screen;
 use crate::server::agent_session::AgentSessionRecord;
 use crate::server::browse;
 use crate::server::compositor::{
-    composite, draw_popup, fits_zellij_border, float_zoom_box, hit_test, is_multi_stack,
-    pane_content_rect, render_popup_layer, ClickTarget, HitRegions, MouseSelection, PopupLayer,
-    StatusInfo, NO_FOCUSED_PANE,
+    composite, draw_popup, fits_zellij_border, float_zoom_box, hit_test, pane_content_rect,
+    pane_geom, render_popup_layer, ClickTarget, HitRegions, MouseSelection, PopupLayer, StatusInfo,
+    NO_FOCUSED_PANE,
 };
 use crate::server::identity;
 use crate::server::layout::{
@@ -5897,6 +5897,13 @@ struct ClientConnection {
     /// pointer is by then: a release the application never saw a press for,
     /// or a press with no release, would leave its button state wrong.
     right_press: Option<PaneId>,
+    /// Set by a left press on a stack's title row that expanded its pane, and
+    /// cleared by the next left press, an Attach or a Detach. The press moves
+    /// the row away: the line under the pointer becomes the expanded pane's
+    /// own frame, so the release and any drag of the same gesture would hit
+    /// that pane, as a release with no press for its application or as a new
+    /// selection in a shell. While it is set, both are dropped.
+    row_press: bool,
     resize_drag: Option<PaneResizeDrag>,
     /// The tab this client's mirror mode is pinned to, from
     /// [`ClientMessage::SetMirror`]. Tab ids are server-global, so a pin can
@@ -6436,6 +6443,7 @@ impl RemuxServer {
                     tab_style: None,
                     popup_want: None,
                     right_press: None,
+                    row_press: false,
                     resize_drag: None,
                     mirror: None,
                     mirror_seq: 0,
@@ -8485,6 +8493,7 @@ async fn handle_attach(
                 end_mirror_pin(client_id, client, client.mirror, "attach");
             }
             client.resize_drag = None;
+            client.row_press = false;
             let left = client
                 .session_name
                 .replace(session_name.to_string())
@@ -8586,6 +8595,7 @@ async fn handle_detach(
         cls.get_mut(&client_id).and_then(|client| {
             end_mirror_pin(client_id, client, client.mirror, "detach");
             client.resize_drag = None;
+            client.row_press = false;
             client.session_name.take()
         })
     };
@@ -13021,6 +13031,14 @@ fn report_coords(content: Rect, x: u16, y: u16) -> (u16, u16) {
     (col, row)
 }
 
+fn clamp_into(content: Rect, x: u16, y: u16) -> (u16, u16) {
+    let last = |start: u16, len: u16| start.saturating_add(len.saturating_sub(1));
+    (
+        x.clamp(content.x, last(content.x, content.width)),
+        y.clamp(content.y, last(content.y, content.height)),
+    )
+}
+
 /// Write a mouse report to a pane's PTY, if the pane is still alive. Every
 /// mouse report remux forwards goes through here, so that the output the
 /// program prints in reply is not read as an agent working.
@@ -13444,7 +13462,7 @@ async fn handle_mouse_scroll(
     // Build composite to get hit regions and pane rects.
     update_auto_pane_names(&session_name, state, panes).await;
     let bar = compositor_mode(&mode, pin, &session_name, state).await;
-    let (_cells, _cx, _cy, _cv, _cs, _fpr, mut hit_regions, pane_rects, _ack, _bp, layer, _status) =
+    let (_cells, _cx, _cy, _cv, _cs, _fpr, hit_regions, pane_rects, _ack, _bp, layer, _status) =
         build_composite(
             &session_name,
             cols,
@@ -13471,22 +13489,25 @@ async fn handle_mouse_scroll(
         mouse_popup(layer.as_ref(), popup_local, asking, (cols, rows), config),
         &hit_regions,
     );
-    if let Some((rect, _)) = popup.hit {
-        // Stack/tab labels the popup covers must stop being clickable, or a
-        // click inside the popup could activate a hidden pane behind it.
-        hit_regions.stack_regions.retain(|r| {
-            !(r.y >= rect.y
-                && r.y < rect.y + rect.height
-                && r.x_end > rect.x
-                && r.x_start < rect.x + rect.width)
-        });
-    }
 
     // Find the pane under the cursor; fall back to whichever pane owns input
     // (the popup while it is up, else the active tab's focused pane).
     let target = hit_test_with_popup(x, y, &hit_regions, &pane_rects, &popup);
     let target_pane = match target {
         ClickTarget::Pane(id) => id,
+        ClickTarget::StackRow { pane, .. } => {
+            let st = state.lock().await;
+            let shown = st
+                .sessions
+                .get(&session_name)
+                .and_then(|s| s.tabs.get(s.active_tab))
+                .and_then(|t| layout::find_stack_names(&t.effective_layout(), pane))
+                .and_then(|(_, ids, active)| ids.get(active).copied());
+            match shown {
+                Some(p) => p,
+                None => return Ok(()),
+            }
+        }
         _ => {
             let st = state.lock().await;
             match st
@@ -13515,6 +13536,11 @@ async fn handle_mouse_scroll(
 
     match route {
         MouseRoute::App { sgr, .. } => {
+            let (x, y) = if matches!(target, ClickTarget::StackRow { .. }) {
+                clamp_into(content, x, y)
+            } else {
+                (x, y)
+            };
             let (col, row) = report_coords(content, x, y);
             let bytes = wheel_report(sgr, up, col, row);
             log::debug!(
@@ -13898,7 +13924,7 @@ async fn hit_frame(
 
     update_auto_pane_names(session_name, state, panes).await;
     let bar = compositor_mode(facts.mode, facts.pin, session_name, state).await;
-    let (_cells, _cx, _cy, _cv, _cs, _fpr, mut regions, pane_rects, _ack, _bp, layer, _status) =
+    let (_cells, _cx, _cy, _cv, _cs, _fpr, regions, pane_rects, _ack, _bp, layer, _status) =
         build_composite(
             session_name,
             cols,
@@ -13928,16 +13954,6 @@ async fn hit_frame(
         ),
         &regions,
     );
-    if let Some((rect, _)) = popup.hit {
-        // Stack/tab labels the popup covers must stop being clickable, or a
-        // click inside the popup could activate a hidden pane behind it.
-        regions.stack_regions.retain(|r| {
-            !(r.y >= rect.y
-                && r.y < rect.y + rect.height
-                && r.x_end > rect.x
-                && r.x_start < rect.x + rect.width)
-        });
-    }
     Some(HitFrame {
         regions,
         pane_rects,
@@ -13999,6 +14015,14 @@ async fn handle_mouse_button(
             Some(c) => c,
             None => return Ok(()),
         };
+        if button == Button::Left {
+            if release && client.row_press {
+                return Ok(());
+            }
+            if !release {
+                client.row_press = false;
+            }
+        }
         // Clear any active selection on press. Also end any in-progress drag
         // gesture so the next drag starts a fresh anchor (a click always begins
         // a new selection in the same or a different pane). A RELEASE never
@@ -14089,7 +14113,12 @@ async fn handle_mouse_button(
     if !release
         && mode == "NORMAL"
         && !popup_local
-        && !matches!(target, ClickTarget::Tab(_) | ClickTarget::StackLabel(_))
+        && !matches!(
+            target,
+            ClickTarget::Tab(_)
+                | ClickTarget::StackLabel(_)
+                | ClickTarget::StackRow { label: true, .. }
+        )
     {
         if let Some(grabbed) =
             divider_press_target(&session_name, &hit_regions.content, x, y, state, clients).await
@@ -14131,7 +14160,10 @@ async fn handle_mouse_button(
     let on_popup = matches!(target, ClickTarget::Pane(id) if popup.pane == Some(id));
     let dismisses =
         !release && popup.pane.is_some() && !on_popup && !matches!(target, ClickTarget::Tab(_));
-    let renders_below = matches!(target, ClickTarget::Pane(_) | ClickTarget::StackLabel(_));
+    let renders_below = matches!(
+        target,
+        ClickTarget::Pane(_) | ClickTarget::StackLabel(_) | ClickTarget::StackRow { .. }
+    );
     let dismissed = dismisses
         && dismiss_overlay(
             &session_name,
@@ -14183,7 +14215,8 @@ async fn handle_mouse_button(
         // A press on the popup itself (a server-drawn popup's own cells) has
         // nothing to focus: the popup already owns input. Any other press
         // dismissed the popup above, so `popup_pane` is `None` for it.
-        ClickTarget::Pane(_) | ClickTarget::StackLabel(_) if popup_pane.is_some() => {}
+        ClickTarget::Pane(_) | ClickTarget::StackLabel(_) | ClickTarget::StackRow { .. }
+            if popup_pane.is_some() => {}
         ClickTarget::Pane(pane_id) => {
             let mut st = state.lock().await;
             let sess = match st.sessions.get_mut(&session_name) {
@@ -14213,6 +14246,7 @@ async fn handle_mouse_button(
                 let mut st = state.lock().await;
                 let _ = st.goto_tab(&session_name, tab_index);
             }
+            resize_session_panes(&session_name, state, panes, clients, config).await?;
             // The clicked tab's focused pane may be one this client scrolled
             // back, which the broadcast below would skip.
             // `TabTreeEntry::is_active` is in the pushed payload, so a tab-bar
@@ -14224,7 +14258,12 @@ async fn handle_mouse_button(
             broadcast_full_render(&session_name, state, panes, clients, config, prev_frames).await;
             repaint_scrolled_requester(client_id, state, panes, clients, config, prev_frames).await;
         }
-        ClickTarget::StackLabel(pane_id) => {
+        ClickTarget::StackLabel(pane_id) | ClickTarget::StackRow { pane: pane_id, .. } => {
+            if matches!(target, ClickTarget::StackRow { .. }) {
+                if let Some(c) = clients.lock().await.get_mut(&client_id) {
+                    c.row_press = true;
+                }
+            }
             // Activate the stacked pane.
             let mut st = state.lock().await;
             let sess = match st.sessions.get_mut(&session_name) {
@@ -14373,7 +14412,9 @@ async fn right_click_target(
                 RightPress::Nothing => {}
             }
         }
-        ClickTarget::StackLabel(pane_id) if popup.pane.is_none() => {
+        ClickTarget::StackLabel(pane_id) | ClickTarget::StackRow { pane: pane_id, .. }
+            if popup.pane.is_none() =>
+        {
             clear_mouse_gesture(clients, client_id).await;
             menu_for(pane_id).await;
         }
@@ -14391,6 +14432,7 @@ async fn right_click_target(
             let Some((tab_id, count)) = opened else {
                 return Ok(());
             };
+            resize_session_panes(session_name, state, panes, clients, config).await?;
             clear_mouse_gesture(clients, client_id).await;
             mark_focus_changed();
             broadcast_full_render(session_name, state, panes, clients, config, prev_frames).await;
@@ -14407,7 +14449,7 @@ async fn right_click_target(
             )
             .await;
         }
-        ClickTarget::StackLabel(_) | ClickTarget::None => {}
+        ClickTarget::StackLabel(_) | ClickTarget::StackRow { .. } | ClickTarget::None => {}
     }
     Ok(())
 }
@@ -15091,6 +15133,9 @@ async fn handle_mouse_drag(
             Some(c) => c,
             None => return Ok(()),
         };
+        if client.row_press {
+            return Ok(());
+        }
         (
             client.session_name.clone(),
             client.mode.clone(),
@@ -15114,7 +15159,7 @@ async fn handle_mouse_drag(
     // Build composite to get pane rects for coordinate mapping.
     update_auto_pane_names(&session_name, state, panes).await;
     let bar = compositor_mode(&mode, pin, &session_name, state).await;
-    let (_cells, _cx, _cy, _cv, _cs, _fpr, mut hit_regions, pane_rects, _ack, _bp, layer, _status) =
+    let (_cells, _cx, _cy, _cv, _cs, _fpr, hit_regions, pane_rects, _ack, _bp, layer, _status) =
         build_composite(
             &session_name,
             cols,
@@ -15142,16 +15187,6 @@ async fn handle_mouse_drag(
         mouse_popup(layer.as_ref(), popup_local, asking, (cols, rows), config),
         &hit_regions,
     );
-    if let Some((rect, _)) = popup.hit {
-        // Stack/tab labels the popup covers must stop being clickable, or a
-        // click inside the popup could activate a hidden pane behind it.
-        hit_regions.stack_regions.retain(|r| {
-            !(r.y >= rect.y
-                && r.y < rect.y + rect.height
-                && r.x_end > rect.x
-                && r.x_start < rect.x + rect.width)
-        });
-    }
 
     // Find which pane the drag started in (the popup first, when it is up).
     let start_target = hit_test_with_popup(start_x, start_y, &hit_regions, &pane_rects, &popup);
@@ -16759,14 +16794,11 @@ async fn active_tab_content_sizes(
     // row short of its painted area under the tmux border style).
     let effective_layout = tab.effective_layout();
     let pane_rects = layout::compute_stack_member_rects(&effective_layout, area, 0);
+    let look = tab.stack_style(config.appearance.stack_style);
 
     let mut content_rects = Vec::new();
     for &(pane_id, rect) in &pane_rects {
-        let content = pane_content_rect(
-            &sess.border_style,
-            rect,
-            is_multi_stack(&effective_layout, pane_id),
-        );
+        let content = pane_geom(&sess.border_style, look, &effective_layout, pane_id, rect).content;
         content_rects.push((pane_id, content.width, content.height));
     }
     // A floated pane has the interior of its box, not of its slot. Every other
@@ -18243,6 +18275,8 @@ async fn build_composite(
 
     let area = layout_area(cols, rows);
 
+    let look = tab.stack_style(config.appearance.stack_style);
+
     let ps = panes.lock().await;
     let mut pane_screens: HashMap<PaneId, &Screen> = HashMap::new();
     let mut effective_layout = tab.effective_layout();
@@ -18283,11 +18317,7 @@ async fn build_composite(
         .map(|id| (id, float_zoom_box(area, config.zoom.float_pct())));
     let placeholder = float.and_then(|(id, _)| {
         let (_, slot) = pane_rects.iter().find(|(pid, _)| *pid == id)?;
-        let content = pane_content_rect(
-            &sess.border_style,
-            *slot,
-            is_multi_stack(&effective_layout, id),
-        );
+        let content = pane_geom(&sess.border_style, look, &effective_layout, id, *slot).content;
         Some((
             id,
             Screen::new(content.width.max(1), content.height.max(1), 0),
@@ -18358,6 +18388,7 @@ async fn build_composite(
         &layout_screens,
         area,
         &sess.border_style,
+        look,
         &status_info,
         cols,
         rows,
@@ -18381,14 +18412,6 @@ async fn build_composite(
                 .unwrap_or_else(|| id.to_string());
             draw_popup(&mut cells, rect, &layer, &name, mode, compositor_theme);
         }
-        // The box covers stack labels, and a press on one must not activate a
-        // pane hidden behind the float.
-        hit_regions.stack_regions.retain(|r| {
-            !(r.y >= rect.y
-                && r.y < rect.y + rect.height
-                && r.x_end > rect.x
-                && r.x_start < rect.x + rect.width)
-        });
         hit_regions.float = Some((id, rect));
     }
 
@@ -18416,42 +18439,23 @@ async fn build_composite(
         pane_rects
             .iter()
             .find(|(id, _)| id == rename_pane_id)
-            .map(|(_, rect)| {
+            .map(|&(id, slot)| {
+                let frame = pane_geom(&sess.border_style, look, &effective_layout, id, slot).frame;
                 let name_len = layout::get_pane_name(&tab.layout, *rename_pane_id)
                     .unwrap_or_default()
                     .len() as u16;
                 // Cursor goes after "╭ " + name text = x + 1 (corner) + 1 (space) + name_len
-                let cx = rect.x + 2 + name_len;
-                let cy = rect.y;
+                let cx = frame.x + 2 + name_len;
+                let cy = frame.y;
                 (cx, cy, true)
             })
     });
 
-    // Compute border offsets for the focused pane (shared by rect and cursor).
-    let focused_rect_and_offsets = pane_rects
+    let focused_content = pane_rects
         .iter()
         .find(|(id, _)| *id == tab.focused_pane)
-        .map(|(_, rect)| {
-            let (x_off, y_off, x_off_end, y_off_end) = match &sess.border_style {
-                BorderStyle::ZellijStyle => {
-                    if fits_zellij_border(rect.width, rect.height) {
-                        (1u16, 1u16, 1u16, 1u16) // 1-cell border on each side
-                    } else {
-                        (0, 0, 0, 0)
-                    }
-                }
-                BorderStyle::TmuxStyle => {
-                    let has_tab_bar = layout::find_stack_for_pane(&tab.layout, tab.focused_pane)
-                        .map(|panes| panes.len() > 1)
-                        .unwrap_or(false);
-                    if has_tab_bar {
-                        (0, 1, 0, 0) // tab bar takes 1 row at top
-                    } else {
-                        (0, 0, 0, 0)
-                    }
-                }
-            };
-            (rect, x_off, y_off, x_off_end, y_off_end)
+        .map(|&(id, slot)| {
+            pane_geom(&sess.border_style, look, &effective_layout, id, slot).content
         });
 
     // The focused pane's rect for the client (content area, excluding borders),
@@ -18485,11 +18489,11 @@ async fn build_composite(
             up: has(layout::FocusDirection::Up),
             down: has(layout::FocusDirection::Down),
         };
-        focused_rect_and_offsets.map(|(rect, x_off, y_off, x_off_end, y_off_end)| PaneRect {
-            x: rect.x + x_off,
-            y: rect.y + y_off,
-            width: rect.width.saturating_sub(x_off + x_off_end),
-            height: rect.height.saturating_sub(y_off + y_off_end),
+        focused_content.map(|content| PaneRect {
+            x: content.x,
+            y: content.y,
+            width: content.width,
+            height: content.height,
             neighbors,
         })
     };
@@ -18516,16 +18520,12 @@ async fn build_composite(
             None => (0, 0, false, 0),
         }
     } else if let Some(pane_data) = ps.get(&tab.focused_pane) {
-        if let Some((rect, x_off, y_off, x_off_end, y_off_end)) = focused_rect_and_offsets {
-            let content_w = rect.width.saturating_sub(x_off + x_off_end);
-            let content_h = rect.height.saturating_sub(y_off + y_off_end);
+        if let Some(content) = focused_content {
             (
-                rect.x
-                    + x_off
-                    + std::cmp::min(pane_data.screen.cursor_x, content_w.saturating_sub(1)),
-                rect.y
-                    + y_off
-                    + std::cmp::min(pane_data.screen.cursor_y, content_h.saturating_sub(1)),
+                content.x
+                    + std::cmp::min(pane_data.screen.cursor_x, content.width.saturating_sub(1)),
+                content.y
+                    + std::cmp::min(pane_data.screen.cursor_y, content.height.saturating_sub(1)),
                 pane_data.screen.cursor_visible,
                 pane_data.screen.cursor_style,
             )
@@ -18555,11 +18555,7 @@ async fn build_composite(
         .map(|&(id, rect)| {
             let content = match float {
                 Some((fid, (_, interior))) if fid == id => interior,
-                _ => pane_content_rect(
-                    &sess.border_style,
-                    rect,
-                    is_multi_stack(&effective_layout, id),
-                ),
+                _ => pane_geom(&sess.border_style, look, &effective_layout, id, rect).content,
             };
             (id, content)
         })
@@ -22585,6 +22581,7 @@ mod popup_tests {
             closer: None,
             popup_want: want,
             right_press: None,
+            row_press: false,
             resize_drag: None,
             mirror: None,
             mirror_seq: 0,
@@ -25807,6 +25804,35 @@ mod popup_tests {
     }
 
     #[tokio::test]
+    async fn a_zoomed_tmux_stack_members_rect_has_no_tab_bar() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let (left, middle, _right) = three_panes(&rig, dir.path()).await;
+        styles(&mut rig, BorderStyle::TmuxStyle, BorderStyle::TmuxStyle).await;
+        rig.command(RemuxCommand::PaneStackIntoLeft).await;
+        {
+            let st = rig.state.lock().await;
+            let tab = &st.sessions["main"].tabs[0];
+            assert_eq!(tab.focused_pane, middle, "the stacked pane keeps the focus");
+            assert_eq!(
+                layout::find_stack_for_pane(&tab.layout, middle),
+                Some(vec![left, middle]),
+                "the middle pane joined the left one's stack"
+            );
+            assert_eq!(tab.zoomed_pane, None, "nothing is zoomed yet");
+        }
+        let rect = |fpr: Option<PaneRect>| fpr.map(|r| (r.y, r.height));
+        let (_, _, stacked, _) = composite_of(&rig).await;
+        assert_eq!(rect(stacked), Some((1, 28)), "the bar takes the top row");
+
+        rig.command(RemuxCommand::PaneToggleZoomFullscreen).await;
+
+        let (_, _, zoomed, _) = composite_of(&rig).await;
+        assert_eq!(rect(zoomed), Some((0, 29)), "the zoomed pane has no bar");
+        rig.finish().await;
+    }
+
+    #[tokio::test]
     async fn pane_menu_anchors_in_the_float_box_when_the_pane_floats() {
         let dir = tempfile::tempdir().expect("dir");
         let mut rig = Rig::new(100, 30, None, dir.path()).await;
@@ -26476,6 +26502,10 @@ mod popup_tests {
     async fn a_right_press_on_a_stack_label_opens_that_panes_menu() {
         let dir = tempfile::tempdir().expect("dir");
         let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let mut cfg = Config::default();
+        cfg.general.default_shell = Some("/bin/sh".to_string());
+        cfg.appearance.stack_style = crate::config::StackStyle::Tabs;
+        rig.config = Arc::new(cfg);
         rig.command(RemuxCommand::PaneStackAdd).await;
         let focused = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
         let (_, regions, _, _) = composite_of(&rig).await;

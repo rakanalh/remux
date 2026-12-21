@@ -112,10 +112,10 @@ class Rig:
     by client A at 100x30, optionally flipped to the other style with
     `ToggleStyle` so session and config disagree."""
 
-    def __init__(self, name, config_style="zellij_style", toggle=False, save=True):
+    def __init__(self, name, config_style="zellij_style", toggle=False, save=True, extra=""):
         self.style = OTHER[config_style] if toggle else config_style
         self.dir = f"{RUNDIR}/{name}"
-        cfg = f'[appearance]\nborder_style = "{config_style}"\n'
+        cfg = f'[appearance]\nborder_style = "{config_style}"\n{extra}'
         if not save:
             cfg = "[general]\nsave_sessions = false\n" + cfg
         self.srv = Server(self.dir).start(config=cfg)
@@ -736,7 +736,9 @@ def main():
             rig = f"{config_style}{'-t' if toggle else ''}"
             if rigs and rig not in rigs:
                 continue
-            run(f"{n}-{rig}", STYLED.get(n) or TWO_RIGS[n], (config_style, toggle))
+            # Title rows have their own drag cases, in `stack_rows.py`.
+            extra = 'stack_style = "tabs"\n' if n == "stack_label" else ""
+            run(f"{n}-{rig}", STYLED.get(n) or TWO_RIGS[n], (config_style, toggle, True, extra))
     print()
     if FAILS:
         print(f"FAILED {len(FAILS)}:")

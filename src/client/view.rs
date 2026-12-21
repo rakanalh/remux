@@ -4390,6 +4390,7 @@ mod tests {
             &pane_screens,
             inner,
             style,
+            crate::config::StackStyle::Tabs,
             &status,
             a.width,
             a.height,

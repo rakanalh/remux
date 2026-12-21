@@ -11,7 +11,7 @@ Some of what you see is drawn by the client and some by the server, and that dec
 
 | Applies when you save | Needs `remux restart` |
 |---|---|
-| `pane_title`, `tab_style`, `which_key_position`, `popup_position`, `popup_width_pct`, `popup_height_pct` | `border_style`, `default_layout` |
+| `pane_title`, `tab_style`, `which_key_position`, `popup_position`, `popup_width_pct`, `popup_height_pct` | `border_style`, `stack_style`, `default_layout` |
 | Colours of what the client draws: overlays, which-key, sidebars, Views, search highlights | Colours of what the server draws: pane borders, tab strips and the status bar in ordinary tabs |
 
 `border_style` and `default_layout` are applied when a session or tab is created, so after a restart they affect new sessions and tabs.
@@ -30,11 +30,27 @@ border_style = "zellij_style"
 
 `Ctrl-a g` toggles the style of the current session at runtime. [Sidebars](/remux/sidebars/#look) with the default `boxed` style follow the same style.
 
+## Stack style
+
+```toml
+[appearance]
+stack_style = "rows"
+```
+
+| Value | Look |
+|---|---|
+| `"rows"` (default) | Each hidden pane of a [stack](/remux/layouts/#pane-stacks) has a one-line title row above or below the shown pane's box |
+| `"tabs"` | One strip on the box's top border names every pane |
+
+Rows need `zellij_style` borders and room for a five-line box; tmux-style borders, a shorter stack and the Monocle layout use the strip. A title row is drawn in the inactive frame colour, with its name styled like a pane title (`pane_label_*`, and `tab_style` caps when `pane_label_bg` is set). It is read by the server: run `remux restart` after changing it.
+
+![A pane stack drawn as title rows](../../assets/screenshots/stack-rows.png)
+
 ![Panes drawn in tmux style](../../assets/screenshots/border-tmux.png)
 
 ## Tab style
 
-`tab_style` puts end caps on the chips in a pane's tab strip: the tabs on a stacked pane's top border, the tmux-style tab bar, and the title strip of a Monocle View.
+`tab_style` puts end caps on the chips in a pane's tab strip: the tabs on a stacked pane's top border (with `stack_style = "tabs"`), the titles on a stack's title rows when `pane_label_bg` is set, the tmux-style tab bar, and the title strip of a Monocle View.
 
 ```toml
 [appearance.theme]

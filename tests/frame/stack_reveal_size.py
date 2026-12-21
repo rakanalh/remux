@@ -219,6 +219,21 @@ def case_switch_pane(cli):
     check(ref is not None and got == ref, f"jumped-to pane is {ref} ({got})")
 
 
+def case_custom_stack(cli):
+    print("custom: stepping through a stack drawn as rows keeps one size")
+    open_session(cli, "rows")
+    alone = stty_size(cli)
+    cmd(cli, "PaneStackAdd")
+    cmd(cli, "PaneStackAdd")
+    sizes = []
+    for _ in range(3):
+        sizes.append(stty_size(cli))
+        cmd(cli, "PaneStackNext")
+    print(f"  one pane {alone}, stacked panes {sizes}")
+    check(alone is not None and sizes == [(alone[0] - 2, alone[1])] * 3,
+          f"each of three members has the slot less two title rows ({alone} -> {sizes})")
+
+
 def case_zoom_follows_focus(cli):
     print("bsp zoom: PaneFocusLeft carries the zoom to a pane that must grow")
     open_session(cli, "zoom")
@@ -262,6 +277,7 @@ def main():
         case_stack_prev(cli)
         case_chip_click(cli)
         case_switch_pane(cli)
+        case_custom_stack(cli)
         case_zoom_follows_focus(cli)
         case_zoom_steps_the_stack(cli)
         check("panicked" not in srv.log(), "no panic in the server log")

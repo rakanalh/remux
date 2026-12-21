@@ -73,6 +73,8 @@ def main():
     h.setup_dirs()
     cfg_dir = f"{h.RUN}/cfg-remote"
     h.write_config(cfg_dir, client_cfg("rounded"))
+    # The caps under test are drawn on a strip, and the remote decides its look.
+    h.write_config(f"{h.RUN}/cfg-none", '[appearance]\nstack_style = "tabs"\n')
     local_env = h.env_local(f"{h.RUN}/cfg")
     remote_env = h.env_remote()
     h.start_server(h.SOCK1, local_env)

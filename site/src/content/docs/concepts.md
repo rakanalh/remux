@@ -32,7 +32,7 @@ Sessions can be grouped into **folders** in the session tree. Folders only organ
 
 ### Stacks
 
-Several panes can share one position in a layout as a **stack**. Only one pane of a stack is visible at a time and the others show as tabs along its top edge, so a stack is a way to keep related terminals in one slot. See [Keyboard](/remux/keyboard/) for the stack keys under `Ctrl-a p`.
+Several panes can share one position in a layout as a **stack**. Only one pane of a stack is visible at a time. Each of the others shows as a one-line title row above or below it, or, with `stack_style = "tabs"`, as a tab along its top edge, so a stack is a way to keep related terminals in one slot. See [Keyboard](/remux/keyboard/) for the stack keys under `Ctrl-a p`.
 
 ### The popup terminal
 

@@ -36,7 +36,10 @@ TAB_INACTIVE_FG = "a0fa0f"
 IND_FG = "ff00ff"
 IND_BG = "00ff00"
 
-CONFIG = f"""
+# `tab_inactive_*` colours the strip, so both modes draw a stack as one.
+STRIP = '[appearance]\nstack_style = "tabs"\n'
+
+CONFIG = STRIP + f"""
 [appearance.theme]
 frame_fg = "#{FRAME_FG}"
 frame_bg = "#{FRAME_BG}"
@@ -116,7 +119,7 @@ def stack_tab_styles(t):
 
 def run(mode):
     print(f"===== mode: {mode} =====")
-    cfg = CONFIG if mode == "themed" else None
+    cfg = CONFIG if mode == "themed" else STRIP
     t = Tui(run_dir(f"rmxthm{mode[:3]}"), cols=120, rows=40, config=cfg).start()
     fails = []
     try:

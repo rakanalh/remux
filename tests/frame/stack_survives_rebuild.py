@@ -74,7 +74,8 @@ class Grid:
         found = []
         for y in range(self.rows - 1):
             for x in range(self.cols):
-                if self.g[y][x] != "╭":
+                # A stack's title row has the corner but no side under it.
+                if self.g[y][x] != "╭" or self.g[y + 1][x] != "│":
                     continue
                 x2 = next((c for c in range(x + 1, self.cols)
                            if self.g[y][c] == "╮"), None)

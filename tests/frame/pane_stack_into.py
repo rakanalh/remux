@@ -77,7 +77,8 @@ class Grid:
         found = []
         for y in range(self.rows - 1):
             for x in range(self.cols):
-                if self.g[y][x] != "╭":
+                # A stack's title row has the corner but no side under it.
+                if self.g[y][x] != "╭" or self.g[y + 1][x] != "│":
                     continue
                 x2 = next((c for c in range(x + 1, self.cols)
                            if self.g[y][c] == "╮"), None)
@@ -150,6 +151,8 @@ def main():
         before = g.find_all(r"B:(\d+) (\d+)")
         print(f"before: left pane stty={left} mover stty={before}")
         check(len(left) == 1 and len(before) == 1, "both panes reported a size")
+        # The stack spends one row of the slot on the title of the pane it hides.
+        stacked = [(str(int(h) - 1), w) for h, w in left]
         check(left != before, "the left slot and the mover's slot differ in size")
         check(g.find_all(r"ID:left") and g.find_all(r"ID:mover"),
               "both identity markers are visible before the move")
@@ -161,7 +164,7 @@ def main():
         print(f"after: layout={g.layout_name()} boxes={g.boxes()} mover stty={after}")
         check(len(g.boxes()) == 2, f"two visible slots after the move ({len(g.boxes())})")
         check(g.layout_name() == "custom", f"the move ejects to Custom ({g.layout_name()})")
-        check(after == left, f"the mover's PTY now has the left slot's size ({after} vs {left})")
+        check(after == stacked, f"the mover's PTY now has the left slot's size less a title row ({after} vs {stacked})")
         check(g.find_all(r"ID:mover") and not g.find_all(r"ID:left"),
               "the mover is the visible pane of the left stack")
 
@@ -202,7 +205,7 @@ def main():
         check(len(g.boxes()) == 2,
               f"[zoomed] the zoom is released: two slots ({len(g.boxes())})")
         check(g.layout_name() == "custom", f"[zoomed] the move happened ({g.layout_name()})")
-        check(moved == left, f"[zoomed] the mover has the left slot's size ({moved} vs {left})")
+        check(moved == stacked, f"[zoomed] the mover has the left slot's size less a title row ({moved} vs {stacked})")
 
         print("popup: the move is refused while the popup is open")
         open_three(cli, "popup")

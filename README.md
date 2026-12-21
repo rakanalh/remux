@@ -30,7 +30,7 @@ Built on a client-server architecture with Unix socket IPC, async I/O via tokio,
 
 - **Splitting & focus** — split panes vertically or horizontally, and move focus directionally. Directional focus is **stack-aware**: it steps through stacked panes at a position before crossing to the neighbouring split.
 - **Move (swap) panes** — `PaneMove*` swaps the focused pane with its directional neighbour to rearrange a layout without re-splitting. Inside a stack of several panes, `PaneMoveLeft`/`PaneMoveRight` move the pane one place along the stack instead, and at the stack's end take it out into its own slot on that side; `PaneMoveUp`/`PaneMoveDown` take it out above or below at once.
-- **Pane stacking** — multiple panes can occupy the same screen position and cycle like tabs within a split (`stack add`, `stack next/prev`, `stack into` to fold an existing pane into a neighbour's stack, and `unstack` to give a stacked pane its own slot again).
+- **Pane stacking** — multiple panes can occupy the same screen position and cycle like tabs within a split (`stack add`, `stack next/prev`, `stack into` to fold an existing pane into a neighbour's stack, and `unstack` to give a stacked pane its own slot again). By default each hidden pane gets a one-line title row, above or below the shown pane's box as in Zellij, and a click on a row expands that pane; `[appearance] stack_style = "tabs"` names them in one strip on the top border instead. Rows need Zellij borders and room for a five-line box; tmux borders, a shorter stack and the Monocle layout always use the strip. The server reads it, so `remux restart` after a change.
 - **Move to tab** — `Ctrl-a p t` opens a picker of every session on the pane's server, each with its tabs and a `+ new tab`, the pane's own session first; pick one and the focused pane moves there with its running program and scrollback intact, and focus follows it, into another session too. A tab left empty closes, and so does a session.
 - **Zoom** — toggle a focused pane to fullscreen and back, keeping the rest of the layout intact (`Alt-z` or `Ctrl-a z`). With `[zoom] mode = "float"` the pane instead becomes a framed, centred box drawn over a layout that does not move (`width` / `height` default to 90% of the area the tab fills), and `PaneToggleZoomFloat` float-zooms whatever the mode is. A click outside the float, or `Alt-h/j/k/l`, snaps it back and then acts as it would have without the float; splitting, cycling the layout or closing the pane ends it too. The float and the popup terminal are never open together. See [Zoom](#zoom).
 - **Resize** — grow/shrink the focused pane edge by a configurable amount.
@@ -39,7 +39,11 @@ Built on a client-server architecture with Unix socket IPC, async I/O via tokio,
 - **Login-shell panes** — new panes spawn their shell as a login shell so your profile/rc files run as expected.
 - **Two rendering styles** — **Zellij style** (rounded box borders with pane names) and **Tmux style** (minimal dividers). Toggle live with `Ctrl-a g`.
 
-A stack of three panes, with `tab_style = "rounded"` chips, and the same stack with the default `plain` style:
+A stack of four panes drawn as title rows (the default `stack_style`):
+
+![A pane stack drawn as title rows](docs/screenshots/stack-rows.png)
+
+The same stack with `stack_style = "tabs"`, with `tab_style = "rounded"` chips and with the default `plain` style:
 
 ![A pane stack with rounded tab chips](docs/screenshots/stack-rounded.png)
 
@@ -181,7 +185,7 @@ See [Messaging between agents](#messaging-between-agents) below. Full details: [
 ### Theming & configuration
 
 - **Configurable theming** — named colors, CSS hex, ANSI 256 indices, and RGB tuples. Per-mode status bar colors, frame colors, tab colors, which-key colors, search-highlight colors, and more (defaults are Catppuccin Mocha).
-- **Hot-reload** — a file watcher reloads the config file on save (a symlinked file included) and the client applies what it owns live: **keybindings, remotes, sidebars**, `[notifications]`, `pane_title`, `tab_style`, `which_key_position`, `popup_position` / `popup_width_pct` / `popup_height_pct`, and the colours of what the client draws (overlays, which-key, sidebars, Views, search highlights). The server reads the file once, at startup, so everything else needs `remux restart`: `[general]` (persistence included), `border_style`, `default_layout`, `[layouts]`, `[agents]`, and the colours of what the server draws (pane borders, tab strips and the status bar in ordinary tabs). See [When changes apply](https://rakanalh.github.io/remux/theme/#when-changes-apply).
+- **Hot-reload** — a file watcher reloads the config file on save (a symlinked file included) and the client applies what it owns live: **keybindings, remotes, sidebars**, `[notifications]`, `pane_title`, `tab_style`, `which_key_position`, `popup_position` / `popup_width_pct` / `popup_height_pct`, and the colours of what the client draws (overlays, which-key, sidebars, Views, search highlights). The server reads the file once, at startup, so everything else needs `remux restart`: `[general]` (persistence included), `border_style`, `stack_style`, `default_layout`, `[layouts]`, `[agents]`, and the colours of what the server draws (pane borders, tab strips and the status bar in ordinary tabs). See [When changes apply](https://rakanalh.github.io/remux/theme/#when-changes-apply).
 - **Fully configurable keybindings** — override or unbind any leader-tree key or Alt shortcut, remap the leader, and chain commands. See [Keybindings](#keybindings) and [Chaining commands](#chaining-commands).
 
 Pane borders named by `pane_title = "{session}:{tab} {command} ({cwd})"`:
@@ -457,7 +461,7 @@ cp config.sample.toml ~/.config/remux/config.toml
 
 On macOS, copy it to `~/Library/Application Support/remux/` instead (or export `XDG_CONFIG_HOME=$HOME/.config` to keep using `~/.config`).
 
-Client-side edits — keybindings, remotes, sidebars, `[notifications]`, `pane_title`, `tab_style`, `which_key_position`, the popup's position and size, and client-drawn colours — are picked up automatically by the file watcher. Settings the **server** reads — `[general]`, `border_style`, `default_layout`, `[layouts]`, `[zoom]`, `[agents]`, and the colours of pane borders, tab strips and the status bar — need `remux restart`.
+Client-side edits — keybindings, remotes, sidebars, `[notifications]`, `pane_title`, `tab_style`, `which_key_position`, the popup's position and size, and client-drawn colours — are picked up automatically by the file watcher. Settings the **server** reads — `[general]`, `border_style`, `stack_style`, `default_layout`, `[layouts]`, `[zoom]`, `[agents]`, and the colours of pane borders, tab strips and the status bar — need `remux restart`.
 
 Full details: [https://rakanalh.github.io/remux/configuration/](https://rakanalh.github.io/remux/configuration/)
 

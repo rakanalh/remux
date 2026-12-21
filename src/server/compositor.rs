@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use crate::config::theme::CompositorTheme;
-use crate::config::BorderStyle;
+use crate::config::{BorderStyle, StackStyle};
 use crate::protocol::{CellColor, RenderCell};
 use crate::screen::{Cell, Color, Screen};
 use crate::server::layout::{self, LayoutNode, PaneId, Rect};
@@ -42,6 +42,9 @@ pub enum ClickTarget {
     Tab(usize),
     /// Click landed on a stack label (pane tab in a multi-pane stack header).
     StackLabel(PaneId),
+    /// Click landed on the title row of a hidden stack member: on its label,
+    /// or on the rest of the row, which is also a border line.
+    StackRow { pane: PaneId, label: bool },
     /// Click did not hit any interactive region.
     None,
 }
@@ -62,6 +65,16 @@ pub struct StackRegion {
     pub x_end: u16,
     pub y: u16,
     pub pane_id: PaneId,
+    pub kind: StackHit,
+}
+
+/// What a [`StackRegion`] covers. A title row has two regions, its label first,
+/// so a hit test reaches the whole-row one only off the label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackHit {
+    Strip,
+    RowLabel,
+    Row,
 }
 
 /// Regions collected during compositing for hit testing.
@@ -100,7 +113,12 @@ pub fn hit_test(
     // Check stack labels (pane tab headers).
     for region in &regions.stack_regions {
         if y == region.y && x >= region.x_start && x < region.x_end {
-            return ClickTarget::StackLabel(region.pane_id);
+            let pane = region.pane_id;
+            return match region.kind {
+                StackHit::Strip => ClickTarget::StackLabel(pane),
+                StackHit::RowLabel => ClickTarget::StackRow { pane, label: true },
+                StackHit::Row => ClickTarget::StackRow { pane, label: false },
+            };
         }
     }
 
@@ -202,12 +220,16 @@ pub const NO_FOCUSED_PANE: PaneId = PaneId::MAX;
 /// `area` is the rectangle available for pane content (excluding the status bar).
 /// `total_cols` and `total_rows` are the full terminal dimensions.
 /// `focused_pane` is the currently focused pane, used for active border highlighting.
+/// `look` is the tab's own stack style, [`Tab::stack_style`].
+///
+/// [`Tab::stack_style`]: crate::server::session::Tab::stack_style
 #[allow(clippy::too_many_arguments)]
 pub fn composite(
     layout: &LayoutNode,
     pane_screens: &HashMap<PaneId, &Screen>,
     area: Rect,
     border_style: &BorderStyle,
+    look: StackStyle,
     status_info: &StatusInfo,
     total_cols: u16,
     total_rows: u16,
@@ -239,6 +261,7 @@ pub fn composite(
                 &pane_rects,
                 pane_screens,
                 layout,
+                look,
                 focused_pane,
                 mode,
                 &mut hit_regions,
@@ -254,6 +277,7 @@ pub fn composite(
                 &pane_rects,
                 pane_screens,
                 layout,
+                look,
                 focused_pane,
                 mode,
                 &mut hit_regions,
@@ -265,8 +289,9 @@ pub fn composite(
 
     // Apply selection highlighting (invert fg/bg for selected cells).
     if let Some(sel) = selection {
-        if let Some((_, pane_rect)) = pane_rects.iter().find(|(id, _)| *id == sel.pane_id) {
-            apply_selection_highlight(&mut buffer, sel, pane_rect, border_style);
+        if let Some(&(id, slot)) = pane_rects.iter().find(|(id, _)| *id == sel.pane_id) {
+            let content = pane_geom(border_style, look, layout, id, slot).content;
+            apply_selection_highlight(&mut buffer, sel, content);
         }
     }
 
@@ -285,35 +310,19 @@ pub fn composite(
 
 /// Apply fg/bg inversion for cells within the mouse selection range.
 ///
-/// Selection coordinates are in pane-local space; they are mapped to screen
-/// coordinates using the pane's rect and the border offsets.
-fn apply_selection_highlight(
-    buffer: &mut [Vec<RenderCell>],
-    sel: &MouseSelection,
-    pane_rect: &Rect,
-    border_style: &BorderStyle,
-) {
-    // Compute the content offset inside the pane rect (skip borders), using the
-    // SAME threshold the renderer used to decide whether to draw one.
-    let (x_off, y_off) = match border_style {
-        BorderStyle::ZellijStyle => {
-            if fits_zellij_border(pane_rect.width, pane_rect.height) {
-                (1u16, 1u16)
-            } else {
-                (0, 0)
-            }
-        }
-        BorderStyle::TmuxStyle => (0, 0),
-    };
-
+/// Selection coordinates are relative to `content`, the rect the pane's screen
+/// is drawn into.
+fn apply_selection_highlight(buffer: &mut [Vec<RenderCell>], sel: &MouseSelection, content: Rect) {
     // Normalize selection so start <= end in reading order.
     let (start, end) = normalize_selection(sel.start, sel.end);
 
     let (start_col, start_row) = start;
     let (end_col, end_row) = end;
 
-    for row in start_row..=end_row {
-        let screen_row = (pane_rect.y + y_off + row) as usize;
+    // A pane that lost a row keeps its selection, which must not reach the line
+    // drawn under the content.
+    for row in start_row..=end_row.min(content.height.saturating_sub(1)) {
+        let screen_row = (content.y + row) as usize;
         if screen_row >= buffer.len() {
             continue;
         }
@@ -322,11 +331,11 @@ fn apply_selection_highlight(
         let row_end_col = if row == end_row {
             end_col
         } else {
-            pane_rect.width.saturating_sub(x_off * 2).saturating_sub(1)
+            content.width.saturating_sub(1)
         };
 
         for col in row_start_col..=row_end_col {
-            let screen_col = (pane_rect.x + x_off + col) as usize;
+            let screen_col = (content.x + col) as usize;
             if screen_col >= buffer[screen_row].len() {
                 continue;
             }
@@ -368,27 +377,102 @@ pub fn fits_zellij_border(width: u16, height: u16) -> bool {
     width >= 3 && height >= 3
 }
 
-/// Whether `pane_id` renders as a *multi-pane stack* in `layout` -- i.e. it gets
-/// a tab strip (zellij: labels in the top border; tmux: a 1-row tab bar) rather
-/// than a plain pane.
-///
-/// Always ask this about the layout actually being drawn: under zoom that is the
-/// tab's *effective* layout (a synthetic single-pane stack), not the real tree.
-pub fn is_multi_stack(layout: &LayoutNode, pane_id: PaneId) -> bool {
-    layout::find_stack_names(layout, pane_id)
-        .map(|(_, panes, _)| panes.len() > 1)
-        .unwrap_or(false)
+/// The least height of the expanded pane's box in a stack drawn as rows: its
+/// two border lines and three rows of content. A shorter stack uses the strip.
+const MIN_ROWS_BOX: usize = 5;
+
+/// Where a stack's panes are drawn inside the stack's slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StackGeom {
+    /// The rect the active pane's border is drawn around.
+    pub(crate) frame: Rect,
+    /// The rect the active pane's screen is drawn into.
+    pub(crate) content: Rect,
+    /// How many title rows sit above the frame, one for each pane before the
+    /// active one. 0 when the stack is not drawn as rows.
+    pub(crate) above: u16,
+    /// How many title rows sit below the frame.
+    pub(crate) below: u16,
 }
 
-/// **The one definition of a pane's content (blit) rect.** `rect` is the pane's
-/// full allotment; the result is what is left once the border style has taken
-/// its share -- the zellij box (one cell all round) or the tmux stack tab bar
-/// (the top row).
+impl StackGeom {
+    /// The screen row of the `i`th pane's title row. `None` for the active
+    /// pane, and for every pane of a stack that is not drawn as rows.
+    pub(crate) fn row_y(&self, i: usize) -> Option<u16> {
+        let above = usize::from(self.above);
+        if i < above {
+            Some(self.frame.y - self.above + i as u16)
+        } else if i > above && i <= above + usize::from(self.below) {
+            Some(self.frame.y + self.frame.height + (i - above - 1) as u16)
+        } else {
+            None
+        }
+    }
+}
+
+/// **The one definition of how a tab divides a stack's slot.** Drawing, PTY
+/// sizing, the cursor, the selection and the mouse all take their rects from
+/// here, so a pane's screen is always as large as the area painted for it.
 ///
-/// Both the compositor and the PTY-sizing path (`active_tab_content_sizes`) go
-/// through here, so a pane's screen is always exactly as large as the area
-/// painted for it. They used to compute it separately and could disagree by one
-/// row, leaving a dead strip at the bottom of a zoomed stacked pane.
+/// `len` is the number of panes in the stack and `active` the index of the one
+/// it shows. The size of `content` does not depend on `active`, so stepping
+/// through a stack resizes no pane.
+fn stack_geom(
+    border: &BorderStyle,
+    look: StackStyle,
+    slot: Rect,
+    len: usize,
+    active: usize,
+) -> StackGeom {
+    let rows = look == StackStyle::Rows
+        && *border == BorderStyle::ZellijStyle
+        && len > 1
+        && slot.width >= 3
+        && usize::from(slot.height) >= len - 1 + MIN_ROWS_BOX;
+    if !rows {
+        return StackGeom {
+            frame: slot,
+            content: pane_content_rect(border, slot, len > 1),
+            above: 0,
+            below: 0,
+        };
+    }
+    let above = active.min(len - 1) as u16;
+    let frame = Rect {
+        y: slot.y + above,
+        height: slot.height - (len - 1) as u16,
+        ..slot
+    };
+    StackGeom {
+        frame,
+        content: pane_content_rect(border, frame, false),
+        above,
+        below: (len - 1) as u16 - above,
+    }
+}
+
+/// [`stack_geom`] for the stack that holds `pane_id` in `layout`, with
+/// `pane_id` as the pane it shows. For a hidden pane only the size of the
+/// result is meaningful: it is the size the pane has once it is shown.
+///
+/// `layout` must be the layout being drawn. Under a fullscreen zoom that is the
+/// tab's effective layout, a stack of one pane, and not the real tree.
+pub(crate) fn pane_geom(
+    border: &BorderStyle,
+    look: StackStyle,
+    layout: &LayoutNode,
+    pane_id: PaneId,
+    slot: Rect,
+) -> StackGeom {
+    let (len, active) = layout::stack_of(layout, pane_id).unwrap_or((1, 0));
+    stack_geom(border, look, slot, len, active)
+}
+
+/// What is left of `rect` once the border style has taken its share: the zellij
+/// box (one cell all round) or the tmux stack tab bar (the top row).
+///
+/// A pane of a tab goes through [`stack_geom`] instead. Popups, floats and the
+/// client's sidebars have no stack and call this directly.
 pub fn pane_content_rect(style: &BorderStyle, rect: Rect, multi_stack: bool) -> Rect {
     match style {
         BorderStyle::ZellijStyle => {
@@ -837,6 +921,7 @@ fn draw_zellij_panes(
     pane_rects: &[(PaneId, Rect)],
     pane_screens: &HashMap<PaneId, &Screen>,
     layout: &LayoutNode,
+    look: StackStyle,
     focused_pane: PaneId,
     mode: &str,
     hit_regions: &mut HitRegions,
@@ -860,7 +945,8 @@ fn draw_zellij_panes(
 
         // Blit screen content to the inner area (inside the border); when the
         // rect is too small to carry a border that IS the whole rect.
-        let inner = pane_content_rect(&BorderStyle::ZellijStyle, rect, false);
+        let geom = pane_geom(&BorderStyle::ZellijStyle, look, layout, pane_id, rect);
+        let inner = geom.content;
         if !fits_zellij_border(rect.width, rect.height) {
             blit_screen(buffer, screen, inner, offset);
             continue;
@@ -871,6 +957,47 @@ fn draw_zellij_panes(
         // Draw the full box border with rounded corners (shared with the
         // client-side View compositor, so both stay identical).
         let stack_info = layout::find_stack_names(layout, pane_id);
+        if let (Some((names, pane_ids, active)), true) = (&stack_info, geom.above + geom.below > 0)
+        {
+            let names = display_tab_names(names, pane_ids);
+            for (i, &id) in pane_ids.iter().enumerate() {
+                let title = names[i].clone();
+                match geom.row_y(i) {
+                    Some(y) => {
+                        let line = Rect {
+                            y,
+                            height: 1,
+                            ..rect
+                        };
+                        let single = std::slice::from_ref(&title);
+                        let width = usize::from(rect.width) - 2;
+                        let zellij = &BorderStyle::ZellijStyle;
+                        if let Some(e) = tab_strip_layout(single, width, zellij, theme).first() {
+                            hit_regions.stack_regions.push(StackRegion {
+                                x_start: rect.x + 1 + e.start as u16,
+                                x_end: rect.x + 1 + e.end as u16,
+                                y,
+                                pane_id: id,
+                                kind: StackHit::RowLabel,
+                            });
+                        }
+                        hit_regions.stack_regions.push(StackRegion {
+                            x_start: rect.x,
+                            x_end: rect.x + rect.width,
+                            y,
+                            pane_id: id,
+                            kind: StackHit::Row,
+                        });
+                        draw_stack_row(buffer, line, i < *active, id, title, mode, theme);
+                    }
+                    None => {
+                        let lone = Some((vec![title], vec![id], 0));
+                        draw_zellij_border(buffer, geom.frame, &border_fg, &lone, id, mode, theme);
+                    }
+                }
+            }
+            continue;
+        }
         draw_zellij_border(buffer, rect, &border_fg, &stack_info, pane_id, mode, theme);
 
         let x = rect.x as usize;
@@ -896,10 +1023,42 @@ fn draw_zellij_panes(
                         x_end: strip_x + entry.end as u16,
                         y: y as u16,
                         pane_id: pane_ids[entry.index],
+                        kind: StackHit::Strip,
                     });
                 }
             }
         }
+    }
+}
+
+/// Draw the title row of a stacked pane that is not the active one: the border
+/// line of a box that is collapsed onto it. It wears the top corners above the
+/// active pane and the bottom ones below, and its title is drawn as a lone
+/// pane's is.
+fn draw_stack_row(
+    buffer: &mut [Vec<RenderCell>],
+    line: Rect,
+    above: bool,
+    pane_id: PaneId,
+    title: String,
+    mode: &str,
+    theme: &CompositorTheme,
+) {
+    let fg = border_fg(theme, false);
+    let (row, x0) = (line.y as usize, line.x as usize);
+    let x1 = x0 + line.width as usize - 1;
+    let (left, right) = if above {
+        (BOX_TOP_LEFT, BOX_TOP_RIGHT)
+    } else {
+        (BOX_BOTTOM_LEFT, BOX_BOTTOM_RIGHT)
+    };
+    draw_divider_row(buffer, row, x0 + 1, x1, &fg, theme);
+    set_cell(buffer, row, x0, border_cell(left, &fg, theme));
+    set_cell(buffer, row, x1, border_cell(right, &fg, theme));
+    let stack = Some((vec![title], vec![pane_id], 0));
+    let label = build_top_border_content(&stack, pane_id, &fg, mode, x1 - x0 - 1, theme);
+    for (col, cell) in (x0 + 1..x1).zip(label) {
+        set_cell(buffer, row, col, cell);
     }
 }
 
@@ -1286,6 +1445,7 @@ fn draw_tmux_panes(
     pane_rects: &[(PaneId, Rect)],
     pane_screens: &HashMap<PaneId, &Screen>,
     layout: &LayoutNode,
+    look: StackStyle,
     _focused_pane: PaneId,
     mode: &str,
     hit_regions: &mut HitRegions,
@@ -1305,11 +1465,7 @@ fn draw_tmux_panes(
         let offset = scroll_offsets.get(&pane_id).copied().unwrap_or(0);
 
         let stack_info = layout::find_stack_names(layout, pane_id);
-        let content_rect = pane_content_rect(
-            &BorderStyle::TmuxStyle,
-            rect,
-            is_multi_stack(layout, pane_id),
-        );
+        let content_rect = pane_geom(&BorderStyle::TmuxStyle, look, layout, pane_id, rect).content;
 
         // A reserved top row (and only that) means a tab bar goes there; a
         // single-pane stack or a rect too small to spare the row blits full.
@@ -1416,6 +1572,7 @@ pub fn draw_tmux_tab_bar(
             x_end: (x_start + entry.end).min(x_end) as u16,
             y: y as u16,
             pane_id: pane_ids[entry.index],
+            kind: StackHit::Strip,
         });
 
         let (fg, bg, bold) = if entry.index == active_idx {
@@ -1620,7 +1777,7 @@ pub fn render_popup_layer(
     blit_screen(&mut cells, screen, rect, scroll_offset);
     if let Some(sel) = selection {
         if sel.pane_id == pane_id {
-            apply_selection_highlight(&mut cells, sel, &rect, &BorderStyle::TmuxStyle);
+            apply_selection_highlight(&mut cells, sel, rect);
         }
     }
     PopupLayer {
@@ -1798,12 +1955,11 @@ pub(crate) fn render_pane_snapshot_at(screen: &Screen, scroll_offset: usize) -> 
 /// over the blitted grid.
 ///
 /// The selection's coordinates are content-relative to the pane's own grid, so
-/// the highlight is applied against a zero-origin rect in `TmuxStyle` — the
-/// combination that makes [`apply_selection_highlight`] subtract no border
-/// offset. (A View cell's border is drawn by the *client*, around this grid, so
-/// the grid itself is borderless here.) Rows/columns are clamped to the
-/// snapshot's current size first, so a selection made before the pane shrank
-/// highlights what is still there instead of nothing.
+/// the highlight is applied against a zero-origin rect. (A View cell's border
+/// is drawn by the *client*, around this grid, so the grid itself is borderless
+/// here.) Rows/columns are clamped to the snapshot's current size first, so a
+/// selection made before the pane shrank highlights what is still there instead
+/// of nothing.
 pub(crate) fn render_pane_snapshot_selected(
     screen: &Screen,
     scroll_offset: usize,
@@ -1822,13 +1978,12 @@ pub(crate) fn render_pane_snapshot_selected(
             apply_selection_highlight(
                 &mut snap.cells,
                 &clamped,
-                &Rect {
+                Rect {
                     x: 0,
                     y: 0,
                     width: snap.cols,
                     height: snap.rows,
                 },
-                &BorderStyle::TmuxStyle,
             );
         }
     }
@@ -2167,6 +2322,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::TmuxStyle,
+            StackStyle::Tabs,
             &status,
             10,
             5,
@@ -2221,6 +2377,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::TmuxStyle,
+            StackStyle::Tabs,
             &status,
             40,
             5,
@@ -2259,6 +2416,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::TmuxStyle,
+            StackStyle::Tabs,
             &status,
             20,
             5,
@@ -2307,6 +2465,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::TmuxStyle,
+            StackStyle::Tabs,
             &status,
             20,
             9,
@@ -2364,6 +2523,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::ZellijStyle,
+            StackStyle::Tabs,
             &status,
             20,
             11,
@@ -2414,6 +2574,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::ZellijStyle,
+            StackStyle::Tabs,
             &status,
             20,
             11,
@@ -2466,6 +2627,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::ZellijStyle,
+            StackStyle::Tabs,
             &status,
             20,
             11,
@@ -2610,6 +2772,7 @@ mod tests {
                 height: 10,
             },
             &BorderStyle::ZellijStyle,
+            StackStyle::Tabs,
             &status,
             20,
             11,
@@ -2704,6 +2867,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::TmuxStyle,
+            StackStyle::Tabs,
             &status,
             20,
             11,
@@ -2750,6 +2914,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::TmuxStyle,
+            StackStyle::Tabs,
             &status,
             20,
             11,
@@ -3064,6 +3229,7 @@ mod tests {
             &[(1, area)],
             &pane_screens,
             &layout,
+            StackStyle::Tabs,
             1,
             "NORMAL",
             &mut regions,
@@ -3229,6 +3395,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::ZellijStyle,
+            StackStyle::Tabs,
             &status,
             20,
             11,
@@ -3278,6 +3445,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::ZellijStyle,
+            StackStyle::Tabs,
             &status,
             30,
             11,
@@ -3326,6 +3494,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::TmuxStyle,
+            StackStyle::Tabs,
             &status,
             20,
             11,
@@ -3384,6 +3553,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::TmuxStyle,
+            StackStyle::Tabs,
             &status,
             40,
             11,
@@ -3453,6 +3623,7 @@ mod tests {
             &pane_screens,
             area,
             border,
+            StackStyle::Tabs,
             &status,
             width,
             11,
@@ -3462,6 +3633,55 @@ mod tests {
             &HashMap::new(),
             theme,
         )
+    }
+
+    #[test]
+    fn a_tmux_stacks_selection_highlight_starts_under_its_tab_bar() {
+        let mut layout = LayoutNode::new_stack(1);
+        assert!(layout.add_to_stack(1, 2));
+        let screen = Screen::new(20, 9, 0);
+        let screens = HashMap::from([(2 as PaneId, &screen)]);
+        let status = StatusInfo {
+            mode: "NORMAL".to_string(),
+            session_name: "test".to_string(),
+            tabs: vec![("Tab 1".to_string(), true, TabActivity::None)],
+            layout_mode: "custom".to_string(),
+            search_info: None,
+        };
+        let frame = |selection: Option<&MouseSelection>| {
+            composite(
+                &layout,
+                &screens,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 20,
+                    height: 10,
+                },
+                &BorderStyle::TmuxStyle,
+                StackStyle::Tabs,
+                &status,
+                20,
+                11,
+                0,
+                2,
+                selection,
+                &HashMap::new(),
+                &CompositorTheme::default(),
+            )
+            .0
+        };
+        let sel = MouseSelection {
+            pane_id: 2,
+            start: (0, 0),
+            end: (3, 0),
+        };
+        let (plain, selected) = (frame(None), frame(Some(&sel)));
+        let changed: Vec<(usize, usize)> = (0..11)
+            .flat_map(|y| (0..20).map(move |x| (x, y)))
+            .filter(|&(x, y)| plain[y][x] != selected[y][x])
+            .collect();
+        assert_eq!(changed, vec![(0, 1), (1, 1), (2, 1), (3, 1)]);
     }
 
     /// Asserts every hit region is one whole chip: a left cap at its first
@@ -3806,6 +4026,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::TmuxStyle,
+            StackStyle::Tabs,
             &status,
             20,
             11,
@@ -3944,12 +4165,14 @@ mod tests {
                     x_end: 12,
                     y: 0,
                     pane_id: 1,
+                    kind: StackHit::Strip,
                 },
                 StackRegion {
                     x_start: 15,
                     x_end: 25,
                     y: 0,
                     pane_id: 2,
+                    kind: StackHit::Strip,
                 },
             ],
             ..Default::default()
@@ -4055,6 +4278,7 @@ mod tests {
                 x_end: 12,
                 y: 0,
                 pane_id: 3,
+                kind: StackHit::Strip,
             }],
             ..Default::default()
         };
@@ -4153,6 +4377,7 @@ mod tests {
             &pane_screens,
             area,
             &BorderStyle::ZellijStyle,
+            StackStyle::Tabs,
             &status,
             80,
             24,
@@ -4467,12 +4692,17 @@ mod divider_band_tests {
             layout_mode: "custom".to_string(),
             search_info: None,
         };
-        for style in [BorderStyle::TmuxStyle, BorderStyle::ZellijStyle] {
+        let looks = [
+            (BorderStyle::TmuxStyle, StackStyle::Rows),
+            (BorderStyle::ZellijStyle, StackStyle::Rows),
+            (BorderStyle::ZellijStyle, StackStyle::Tabs),
+        ];
+        for (style, look) in looks {
             for tree in &trees {
                 let rects = layout::compute_layout(tree, area, 0);
                 let content: Vec<(PaneId, Rect)> = rects
                     .iter()
-                    .map(|&(id, r)| (id, pane_content_rect(&style, r, is_multi_stack(tree, id))))
+                    .map(|&(id, r)| (id, pane_geom(&style, look, tree, id, r).content))
                     .collect();
                 let screens: Vec<(PaneId, Screen)> =
                     content.iter().map(|&(id, r)| (id, filled(r))).collect();
@@ -4483,6 +4713,7 @@ mod divider_band_tests {
                     &by_id,
                     area,
                     &style,
+                    look,
                     &status,
                     100,
                     30,
@@ -4513,5 +4744,293 @@ mod divider_band_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stack_rows_tests {
+    use super::*;
+    use crate::server::session::TabActivity;
+
+    const ZELLIJ: BorderStyle = BorderStyle::ZellijStyle;
+
+    fn slot(height: u16) -> Rect {
+        Rect {
+            x: 4,
+            y: 7,
+            width: 20,
+            height,
+        }
+    }
+
+    #[test]
+    fn rows_and_frame_tile_the_slot_and_every_member_has_one_content_size() {
+        for len in 1..=8usize {
+            for height in 0..=30u16 {
+                let slot = slot(height);
+                let rows = len > 1 && usize::from(height) >= len + 4;
+                let sizes: Vec<(u16, u16)> = (0..len)
+                    .map(|active| {
+                        let at = format!("len={len} height={height} active={active}");
+                        let g = stack_geom(&ZELLIJ, StackStyle::Rows, slot, len, active);
+                        if !rows {
+                            assert_eq!((g.above, g.below), (0, 0), "{at}");
+                            assert_eq!(g.frame, slot, "{at}");
+                            assert_eq!(
+                                g.content,
+                                pane_content_rect(&ZELLIJ, slot, len > 1),
+                                "{at}"
+                            );
+                            assert!((0..len).all(|i| g.row_y(i).is_none()), "{at}");
+                        } else {
+                            assert_eq!(usize::from(g.above), active, "{at}");
+                            assert_eq!((g.frame.x, g.frame.width), (slot.x, slot.width), "{at}");
+                            assert!(g.frame.height >= 5, "{at}");
+                            let mut lines = Vec::new();
+                            for i in 0..len {
+                                match g.row_y(i) {
+                                    Some(y) => lines.push(y),
+                                    None => {
+                                        assert_eq!(i, active, "{at}");
+                                        lines.extend(g.frame.y..g.frame.y + g.frame.height);
+                                    }
+                                }
+                            }
+                            assert_eq!(lines, (7..7 + height).collect::<Vec<_>>(), "{at}");
+                            assert_eq!(
+                                g.content,
+                                pane_content_rect(&ZELLIJ, g.frame, false),
+                                "{at}"
+                            );
+                        }
+                        (g.content.width, g.content.height)
+                    })
+                    .collect();
+                assert!(
+                    sizes.iter().all(|s| *s == sizes[0]),
+                    "len={len} height={height}: {sizes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_tab_look_and_tmux_borders_keep_todays_rects() {
+        for (border, look) in [
+            (ZELLIJ, StackStyle::Tabs),
+            (BorderStyle::TmuxStyle, StackStyle::Tabs),
+            (BorderStyle::TmuxStyle, StackStyle::Rows),
+        ] {
+            for len in 1..=4usize {
+                for height in 0..=12u16 {
+                    let slot = slot(height);
+                    let g = stack_geom(&border, look, slot, len, len - 1);
+                    assert_eq!(
+                        (g.frame, g.content, g.above, g.below),
+                        (slot, pane_content_rect(&border, slot, len > 1), 0, 0),
+                        "{border:?} {look:?} len={len} height={height}"
+                    );
+                }
+            }
+        }
+    }
+
+    struct Frame {
+        cells: Vec<Vec<RenderCell>>,
+        hits: HitRegions,
+    }
+
+    impl Frame {
+        fn text(&self) -> Vec<String> {
+            self.cells[..self.cells.len() - 1]
+                .iter()
+                .map(|row| row.iter().map(|c| c.c).collect())
+                .collect()
+        }
+    }
+
+    /// A stack of `names` in a 16 column tab, the `active`th one shown and
+    /// focused, its content filled with `x`.
+    fn frame(
+        names: &[&str],
+        active: usize,
+        height: u16,
+        look: StackStyle,
+        theme: &CompositorTheme,
+        selection: Option<&MouseSelection>,
+    ) -> Frame {
+        let mut tree = LayoutNode::new_stack(1);
+        for id in 2..=names.len() as PaneId {
+            assert!(tree.add_to_stack(id - 1, id));
+        }
+        for (i, name) in names.iter().enumerate() {
+            layout::set_pane_name(&mut tree, i as PaneId + 1, name);
+        }
+        let shown = active as PaneId + 1;
+        tree.activate(shown);
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height,
+        };
+        let content = pane_geom(&ZELLIJ, look, &tree, shown, area).content;
+        let mut screen = Screen::new(content.width, content.height, 0);
+        for cell in screen.grid.iter_mut().flat_map(|row| row.iter_mut()) {
+            cell.c = 'x';
+        }
+        let status = StatusInfo {
+            mode: "NORMAL".to_string(),
+            session_name: "s".to_string(),
+            tabs: vec![("t".to_string(), true, TabActivity::None)],
+            layout_mode: "custom".to_string(),
+            search_info: None,
+        };
+        let (cells, hits) = composite(
+            &tree,
+            &HashMap::from([(shown, &screen)]),
+            area,
+            &ZELLIJ,
+            look,
+            &status,
+            16,
+            height + 1,
+            0,
+            shown,
+            selection,
+            &HashMap::new(),
+            theme,
+        );
+        Frame { cells, hits }
+    }
+
+    #[test]
+    fn a_rows_label_is_hit_before_the_row_and_the_box_title_is_not_a_row() {
+        let theme = CompositorTheme::default();
+        let f = frame(
+            &["api", "logs", "tests"],
+            1,
+            7,
+            StackStyle::Rows,
+            &theme,
+            None,
+        );
+        let at = |x, y| hit_test(x, y, &f.hits, &[]);
+        let row = |pane, label| ClickTarget::StackRow { pane, label };
+        assert_eq!(at(3, 0), row(1, true));
+        assert_eq!(at(10, 0), row(1, false));
+        assert_eq!(at(0, 0), row(1, false));
+        assert_eq!(at(15, 6), row(3, false));
+        assert_eq!(at(3, 6), row(3, true));
+        assert_eq!(at(3, 1), ClickTarget::None);
+    }
+
+    #[test]
+    fn each_member_is_drawn_in_stack_order_around_the_active_box() {
+        let names = ["api", "logs", "tests"];
+        let theme = CompositorTheme::default();
+        let box_lines = |title: &str| {
+            let dashes = "─".repeat(14 - title.len());
+            [
+                format!("╭{title}{dashes}╮"),
+                "│xxxxxxxxxxxxxx│".to_string(),
+                "│xxxxxxxxxxxxxx│".to_string(),
+                "│xxxxxxxxxxxxxx│".to_string(),
+                "╰──────────────╯".to_string(),
+            ]
+        };
+        let api_up = "╭ api ─────────╮".to_string();
+        let logs_up = "╭ logs ────────╮".to_string();
+        let logs_down = "╰ logs ────────╯".to_string();
+        let tests_down = "╰ tests ───────╯".to_string();
+        let want = [
+            [
+                box_lines(" api ").to_vec(),
+                vec![logs_down, tests_down.clone()],
+            ]
+            .concat(),
+            [
+                vec![api_up.clone()],
+                box_lines(" logs ").to_vec(),
+                vec![tests_down],
+            ]
+            .concat(),
+            [vec![api_up, logs_up], box_lines(" tests ").to_vec()].concat(),
+        ];
+        for (active, want) in want.iter().enumerate() {
+            let f = frame(&names, active, 7, StackStyle::Rows, &theme, None);
+            assert_eq!(&f.text(), want, "active={active}");
+            for (y, row) in f.cells[..7].iter().enumerate() {
+                let in_box = (active..active + 5).contains(&y);
+                let fg = border_fg(&theme, in_box);
+                for x in [0, 2, 12, 15] {
+                    if row[x].c != 'x' {
+                        assert_eq!(row[x].fg, fg, "active={active} cell ({x},{y})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stack_too_short_for_rows_and_the_tab_look_draw_the_strip() {
+        let theme = CompositorTheme::default();
+        let strip = |height: u16, look| frame(&["a", "b"], 1, height, look, &theme, None).text();
+        let want = |content: usize| {
+            let mut lines = vec!["╭  a  |  b  ───╮".to_string()];
+            lines.extend(vec!["│xxxxxxxxxxxxxx│".to_string(); content]);
+            lines.push("╰──────────────╯".to_string());
+            lines
+        };
+        assert_eq!(strip(5, StackStyle::Rows), want(3));
+        assert_eq!(strip(5, StackStyle::Tabs), want(3));
+        assert_eq!(strip(6, StackStyle::Rows)[0], "╭ a ───────────╮");
+        assert_eq!(strip(6, StackStyle::Tabs), want(4));
+    }
+
+    #[test]
+    fn a_long_title_is_cut_and_an_empty_one_shows_the_pane_id() {
+        let theme = CompositorTheme::default();
+        let names = ["a-name-that-is-too-long", "", "b", ""];
+        let text = frame(&names, 2, 8, StackStyle::Rows, &theme, None).text();
+        assert_eq!(text[0], "╭ a-name-that… ╮");
+        assert_eq!(text[1], "╭ 2 ───────────╮");
+        assert_eq!(text[7], "╰ 4 ───────────╯");
+        let text = frame(&names, 3, 8, StackStyle::Rows, &theme, None).text();
+        assert_eq!(text[3], "╭ 4 ───────────╮", "the active pane too");
+    }
+
+    #[test]
+    fn a_title_row_wears_the_tab_caps_a_lone_title_wears() {
+        let theme = CompositorTheme {
+            tab_style: crate::config::theme::TabStyle::Rounded,
+            pane_label_bg: Some(CellColor::Indexed(4)),
+            ..CompositorTheme::default()
+        };
+        let caps = theme.tab_style.caps().expect("rounded has caps");
+        let f = frame(&["api", "logs"], 1, 6, StackStyle::Rows, &theme, None);
+        for (y, width) in [(0usize, 7usize), (1, 8)] {
+            assert_eq!((f.cells[y][1].c, f.cells[y][width].c), caps, "row {y}");
+            assert_eq!(f.cells[y][1].fg, CellColor::Indexed(4), "row {y}");
+            assert_eq!(f.cells[y][3].bg, CellColor::Indexed(4), "row {y}");
+            assert_eq!(f.cells[y][width + 1].c, BOX_HORIZONTAL, "row {y}");
+        }
+    }
+
+    #[test]
+    fn a_selection_is_drawn_in_the_box_and_never_on_the_rows_under_it() {
+        let theme = CompositorTheme::default();
+        let sel = MouseSelection {
+            pane_id: 2,
+            start: (0, 0),
+            end: (2, 9),
+        };
+        let names = ["a", "b", "c"];
+        let plain = frame(&names, 1, 7, StackStyle::Rows, &theme, None).cells;
+        let selected = frame(&names, 1, 7, StackStyle::Rows, &theme, Some(&sel)).cells;
+        let changed: Vec<usize> = (0..7).filter(|&y| plain[y] != selected[y]).collect();
+        assert_eq!(changed, vec![2, 3, 4]);
+        assert_eq!(plain[2][0], selected[2][0], "the frame is not selected");
+        assert_ne!(plain[2][1], selected[2][1]);
     }
 }
