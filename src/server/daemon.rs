@@ -25807,9 +25807,20 @@ mod popup_tests {
     async fn a_zoomed_tmux_stack_members_rect_has_no_tab_bar() {
         let dir = tempfile::tempdir().expect("dir");
         let mut rig = Rig::new(100, 30, None, dir.path()).await;
-        three_panes(&rig, dir.path()).await;
+        let (left, middle, _right) = three_panes(&rig, dir.path()).await;
         styles(&mut rig, BorderStyle::TmuxStyle, BorderStyle::TmuxStyle).await;
         rig.command(RemuxCommand::PaneStackIntoLeft).await;
+        {
+            let st = rig.state.lock().await;
+            let tab = &st.sessions["main"].tabs[0];
+            assert_eq!(tab.focused_pane, middle, "the stacked pane keeps the focus");
+            assert_eq!(
+                layout::find_stack_for_pane(&tab.layout, middle),
+                Some(vec![left, middle]),
+                "the middle pane joined the left one's stack"
+            );
+            assert_eq!(tab.zoomed_pane, None, "nothing is zoomed yet");
+        }
         let rect = |fpr: Option<PaneRect>| fpr.map(|r| (r.y, r.height));
         let (_, _, stacked, _) = composite_of(&rig).await;
         assert_eq!(rect(stacked), Some((1, 28)), "the bar takes the top row");
