@@ -112,10 +112,10 @@ class Rig:
     by client A at 100x30, optionally flipped to the other style with
     `ToggleStyle` so session and config disagree."""
 
-    def __init__(self, name, config_style="zellij_style", toggle=False, save=True):
+    def __init__(self, name, config_style="zellij_style", toggle=False, save=True, extra=""):
         self.style = OTHER[config_style] if toggle else config_style
         self.dir = f"{RUNDIR}/{name}"
-        cfg = f'[appearance]\nborder_style = "{config_style}"\n'
+        cfg = f'[appearance]\nborder_style = "{config_style}"\n{extra}'
         if not save:
             cfg = "[general]\nsave_sessions = false\n" + cfg
         self.srv = Server(self.dir).start(config=cfg)

@@ -16759,10 +16759,11 @@ async fn active_tab_content_sizes(
     // row short of its painted area under the tmux border style).
     let effective_layout = tab.effective_layout();
     let pane_rects = layout::compute_stack_member_rects(&effective_layout, area, 0);
+    let look = tab.stack_style(config.appearance.stack_style);
 
     let mut content_rects = Vec::new();
     for &(pane_id, rect) in &pane_rects {
-        let content = pane_geom(&sess.border_style, &effective_layout, pane_id, rect).content;
+        let content = pane_geom(&sess.border_style, look, &effective_layout, pane_id, rect).content;
         content_rects.push((pane_id, content.width, content.height));
     }
     // A floated pane has the interior of its box, not of its slot. Every other
@@ -18239,6 +18240,8 @@ async fn build_composite(
 
     let area = layout_area(cols, rows);
 
+    let look = tab.stack_style(config.appearance.stack_style);
+
     let ps = panes.lock().await;
     let mut pane_screens: HashMap<PaneId, &Screen> = HashMap::new();
     let mut effective_layout = tab.effective_layout();
@@ -18279,7 +18282,7 @@ async fn build_composite(
         .map(|id| (id, float_zoom_box(area, config.zoom.float_pct())));
     let placeholder = float.and_then(|(id, _)| {
         let (_, slot) = pane_rects.iter().find(|(pid, _)| *pid == id)?;
-        let content = pane_geom(&sess.border_style, &effective_layout, id, *slot).content;
+        let content = pane_geom(&sess.border_style, look, &effective_layout, id, *slot).content;
         Some((
             id,
             Screen::new(content.width.max(1), content.height.max(1), 0),
@@ -18350,6 +18353,7 @@ async fn build_composite(
         &layout_screens,
         area,
         &sess.border_style,
+        look,
         &status_info,
         cols,
         rows,
@@ -18409,7 +18413,7 @@ async fn build_composite(
             .iter()
             .find(|(id, _)| id == rename_pane_id)
             .map(|&(id, slot)| {
-                let frame = pane_geom(&sess.border_style, &effective_layout, id, slot).frame;
+                let frame = pane_geom(&sess.border_style, look, &effective_layout, id, slot).frame;
                 let name_len = layout::get_pane_name(&tab.layout, *rename_pane_id)
                     .unwrap_or_default()
                     .len() as u16;
@@ -18423,7 +18427,9 @@ async fn build_composite(
     let focused_content = pane_rects
         .iter()
         .find(|(id, _)| *id == tab.focused_pane)
-        .map(|&(id, slot)| pane_geom(&sess.border_style, &effective_layout, id, slot).content);
+        .map(|&(id, slot)| {
+            pane_geom(&sess.border_style, look, &effective_layout, id, slot).content
+        });
 
     // The focused pane's rect for the client (content area, excluding borders),
     // as if no popup were up. `place_popup` replaces it while a popup is.
@@ -18522,7 +18528,7 @@ async fn build_composite(
         .map(|&(id, rect)| {
             let content = match float {
                 Some((fid, (_, interior))) if fid == id => interior,
-                _ => pane_geom(&sess.border_style, &effective_layout, id, rect).content,
+                _ => pane_geom(&sess.border_style, look, &effective_layout, id, rect).content,
             };
             (id, content)
         })
@@ -26457,6 +26463,10 @@ mod popup_tests {
     async fn a_right_press_on_a_stack_label_opens_that_panes_menu() {
         let dir = tempfile::tempdir().expect("dir");
         let mut rig = Rig::new(100, 30, None, dir.path()).await;
+        let mut cfg = Config::default();
+        cfg.general.default_shell = Some("/bin/sh".to_string());
+        cfg.appearance.stack_style = crate::config::StackStyle::Tabs;
+        rig.config = Arc::new(cfg);
         rig.command(RemuxCommand::PaneStackAdd).await;
         let focused = rig.state.lock().await.sessions["main"].tabs[0].focused_pane;
         let (_, regions, _, _) = composite_of(&rig).await;

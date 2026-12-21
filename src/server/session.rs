@@ -14,7 +14,7 @@ use super::layout::{
     EnabledLayouts, FocusDirection, GridLayout, LayoutMode, LayoutNode, MasterLayout, PaneId, Rect,
     StackShift,
 };
-use crate::config::{BorderStyle, ZoomMode};
+use crate::config::{BorderStyle, StackStyle, ZoomMode};
 use crate::protocol::{
     CellId, CellPending, ConnDescriptor, FolderTreeEntry, PaneTreeEntry, SessionTreeEntry,
     TabTreeEntry, ViewId,
@@ -643,6 +643,17 @@ impl Tab {
                 std::borrow::Cow::Owned(stack)
             }
             None => std::borrow::Cow::Borrowed(&self.layout),
+        }
+    }
+
+    /// How this tab draws its stacks under the `configured` style. Automatic
+    /// Monocle keeps the tab strip under either one. The mode decides and not
+    /// the tree, because Monocle builds an ordinary stack and a tab that ejects
+    /// to Custom keeps that same tree as a stack of its own.
+    pub fn stack_style(&self, configured: StackStyle) -> StackStyle {
+        match self.layout_mode {
+            LayoutMode::Monocle(_) => StackStyle::Tabs,
+            _ => configured,
         }
     }
 
@@ -6005,6 +6016,20 @@ mod popup_invariant_tests {
         tab.layout_mode = LayoutMode::Monocle(MonocleLayout);
         assert!(tab.toggle_zoom(ZoomMode::Float));
         assert_eq!(tab.float_zoomed(), Some(tab.focused_pane));
+    }
+
+    #[test]
+    fn only_automatic_monocle_keeps_the_tab_strip() {
+        use StackStyle::{Rows, Tabs};
+        let (mut st, name) = monocle_of_three();
+        let tab = &mut st.sessions.get_mut(&name).expect("session").tabs[0];
+        assert_eq!(tab.stack_style(Rows), Tabs);
+        assert!(tab.toggle_zoom(ZoomMode::Float));
+        assert_eq!(tab.stack_style(Rows), Tabs, "a float over it");
+
+        tab.layout_mode = LayoutMode::Custom(CustomLayout);
+        assert_eq!(tab.stack_style(Rows), Rows, "the same tree in Custom");
+        assert_eq!(tab.stack_style(Tabs), Tabs);
     }
 
     #[test]

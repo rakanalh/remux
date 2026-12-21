@@ -273,6 +273,11 @@ impl Default for GeneralConfig {
 pub struct AppearanceConfig {
     pub status_bar_position: StatusBarPosition,
     pub border_style: BorderStyle,
+    /// How a tab shows the hidden panes of a stack; see [`StackStyle`]. Read
+    /// by the SERVER, because the look decides every stacked pane's height and
+    /// a pane has one PTY for all its clients: `remux restart` applies it.
+    #[serde(deserialize_with = "stack_style")]
+    pub stack_style: StackStyle,
     pub default_layout: DefaultLayout,
     pub theme: theme::ThemeConfig,
     /// Placement style for the which-key hint popup.
@@ -300,6 +305,7 @@ impl Default for AppearanceConfig {
         Self {
             status_bar_position: StatusBarPosition::Bottom,
             border_style: BorderStyle::ZellijStyle,
+            stack_style: StackStyle::default(),
             default_layout: DefaultLayout::default(),
             theme: theme::ThemeConfig::default(),
             which_key_position: WhichKeyPosition::default(),
@@ -309,6 +315,34 @@ impl Default for AppearanceConfig {
             pane_title: None,
         }
     }
+}
+
+/// How a tab shows the panes of a stack that are not the active one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StackStyle {
+    /// A one-row title line each, above and below the active pane's box.
+    /// Needs zellij borders and enough height, else the stack uses `Tabs`.
+    Rows,
+    /// One tab strip on the top border.
+    #[default]
+    Tabs,
+}
+
+/// Read a [`StackStyle`] by name, case-insensitively. A value of any type that
+/// is no known name warns once, here, and means the default: a type error
+/// would fail the whole config and drop every other table with it.
+fn stack_style<'de, D: serde::Deserializer<'de>>(de: D) -> Result<StackStyle, D::Error> {
+    let name = any_as_text(de)?.unwrap_or_default();
+    Ok(match name.to_ascii_lowercase().as_str() {
+        "rows" => StackStyle::Rows,
+        "tabs" => StackStyle::Tabs,
+        _ => {
+            log::warn!(
+                "config: [appearance] stack_style = {name:?} is not one of \"rows\" or \"tabs\"; using \"tabs\""
+            );
+            StackStyle::default()
+        }
+    })
 }
 
 /// Where the popup terminal is drawn.
@@ -1205,6 +1239,7 @@ mod tests {
         let AppearanceConfig {
             status_bar_position: _,
             border_style,
+            stack_style: _,
             default_layout: _,
             theme: _,
             which_key_position: _,
@@ -1289,6 +1324,27 @@ mod tests {
                 BorderStyle::TmuxStyle,
                 "{value:?}: the other tables still load"
             );
+        }
+    }
+
+    #[test]
+    fn stack_style_reads_each_name_and_falls_back_to_the_default() {
+        for (value, want) in [
+            (None, StackStyle::Tabs),
+            (Some("\"rows\""), StackStyle::Rows),
+            (Some("\"tabs\""), StackStyle::Tabs),
+            (Some("\"Tabs\""), StackStyle::Tabs),
+            (Some("\"foo\""), StackStyle::Tabs),
+            (Some("7"), StackStyle::Tabs),
+        ] {
+            let line = value.map_or(String::new(), |v| format!("stack_style = {v}\n"));
+            let text = format!(
+                "[appearance]\nborder_style = \"tmux_style\"\n{line}\n[zoom]\nmode = \"float\"\n"
+            );
+            let config = Config::parse(&text).unwrap_or_else(|e| panic!("{value:?}: {e}"));
+            assert_eq!(config.appearance.stack_style, want, "{value:?}");
+            assert_eq!(config.appearance.border_style, BorderStyle::TmuxStyle);
+            assert_eq!(config.zoom.mode, ZoomMode::Float, "{value:?}");
         }
     }
 

@@ -207,7 +207,7 @@ A row adds one `StackRegion` for its label cells and one for the whole row, labe
 | `PaneFocus*`, `PaneStackNext/Prev` | unchanged: up or left is the previous row, down or right the next, then the spatial neighbour or a sidebar |
 | `PaneStackInto*`, `PaneUnstack*`, `PaneStackAdd`, close | unchanged; they already resize, so the content moves by one row |
 | `PaneMove*` in a stack | unchanged: `H`/`L` move along the stack, `J`/`K` take the pane out |
-| `Resize*` that can move nothing (Monocle, or no split on that axis) | the tab keeps its layout. `eject_to_custom` runs only when `layout.resize` returned `true`; the frame is still sent |
+| `Resize*` that can move nothing (Monocle, or no split on that axis) | unchanged: it still ejects to Custom (finding 10), so in Monocle it also turns the strip into rows. See Open Questions |
 | Keyboard resize, border drag | `MIN_PANE_SIZE` stays; a squeezed stack becomes a strip, and rows return with the height |
 | Fullscreen zoom | no rows |
 | Float zoom | rows stay; a press on one ends the float, then expands that pane |
@@ -243,7 +243,6 @@ signatures and output. Rows in a View would need:
 | Wheel | expanded pane | a collapsed pane's scrollback cannot be seen |
 | Classic or current Zellij look | classic, expanded in place. **Default, not confirmed by the user** | it is the look in the request; the pinned list could be a third value later |
 | `Prefix p J/K` along the rows | keys unchanged. **Default, not confirmed by the user** | the keys mean the same under both styles |
-| A resize key in Monocle | fixed here: no eject when nothing resized (finding 10). **Default, not confirmed by the user** | otherwise the key would turn the strip into rows. It also stops a no-op resize from ejecting the other automatic layouts |
 
 ## Tech Stack
 
@@ -273,7 +272,7 @@ and `pty/pane_drag_resize.py`.
 | `src/config/mod.rs` | `StackStyle`, its deserializer, the field; tests |
 | `src/server/compositor.rs` | `StackGeom`, `stack_geom`, `draw_stack_row`, `StackRow`; `composite` takes the look; tests |
 | `src/server/session.rs` | `Tab::stack_style`; tests |
-| `src/server/daemon.rs` | the consumers above, the mouse rules, `row_press`, the tab-bar resize, the `Resize*` eject rule; `Rig` tests |
+| `src/server/daemon.rs` | the consumers above, the mouse rules, `row_press`, the tab-bar resize; `Rig` tests |
 | `src/client/view.rs` | the `server_frame` test helper passes `Tabs`; nothing else |
 | `tests/frame/stack_rows.py`, `tests/pty/stack_rows.py` | new |
 | `config.sample.toml`, `README.md`, site `concepts.md`, `layouts.md`, `theme.md`, `config-reference.md` | the setting, the look, "needs `remux restart`" |
@@ -332,7 +331,6 @@ assembled by the pane's shell. Run dirs in both harnesses come from `run_dir` in
 | `two_clients` | a short second client turns both frames to the strip; rows return when it leaves |
 | `titles` | two clients with different `PaneTitle` each read their own row titles; a rename shows on the row |
 | `bg_tab` | a member added to a background tab, then a tab-bar click: every member has the new size |
-| `resize_eject` | `ResizeRight` in Monocle: still `monocle`, still a strip. `ResizeUp` in Columns: still `columns`. `ResizeRight` in Columns: `custom`, and the sizes move |
 | `restart` | `remux restart` keeps the stack and the rows |
 
 ### PTY harness: `tests/pty/stack_rows.py` (run dirs `rmx-srowsp/<case>`, `-r` for the fake remote)
@@ -382,7 +380,6 @@ Every case in both: server and client alive, no `panicked at` in any log.
 | 15 | warn in an accessor | `unknown` (one warning) |
 | 16 | use the server's names on rows | `titles` |
 | 17 | `panic!` in `draw_stack_row` | the panic assertions |
-| 18 | eject before the resize, as today | `resize_eject` |
 
 A mutation script asserts that its target text occurs exactly once before it writes, and checks that
 the build succeeded.
@@ -407,17 +404,24 @@ changed output from a function Views share; a hard-coded `protocol_version`; una
 4. A row click expands that pane and sends nothing to its application.
 5. Every split can still be dragged by the filler or the facing line.
 6. View harnesses pass unedited; `PROTOCOL_VERSION` is 33.
-7. All gates are green and the eighteen mutations went red.
+7. All gates are green and the seventeen mutations went red.
 
 ## Open Questions
 
-None that block the build. Three were settled with defaults the user has not confirmed; they are marked
+None that block the build. Two were settled with defaults the user has not confirmed; they are marked
 in the Decisions table.
+
+1. **A resize key in Monocle** ejects to Custom although nothing can resize (finding 10), and with
+   rows it also turns the strip into rows. The proposed fix is to eject only when `layout.resize`
+   returns `true`, which also stops a no-op resize from ejecting the other automatic layouts. **Not
+   built: the user has not agreed.** If agreed, it adds a `resize_eject` frame case (`ResizeRight` in
+   Monocle stays `monocle` with a strip, `ResizeUp` in Columns stays `columns`, `ResizeRight` in
+   Columns goes `custom` and moves the sizes) and the mutation "eject before the resize, as today".
 
 ## Build Order
 
 One implementer, in sequence. The default stays `"tabs"` until task 6, so no earlier task changes what
-a user without the setting sees, apart from the two tmux fixes and the resize rule.
+a user without the setting sees, apart from the two tmux fixes.
 
 "Gates" are the five cargo commands above. Every task ends with them green and with its mutations
 (numbers from the table) seen red and restored. Commit only when the lead asks; one task is one commit.
@@ -460,12 +464,13 @@ a user without the setting sees, apart from the two tmux fixes and the resize ru
   mutations 9 and 10.
 - **Files**: `src/server/daemon.rs`, `tests/frame/stack_rows.py`.
 
-### 5. Tab-bar resize and the resize key
+### 5. Tab-bar resize
 
-- **Do**: `resize_session_panes` in the two tab-bar click arms; eject only when a resize changed the tree.
-- **Accept**: `bg_tab` and `resize_eject`.
+- **Do**: `resize_session_panes` in the two tab-bar click arms. The resize key is not changed (Open
+  Questions).
+- **Accept**: `bg_tab`.
 - **Verify**: gates; those cases; `frame/scrolled_client_commands.py`, `frame/layout_columns_rows.py`,
-  `pty/layout_selector.py`, `pty/context_menu.py`; mutations 13 and 18.
+  `pty/layout_selector.py`, `pty/context_menu.py`; mutation 13.
 - **Files**: `src/server/daemon.rs`, `tests/frame/stack_rows.py`.
 
 ### 6. Make rows the default
@@ -496,7 +501,7 @@ a user without the setting sees, apart from the two tmux fixes and the resize ru
 ### 9. Final sweep
 
 - **Do**: nothing new; fix only what this finds.
-- **Accept**: every Success Criterion holds, and each of the eighteen mutations has a recorded red run.
+- **Accept**: every Success Criterion holds, and each of the seventeen mutations has a recorded red run.
 - **Verify**: gates, then the full list under Commands against the final build. Parallel runs are fine:
   `run_dir` gives each its own directory. Re-run a timing failure alone before calling it a bug.
 - **Files**: none expected.
